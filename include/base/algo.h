@@ -6,9 +6,20 @@
 namespace base {
 
 struct Less {
+    using is_transparent = void;
+
     template <class T, class U>
     constexpr bool operator()(const T &a, const U &b) const {
-        return a < b;
+        if constexpr (is_pointer_v<T> && is_pointer_v<U>) {
+            if consteval {
+                return a < b;
+            } else {
+                using Ptr = remove_cvref_t<decltype(true ? a : b)>;
+                return reinterpret_cast<uptr>(static_cast<Ptr>(a)) < reinterpret_cast<uptr>(static_cast<Ptr>(b));
+            }
+        } else {
+            return a < b;
+        }
     }
 };
 
@@ -202,10 +213,31 @@ template <class It1, class It2>
     return base::lexicographical_compare(first1, last1, first2, last2, Less{});
 }
 
+template <class It, class Comp>
+constexpr void insertion_sort(It first, It last, Comp comp) {
+    if (first == last) return;
+    for (It i = first + 1; i != last; ++i) {
+        auto key = base::move(*i);
+        It j = i;
+        while (j != first && comp(key, *(j - 1))) {
+            *j = base::move(*(j - 1));
+            --j;
+        }
+        *j = base::move(key);
+    }
+}
+
+template <class It>
+constexpr void insertion_sort(It first, It last) {
+    base::insertion_sort(first, last, Less{});
+}
+
 namespace detail {
 
+using base::insertion_sort;
+
 template <class It, class Comp>
-constexpr void insertion_sort(It first, It last, Comp &comp) {
+constexpr void insertion_sort_ref(It first, It last, Comp &comp) {
     if (first == last) return;
     for (It i = first + 1; i != last; ++i) {
         auto key = base::move(*i);
@@ -292,7 +324,77 @@ constexpr void introsort_loop(It first, It last, int depth_limit, Comp &comp) {
             last = cut;
         }
     }
-    insertion_sort(first, last, comp);
+    insertion_sort_ref(first, last, comp);
+}
+
+template <class It>
+constexpr It rotate_range(It first, It middle, It last) {
+    if (first == middle) return last;
+    if (middle == last) return first;
+    base::reverse(first, middle);
+    base::reverse(middle, last);
+    base::reverse(first, last);
+    return first + (last - middle);
+}
+
+template <class It, class Comp>
+constexpr void inplace_merge_impl(It first, It mid, It last, Comp &comp) {
+    const isize len1 = mid - first;
+    const isize len2 = last - mid;
+    if (len1 == 0 || len2 == 0) return;
+    if (len1 + len2 == 2) {
+        if (comp(*mid, *first)) {
+            base::swap(*first, *mid);
+        }
+        return;
+    }
+    auto pred = [&comp](const auto &a, const auto &b) -> bool { return comp(a, b); };
+    It first_cut = first;
+    It second_cut = mid;
+    if (len1 > len2) {
+        first_cut = first + len1 / 2;
+        second_cut = base::lower_bound(mid, last, *first_cut, pred);
+    } else {
+        second_cut = mid + len2 / 2;
+        first_cut = base::upper_bound(first, mid, *second_cut, pred);
+    }
+    It new_mid = rotate_range(first_cut, mid, second_cut);
+    inplace_merge_impl(first, first_cut, new_mid, comp);
+    inplace_merge_impl(new_mid, second_cut, last, comp);
+}
+
+template <class It, class Comp>
+constexpr void inplace_stable_sort_loop(It first, It last, Comp &comp) {
+    constexpr isize kInsertionThreshold = 16;
+    const isize n = last - first;
+    if (n <= kInsertionThreshold) {
+        insertion_sort_ref(first, last, comp);
+        return;
+    }
+    It mid = first + n / 2;
+    inplace_stable_sort_loop(first, mid, comp);
+    inplace_stable_sort_loop(mid, last, comp);
+    inplace_merge_impl(first, mid, last, comp);
+}
+
+template <class SrcIt, class DstIt, class Comp>
+constexpr void merge_pass(SrcIt src, DstIt dst, isize n, isize width, Comp &comp) {
+    for (isize left = 0; left < n; left += 2 * width) {
+        const isize mid = (left + width < n) ? (left + width) : n;
+        const isize right = (left + 2 * width < n) ? (left + 2 * width) : n;
+        isize i = left;
+        isize j = mid;
+        isize out = left;
+        while (i < mid && j < right) {
+            if (comp(*(src + j), *(src + i))) {
+                *(dst + out++) = base::move(*(src + j++));
+            } else {
+                *(dst + out++) = base::move(*(src + i++));
+            }
+        }
+        while (i < mid) *(dst + out++) = base::move(*(src + i++));
+        while (j < right) *(dst + out++) = base::move(*(src + j++));
+    }
 }
 
 constexpr int log2_floor(isize n) noexcept {
@@ -316,6 +418,54 @@ constexpr void sort(It first, It last, Comp comp) {
 template <class It>
 constexpr void sort(It first, It last) {
     base::sort(first, last, Less{});
+}
+
+template <class It, class ScratchIt, class Comp>
+constexpr void stable_sort(It first, It last, ScratchIt scratch, Comp comp) {
+    const isize n = last - first;
+    if (n <= 1) return;
+    constexpr isize kRun = 16;
+    for (isize offset = 0; offset < n; offset += kRun) {
+        const isize run_end = (offset + kRun < n) ? (offset + kRun) : n;
+        detail::insertion_sort_ref(first + offset, first + run_end, comp);
+    }
+    if (n <= kRun) return;
+
+    bool in_scratch = false;
+    for (isize width = kRun; width < n;) {
+        if (!in_scratch) {
+            detail::merge_pass(first, scratch, n, width, comp);
+        } else {
+            detail::merge_pass(scratch, first, n, width, comp);
+        }
+        in_scratch = !in_scratch;
+        if (width > (n - 1) / 2) break;
+        width *= 2;
+    }
+    if (in_scratch) {
+        for (isize i = 0; i < n; ++i) {
+            *(first + i) = base::move(*(scratch + i));
+        }
+    }
+}
+
+template <class It, class ScratchIt>
+    requires(!is_invocable_v<ScratchIt &, decltype(*declval<It &>()), decltype(*declval<It &>())>)
+constexpr void stable_sort(It first, It last, ScratchIt scratch) {
+    base::stable_sort(first, last, scratch, Less{});
+}
+
+template <class It, class Comp>
+    requires(is_invocable_v<Comp &, decltype(*declval<It &>()), decltype(*declval<It &>())>)
+constexpr void stable_sort(It first, It last, Comp comp) {
+    const isize n = last - first;
+    if (n <= 1) return;
+    detail::inplace_stable_sort_loop(first, last, comp);
+}
+
+template <class It>
+constexpr void stable_sort(It first, It last) {
+    base::stable_sort(first, last, Less{});
 }
 
 } // namespace base

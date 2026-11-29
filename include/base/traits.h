@@ -16,6 +16,8 @@ using u8 = __UINT8_TYPE__;
 using u16 = __UINT16_TYPE__;
 using u32 = __UINT32_TYPE__;
 using u64 = __UINT64_TYPE__;
+using iptr = __INTPTR_TYPE__;
+using uptr = __UINTPTR_TYPE__;
 
 template <class T, T V>
 struct integral_constant {
@@ -269,13 +271,16 @@ template <class T>
 inline constexpr bool is_arithmetic_v = __is_arithmetic(T);
 
 template <class T>
-inline constexpr bool is_signed_v = __is_signed(T);
+inline constexpr bool is_signed_v = is_arithmetic_v<T> && __is_signed(T);
 
 template <class T>
-inline constexpr bool is_unsigned_v = __is_unsigned(T);
+inline constexpr bool is_unsigned_v = is_arithmetic_v<T> && __is_unsigned(T);
 
 template <class T>
 inline constexpr bool is_enum_v = __is_enum(T);
+
+template <class T>
+inline constexpr bool is_scalar_v = is_arithmetic_v<T> || is_enum_v<T> || is_pointer_v<T> || is_member_pointer_v<T> || is_null_pointer_v<T>;
 
 template <class T>
 inline constexpr bool is_class_v = __is_class(T);

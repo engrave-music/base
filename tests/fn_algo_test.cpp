@@ -51,6 +51,15 @@ struct Widget {
     int apply_const(int x) const noexcept { return scale * x + 1; }
 };
 
+// Raw member pointers (rvalue, lvalue, and reference_wrapper) must be rejected by FnRef(F&&) (C++26 P0792R14).
+static_assert(!base::is_constructible_v<base::FnRef<int(Widget &, int)>, decltype(&Widget::apply)>);
+static_assert(!base::is_constructible_v<base::FnRef<int(Widget &, int)>, decltype(&Widget::apply) &>);
+static_assert(!base::is_constructible_v<base::FnRef<int(const Widget &, int) const noexcept>, decltype(&Widget::apply_const)>);
+static_assert(!base::is_constructible_v<base::FnRef<int(const Widget &, int) const noexcept>, decltype(&Widget::apply_const) &>);
+static_assert(!base::is_constructible_v<base::FnRef<int &(Widget &) const noexcept>, decltype(&Widget::scale)>);
+static_assert(!base::is_constructible_v<base::FnRef<int &(Widget &) const noexcept>, decltype(&Widget::scale) &>);
+static_assert(!base::is_constructible_v<base::FnRef<int(Widget &, int)>, std::reference_wrapper<decltype(&Widget::apply)>>);
+
 template <class T>
 struct CustomRefWrap {
     using type = T;
@@ -94,38 +103,39 @@ TEST(FnRefTest, FreeFunctionsLambdasAndQualifierRebind) {
     EXPECT_EQ(f_lam(4), 7);
 }
 
-TEST(FnRefTest, MemberPointersAndNontypeBinding) {
+TEST(FnRefTest, MemberPointersViaNontypeBinding) {
     Widget w{5};
 
-    // Runtime member function pointers (both mutable and const noexcept).
-    auto pm = &Widget::apply;
-    auto pmc = &Widget::apply_const;
-    base::FnRef<int(Widget &, int)> f_pm = pm;
-    base::FnRef<int(const Widget &, int) const noexcept> f_pmc = pmc;
+    // Unbound compile-time nontype member function pointers.
+    base::FnRef<int(Widget &, int)> f_pm(base::nontype<&Widget::apply>);
+    base::FnRef<int(const Widget &, int) const noexcept> f_pmc(base::nontype<&Widget::apply_const>);
     EXPECT_EQ(f_pm(w, 4), 20);
     EXPECT_EQ(f_pmc(w, 4), 21);
 
-    // Member data pointer.
-    auto pdata = &Widget::scale;
-    base::FnRef<int &(Widget &) const noexcept> f_data = pdata;
+    // Unbound and bound compile-time nontype member data pointers.
+    base::FnRef<int &(Widget &) const noexcept> f_data(base::nontype<&Widget::scale>);
     EXPECT_EQ(f_data(w), 5);
     f_data(w) = 8;
     EXPECT_EQ(w.scale, 8);
 
-    // Null member pointer -> empty FnRef.
-    int (Widget::*null_pm)(int) = nullptr;
-    base::FnRef<int(Widget &, int)> f_null_pm = null_pm;
+    base::FnRef<int &() noexcept> f_bound_data(base::nontype<&Widget::scale>, w);
+    EXPECT_EQ(f_bound_data(), 8);
+    f_bound_data() = 9;
+    EXPECT_EQ(w.scale, 9);
+
+    base::FnRef<const int &() const noexcept> f_bound_cdata(base::nontype<&Widget::scale>, w);
+    EXPECT_EQ(f_bound_cdata(), 9);
+
+    // Null nontype member pointer produces empty FnRef.
+    base::FnRef<int(Widget &, int)> f_null_pm(base::nontype<static_cast<int (Widget::*)(int)>(nullptr)>);
     EXPECT_FALSE(static_cast<bool>(f_null_pm));
 
-    // Compile-time nontype unbound & bound member function pointers.
-    base::FnRef<int(const Widget &, int) const noexcept> nt_unbound(base::nontype<&Widget::apply_const>);
-    EXPECT_EQ(nt_unbound(w, 2), 17);
-
+    // Bound compile-time nontype member function pointers (ref & ptr).
     base::FnRef<int(int) const noexcept> nt_bound_ref(base::nontype<&Widget::apply_const>, w);
-    EXPECT_EQ(nt_bound_ref(3), 25);
+    EXPECT_EQ(nt_bound_ref(3), 28);
 
     base::FnRef<int(int)> nt_bound_ptr(base::nontype<&Widget::apply>, &w);
-    EXPECT_EQ(nt_bound_ptr(3), 24);
+    EXPECT_EQ(nt_bound_ptr(3), 27);
 }
 
 TEST(FnRefTest, ReferenceWrapperUnwrappingWithoutFunctionalInHeader) {
@@ -156,7 +166,38 @@ constexpr bool constexpr_algo_checks() {
         if (arr[i] != static_cast<int>(i)) return false;
     }
     base::reverse(arr.begin(), arr.end());
-    return arr[0] == 19 && arr[19] == 0;
+    if (arr[0] != 19 || arr[19] != 0) return false;
+
+    // Constexpr Less on same-array pointers.
+    if (!base::Less{}(&arr[0], &arr[1]) || base::Less{}(&arr[1], &arr[0]) || base::Less{}(&arr[0], &arr[0])) return false;
+
+    // Constexpr insertion_sort & stable_sort (both in-place and scratch-buffer).
+    base::Array<base::Pair<int, int>, 20> pairs{};
+    for (int i = 0; i < 20; ++i) {
+        pairs[static_cast<base::usize>(i)] = {19 - (i % 5), i};
+    }
+    auto by_first = [](const base::Pair<int, int> &a, const base::Pair<int, int> &b) { return a.first < b.first; };
+
+    auto p_ins = pairs;
+    base::insertion_sort(p_ins.begin(), p_ins.end(), by_first);
+    for (base::usize i = 1; i < p_ins.size(); ++i) {
+        if (p_ins[i].first < p_ins[i - 1].first) return false;
+        if (p_ins[i].first == p_ins[i - 1].first && p_ins[i].second <= p_ins[i - 1].second) return false;
+    }
+
+    auto p_inplace = pairs;
+    base::stable_sort(p_inplace.begin(), p_inplace.end(), by_first);
+    for (base::usize i = 0; i < p_inplace.size(); ++i) {
+        if (p_inplace[i] != p_ins[i]) return false;
+    }
+
+    auto p_scratch_src = pairs;
+    base::Array<base::Pair<int, int>, 20> scratch{};
+    base::stable_sort(p_scratch_src.begin(), p_scratch_src.end(), scratch.begin(), by_first);
+    for (base::usize i = 0; i < p_scratch_src.size(); ++i) {
+        if (p_scratch_src[i] != p_ins[i]) return false;
+    }
+    return true;
 }
 
 static_assert(constexpr_algo_checks());
@@ -255,6 +296,158 @@ TEST(AlgoTest, IntrosortMatchesStdSortAcrossPatterns) {
     base::sort(mk.begin(), mk.end());
     for (base::usize i = 1; i < mk.size(); ++i) {
         EXPECT_LE(mk[i - 1].key, mk[i].key);
+    }
+}
+
+TEST(AlgoTest, LessStrictTotalOrderOnUnrelatedPointers) {
+    int a = 1;
+    int b = 2;
+    int c = 3;
+    int *null_p = nullptr;
+    const int *ca = &a;
+
+    base::Less less{};
+    // Irreflexivity.
+    EXPECT_FALSE(less(&a, &a));
+    EXPECT_FALSE(less(&a, ca));
+    EXPECT_FALSE(less(ca, &a));
+    EXPECT_FALSE(less(null_p, null_p));
+
+    // Trichotomy & asymmetry across unrelated objects and nullptr.
+    int *ptrs[] = {null_p, &a, &b, &c};
+    for (int *p : ptrs) {
+        for (int *q : ptrs) {
+            if (p == q) {
+                EXPECT_FALSE(less(p, q));
+                EXPECT_FALSE(less(q, p));
+            } else {
+                EXPECT_NE(less(p, q), less(q, p));
+            }
+        }
+    }
+
+    // Transitivity: sorting unrelated pointers with base::Less produces a valid strict total order.
+    base::Array<int *, 4> arr = {&c, &a, null_p, &b};
+    base::sort(arr.begin(), arr.end());
+    EXPECT_EQ(arr[0], nullptr);
+    for (base::usize i = 1; i < arr.size(); ++i) {
+        EXPECT_TRUE(less(arr[i - 1], arr[i]));
+        EXPECT_FALSE(less(arr[i], arr[i - 1]));
+    }
+
+    // Multiple inheritance: pointer adjustment via composite pointer type preserves equivalence.
+    struct B1 {
+        int x = 1;
+    };
+
+    struct B2 {
+        int y = 2;
+    };
+
+    struct Derived : B1, B2 {};
+
+    Derived d;
+    B2 *pb2 = &d;
+    Derived *pd = &d;
+    EXPECT_EQ(pb2, pd);
+    EXPECT_FALSE(less(pb2, pd));
+    EXPECT_FALSE(less(pd, pb2));
+}
+
+TEST(AlgoTest, InsertionSortAndStableSortPreserveRelativeOrder) {
+    struct Item {
+        int key;
+        int seq;
+
+        bool operator==(const Item &) const = default;
+    };
+
+    auto by_key = [](const Item &a, const Item &b) { return a.key < b.key; };
+
+    auto check_size = [&](base::usize n) {
+        std::vector<Item> src(n);
+        base::u64 state = 0x123456789abcdef0ULL ^ n;
+        for (base::usize i = 0; i < n; ++i) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            src[i] = {static_cast<int>((state >> 33) % 17) - 8, static_cast<int>(i)};
+        }
+
+        std::vector<Item> expected = src;
+        std::stable_sort(expected.begin(), expected.end(), by_key);
+
+        // In-place stable_sort.
+        std::vector<Item> inplace = src;
+        base::stable_sort(inplace.begin(), inplace.end(), by_key);
+        EXPECT_EQ(inplace, expected) << "in-place stable_sort mismatch for n=" << n;
+
+        // Scratch-buffer stable_sort.
+        std::vector<Item> buffered = src;
+        std::vector<Item> scratch(n);
+        base::stable_sort(buffered.begin(), buffered.end(), scratch.begin(), by_key);
+        EXPECT_EQ(buffered, expected) << "scratch stable_sort mismatch for n=" << n;
+
+        if (n <= 64) {
+            std::vector<Item> ins = src;
+            base::insertion_sort(ins.begin(), ins.end(), by_key);
+            EXPECT_EQ(ins, expected) << "insertion_sort mismatch for n=" << n;
+        }
+    };
+
+    for (base::usize n : {0u, 1u, 2u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 64u, 255u, 512u, 2048u}) {
+        check_size(n);
+    }
+
+    // Default-comparator overloads (2-arg in-place, 3-arg scratch, 2-arg insertion_sort).
+    std::vector<int> v1 = {5, 1, 4, 2, 3, 2, 5, 0, -1, 9, 8, 7, 6, 3, 1, 2, 4, 5};
+    std::vector<int> v2 = v1;
+    std::vector<int> v3 = v1;
+    std::vector<int> sc(v1.size());
+    std::vector<int> gold = v1;
+    std::stable_sort(gold.begin(), gold.end());
+
+    base::stable_sort(v1.begin(), v1.end());
+    base::stable_sort(v2.begin(), v2.end(), sc.begin());
+    base::insertion_sort(v3.begin(), v3.end());
+    EXPECT_EQ(v1, gold);
+    EXPECT_EQ(v2, gold);
+    EXPECT_EQ(v3, gold);
+
+    // Move-only elements in both scratch and in-place stable_sort.
+    struct MoveItem {
+        int key;
+        int seq;
+
+        MoveItem() noexcept : key(0), seq(0) {}
+
+        MoveItem(int k, int s) noexcept : key(k), seq(s) {}
+
+        MoveItem(const MoveItem &) = delete;
+        MoveItem &operator=(const MoveItem &) = delete;
+        MoveItem(MoveItem &&) noexcept = default;
+        MoveItem &operator=(MoveItem &&) noexcept = default;
+    };
+
+    auto by_move_key = [](const MoveItem &a, const MoveItem &b) { return a.key < b.key; };
+
+    std::vector<MoveItem> m1;
+    std::vector<MoveItem> m2;
+    for (int i = 0; i < 40; ++i) {
+        int k = (i * 7) % 5;
+        m1.emplace_back(k, i);
+        m2.emplace_back(k, i);
+    }
+    std::vector<MoveItem> mscratch(m1.size());
+    base::stable_sort(m1.begin(), m1.end(), mscratch.begin(), by_move_key);
+    base::stable_sort(m2.begin(), m2.end(), by_move_key);
+    for (base::usize i = 0; i < m1.size(); ++i) {
+        EXPECT_EQ(m1[i].key, m2[i].key);
+        EXPECT_EQ(m1[i].seq, m2[i].seq);
+        if (i > 0) {
+            EXPECT_LE(m1[i - 1].key, m1[i].key);
+            if (m1[i - 1].key == m1[i].key) {
+                EXPECT_LT(m1[i - 1].seq, m1[i].seq);
+            }
+        }
     }
 }
 

@@ -13,6 +13,9 @@ struct DerivedType : BaseType {};
 struct UnrelatedType {};
 
 enum class Color : base::u16 { Red = 1, Green = 7, Blue = 42 };
+enum class SignedColor : base::i16 { Neg = -5, Zero = 0, Pos = 5 };
+
+enum UnscopedEnum { UnscopedA = -1, UnscopedB = 1 };
 
 struct SampleObj {
     int value = 10;
@@ -72,6 +75,46 @@ static_assert(base::FloatingPoint<double>);
 static_assert(base::Enum<Color>);
 static_assert(!base::Enum<int>);
 
+// is_signed_v / is_unsigned_v must be false for enums and non-arithmetic types.
+static_assert(base::is_signed_v<int>);
+static_assert(base::is_signed_v<double>);
+static_assert(!base::is_signed_v<unsigned int>);
+static_assert(!base::is_signed_v<bool>);
+static_assert(!base::is_signed_v<Color>);
+static_assert(!base::is_signed_v<SignedColor>);
+static_assert(!base::is_signed_v<UnscopedEnum>);
+static_assert(!base::is_signed_v<SampleObj>);
+
+static_assert(base::is_unsigned_v<unsigned int>);
+static_assert(base::is_unsigned_v<bool>);
+static_assert(!base::is_unsigned_v<int>);
+static_assert(!base::is_unsigned_v<double>);
+static_assert(!base::is_unsigned_v<Color>);
+static_assert(!base::is_unsigned_v<SignedColor>);
+static_assert(!base::is_unsigned_v<UnscopedEnum>);
+static_assert(!base::is_unsigned_v<SampleObj>);
+
+// is_scalar_v and pointer-width integer aliases.
+static_assert(base::is_scalar_v<int>);
+static_assert(base::is_scalar_v<const double>);
+static_assert(base::is_scalar_v<Color>);
+static_assert(base::is_scalar_v<const SignedColor>);
+static_assert(base::is_scalar_v<int *>);
+static_assert(base::is_scalar_v<const void *const>);
+static_assert(base::is_scalar_v<base::nullptr_t>);
+static_assert(base::is_scalar_v<int SampleObj::*>);
+static_assert(base::is_scalar_v<int (SampleObj::*)(int)>);
+static_assert(!base::is_scalar_v<SampleObj>);
+static_assert(!base::is_scalar_v<int[4]>);
+static_assert(!base::is_scalar_v<int &>);
+static_assert(!base::is_scalar_v<void>);
+static_assert(!base::is_scalar_v<void()>);
+
+static_assert(sizeof(base::uptr) == sizeof(void *));
+static_assert(sizeof(base::iptr) == sizeof(void *));
+static_assert(base::UnsignedIntegral<base::uptr>);
+static_assert(base::SignedIntegral<base::iptr>);
+
 static_assert(base::is_trivially_copyable_v<int>);
 static_assert(base::is_trivially_destructible_v<int>);
 static_assert(base::is_trivially_copy_constructible_v<int>);
@@ -107,6 +150,10 @@ constexpr int constexpr_utility_suite() {
     base::Pair p{1, 2};
     base::Pair q{1, 5};
     int res = (a == 100 && b == 3 && old == 9 && p < q && p != q) ? 1 : 0;
+    base::ignore = a;
+    base::ignore = 42;
+    base::ignore = base::ignore = p;
+    static_assert(noexcept(base::ignore = a));
     res += static_cast<int>(base::to_underlying(Color::Blue));
     int deferred = 0;
     {
@@ -181,6 +228,30 @@ TEST(TraitsUtilityTest, InvokeMemberPointersAndRefWrapper) {
     EXPECT_EQ(base::invoke(&SampleObj::value, obj), 7);
     base::invoke(&SampleObj::value, obj) = 19;
     EXPECT_EQ(obj.value, 19);
+}
+
+TEST(TraitsUtilityTest, IgnoreAndConstructDestroyAt) {
+    MoveOnly m(77);
+    base::ignore = m;
+    base::ignore = MoveOnly(88);
+    EXPECT_EQ(m.v, 77);
+
+    struct Tracked {
+        int *counter;
+        int val;
+
+        Tracked(int *c, int v) noexcept : counter(c), val(v) { ++(*counter); }
+
+        ~Tracked() { --(*counter); }
+    };
+
+    int alive = 0;
+    alignas(Tracked) unsigned char buf[sizeof(Tracked)];
+    Tracked *p = base::construct_at(reinterpret_cast<Tracked *>(buf), &alive, 123);
+    EXPECT_EQ(alive, 1);
+    EXPECT_EQ(p->val, 123);
+    base::destroy_at(p);
+    EXPECT_EQ(alive, 0);
 }
 
 } // namespace

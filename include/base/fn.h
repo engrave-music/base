@@ -68,17 +68,10 @@ struct FnRefBase {
     static consteval bool valid_target() {
         using Raw = remove_reference_t<F>;
         using Decayed = decay_t<F>;
-        if constexpr (is_fn_ref_v<remove_cvref_t<F>> || is_volatile_v<Raw>) {
+        if constexpr (is_fn_ref_v<remove_cvref_t<F>> || is_volatile_v<Raw> || is_member_pointer_v<Decayed>) {
             return false;
         } else if constexpr (RefWrapper<F>) {
             return valid_target<typename remove_cvref_t<F>::type &>();
-        } else if constexpr (is_member_pointer_v<Decayed>) {
-            constexpr bool invocable = IsNoexcept ? is_nothrow_invocable_r_v<R, Decayed, Args...> : is_invocable_r_v<R, Decayed, Args...>;
-            if constexpr (!invocable) {
-                return false;
-            } else {
-                return valid_callable_return<R, Decayed, Args...>();
-            }
         } else if constexpr (is_function_v<Raw> || (is_pointer_v<Decayed> && is_function_v<remove_pointer_t<Decayed>>) ) {
             constexpr bool invocable = IsNoexcept ? is_nothrow_invocable_r_v<R, Decayed, Args...> : is_invocable_r_v<R, Decayed, Args...>;
             if constexpr (!invocable) {
@@ -150,16 +143,6 @@ struct FnRefBase {
 
         if constexpr (RefWrapper<F>) {
             bind(fn.get());
-        } else if constexpr (is_member_pointer_v<Decayed>) {
-            if (!fn) {
-                storage_.obj = nullptr;
-                invoke_ = nullptr;
-                return;
-            }
-            storage_.obj = const_cast<void *>(static_cast<const void *>(base::addressof(fn)));
-            invoke_ = [](FnRefStorage s, Args &&...args) noexcept(IsNoexcept) -> R {
-                return detail::invoke_r_or_void<R>(*static_cast<const Decayed *>(s.obj), base::forward<Args>(args)...);
-            };
         } else if constexpr (is_function_v<Raw>) {
             using FnPtr = Raw *;
             storage_.fn = reinterpret_cast<void (*)()>(&fn);

@@ -11,7 +11,7 @@ struct Counter {
 
     int value;
 
-    explicit Counter(int v = 0) : value(v) { ++alive; }
+    explicit Counter(int v = 0) noexcept : value(v) { ++alive; }
 
     Counter(const Counter &o) : value(o.value) {
         ++alive;
@@ -79,6 +79,129 @@ struct Immovable {
     Immovable &operator=(Immovable &&) = delete;
 };
 
+struct NonTrivialDefault {
+    int x;
+
+    constexpr NonTrivialDefault() noexcept : x(42) {}
+
+    constexpr explicit NonTrivialDefault(int v) noexcept : x(v) {}
+};
+
+static_assert(!base::is_trivially_default_constructible_v<NonTrivialDefault>);
+static_assert(base::is_trivially_copyable_v<NonTrivialDefault>);
+
+struct NoDefault {
+    int x;
+
+    NoDefault() = delete;
+
+    constexpr explicit NoDefault(int v) noexcept : x(v) {}
+};
+
+struct ThrowingCopyNothrowMove {
+    static inline int alive = 0;
+    static inline int throws_on_copy = 0;
+    static inline int throws_on_value = 0;
+
+    int value;
+
+    explicit ThrowingCopyNothrowMove(int v) : value(v) {
+        if (throws_on_value) {
+            throw 1;
+        }
+        ++alive;
+    }
+
+    ThrowingCopyNothrowMove(const ThrowingCopyNothrowMove &o) : value(o.value) {
+        if (throws_on_copy) {
+            throw 2;
+        }
+        ++alive;
+    }
+
+    ThrowingCopyNothrowMove(ThrowingCopyNothrowMove &&o) noexcept : value(base::exchange(o.value, -1)) { ++alive; }
+
+    ThrowingCopyNothrowMove &operator=(const ThrowingCopyNothrowMove &o) {
+        if (throws_on_copy) {
+            throw 3;
+        }
+        value = o.value;
+        return *this;
+    }
+
+    ThrowingCopyNothrowMove &operator=(ThrowingCopyNothrowMove &&o) noexcept {
+        value = base::exchange(o.value, -1);
+        return *this;
+    }
+
+    ThrowingCopyNothrowMove &operator=(int v) {
+        if (throws_on_value) {
+            throw 4;
+        }
+        value = v;
+        return *this;
+    }
+
+    ~ThrowingCopyNothrowMove() { --alive; }
+
+    static void reset() {
+        alive = 0;
+        throws_on_copy = 0;
+        throws_on_value = 0;
+    }
+};
+
+struct ThrowingCopyAndMove {
+    int value = 0;
+
+    ThrowingCopyAndMove() = default;
+
+    explicit ThrowingCopyAndMove(int v) : value(v) {}
+
+    ThrowingCopyAndMove(const ThrowingCopyAndMove &o) : value(o.value) {}
+
+    ThrowingCopyAndMove(ThrowingCopyAndMove &&o) : value(o.value) {}
+
+    ThrowingCopyAndMove &operator=(const ThrowingCopyAndMove &o) {
+        value = o.value;
+        return *this;
+    }
+
+    ThrowingCopyAndMove &operator=(ThrowingCopyAndMove &&o) {
+        value = o.value;
+        return *this;
+    }
+};
+
+// NullOptT must not be default-constructible.
+static_assert(!base::is_default_constructible_v<base::NullOptT>);
+
+// LWG 3836: Optional<bool> and Expected<bool, E> must not convert from other Optional/Expected via operator bool.
+static_assert(!base::is_constructible_v<base::Optional<bool>, base::Optional<int>>);
+static_assert(!base::is_constructible_v<base::Optional<bool>, const base::Optional<int> &>);
+static_assert(!base::is_constructible_v<base::Optional<const bool>, base::Optional<int>>);
+static_assert(base::is_constructible_v<base::Optional<bool>, bool>);
+static_assert(base::is_constructible_v<base::Optional<bool>, int>);
+
+static_assert(!base::is_constructible_v<base::Expected<bool, int>, base::Expected<int, int>>);
+static_assert(!base::is_constructible_v<base::Expected<bool, int>, const base::Expected<int, int> &>);
+static_assert(!base::is_constructible_v<base::Expected<bool, int>, base::Expected<void, int>>);
+static_assert(!base::is_constructible_v<base::Expected<const bool, int>, base::Expected<int, int>>);
+static_assert(base::is_constructible_v<base::Expected<bool, int>, bool>);
+
+// Expected::emplace requires nothrow constructibility (ISO C++23 [expected.object.assign]).
+template <class Exp, class... Args>
+concept CanEmplace = requires(Exp &e, Args &&...args) { e.emplace(base::forward<Args>(args)...); };
+
+static_assert(!CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
+static_assert(CanEmplace<base::Expected<Counter, int>, int>);
+
+// Expected assignment is deleted when cross-alternative staging cannot be made exception-safe without try/catch.
+static_assert(!base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(!base::is_move_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(base::is_copy_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
+static_assert(base::is_move_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
+
 // Triviality & special member preservation static_asserts.
 static_assert(base::is_trivially_copyable_v<base::Optional<int>>);
 static_assert(base::is_trivially_destructible_v<base::Optional<int>>);
@@ -105,6 +228,71 @@ static_assert(!base::is_copy_constructible_v<base::Expected<MoveOnlyTracked, int
 static_assert(base::is_move_constructible_v<base::Expected<MoveOnlyTracked, int>>);
 static_assert(!base::is_copy_constructible_v<base::Expected<void, MoveOnlyTracked>>);
 static_assert(base::is_move_constructible_v<base::Expected<void, MoveOnlyTracked>>);
+
+consteval int consteval_optional_mutations() {
+    // int: emplace, operator=, swap, reset, opt = {}.
+    base::Optional<int> oi;
+    oi.emplace(10);
+    oi = 20;
+    base::Optional<int> oi2;
+    oi.swap(oi2);
+    if (oi.has_value() || !oi2.has_value() || *oi2 != 20) return -1;
+    oi2 = {};
+    if (oi2.has_value()) return -2;
+
+    // NonTrivialDefault: emplace, operator=, swap, reset, opt = {}.
+    base::Optional<NonTrivialDefault> on;
+    on.emplace(7);
+    if (!on || on->x != 7) return -3;
+    on = NonTrivialDefault(11);
+    base::Optional<NonTrivialDefault> on2;
+    on.swap(on2);
+    if (on.has_value() || !on2 || on2->x != 11) return -4;
+    on.emplace(19);
+    on.swap(on2);
+    if (on->x != 11 || on2->x != 19) return -5;
+    on = {};
+    if (on.has_value()) return -6;
+
+    // NoDefault: emplace & swap from empty.
+    base::Optional<NoDefault> nd;
+    nd.emplace(5);
+    base::Optional<NoDefault> nd2;
+    nd.swap(nd2);
+    if (nd.has_value() || !nd2 || nd2->x != 5) return -7;
+
+    return on2->x + nd2->x;
+}
+
+static_assert(consteval_optional_mutations() == 24);
+
+consteval int consteval_expected_mutations() {
+    base::Expected<int, int> ei(base::unexpect, 3);
+    ei.emplace(10);
+    if (!ei || *ei != 10) return -1;
+    ei = base::Unexpected(4);
+    if (ei || ei.error() != 4) return -2;
+    ei = 15;
+    if (!ei || *ei != 15) return -3;
+
+    base::Expected<NonTrivialDefault, NonTrivialDefault> en(base::unexpect, 2);
+    en.emplace(9);
+    if (!en || en->x != 9) return -4;
+    en = base::Unexpected(NonTrivialDefault(6));
+    if (en || en.error().x != 6) return -5;
+    en = NonTrivialDefault(12);
+    if (!en || en->x != 12) return -6;
+
+    base::Expected<void, NonTrivialDefault> ev;
+    ev = base::Unexpected(NonTrivialDefault(8));
+    if (ev || ev.error().x != 8) return -7;
+    ev.emplace();
+    if (!ev) return -8;
+
+    return *ei + en->x;
+}
+
+static_assert(consteval_expected_mutations() == 27);
 
 // Constexpr evaluation checks.
 constexpr int constexpr_optional_checks() {
@@ -295,6 +483,88 @@ TEST(ExpectedTest, VoidSpecializationAndMonadic) {
         EXPECT_EQ(Counter::alive, 1); // t2 still holds Counter(404)
     }
     EXPECT_EQ(Counter::alive, 0);
+}
+
+TEST(OptionalTest, EmptyBraceAssignmentResetsScalarsAndClasses) {
+    base::Optional<int> oi = 5;
+    EXPECT_TRUE(oi.has_value());
+    oi = {};
+    EXPECT_FALSE(oi.has_value());
+    oi = 42;
+    EXPECT_TRUE(oi.has_value());
+    EXPECT_EQ(*oi, 42);
+
+    base::Optional<double> od = 3.5;
+    od = {};
+    EXPECT_FALSE(od.has_value());
+
+    int x = 1;
+    base::Optional<int *> op = &x;
+    op = {};
+    EXPECT_FALSE(op.has_value());
+
+    struct NonScalarAgg {
+        int a = 9;
+    };
+
+    base::Optional<NonScalarAgg> oa = NonScalarAgg{3};
+    oa = {};
+    EXPECT_FALSE(oa.has_value());
+
+    base::Optional<NonTrivialDefault> oc = NonTrivialDefault(7);
+    oc = {};
+    EXPECT_FALSE(oc.has_value());
+}
+
+TEST(ExpectedTest, ExceptionSafeCrossAlternativeAssignmentNoDoubleDestroy) {
+    ThrowingCopyNothrowMove::reset();
+    {
+        base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove> a(base::in_place, 10);
+        base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove> e(base::unexpect, 99);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 2);
+
+        // T -> E copy assignment throws during E copy construction: old T must stay alive and intact.
+        ThrowingCopyNothrowMove::throws_on_copy = 1;
+        EXPECT_THROW(a = e, int);
+        EXPECT_TRUE(a.has_value());
+        EXPECT_EQ(a->value, 10);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 2);
+
+        // E -> T copy assignment throws during T copy construction: old E must stay alive and intact.
+        EXPECT_THROW(e = a, int);
+        EXPECT_FALSE(e.has_value());
+        EXPECT_EQ(e.error().value, 99);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 2);
+
+        // T -> E via const Unexpected assignment throws: old T stays alive.
+        ThrowingCopyNothrowMove::throws_on_copy = 0;
+        base::Unexpected<ThrowingCopyNothrowMove> uerr(base::in_place, 77);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
+        ThrowingCopyNothrowMove::throws_on_copy = 1;
+        EXPECT_THROW(a = uerr, int);
+        EXPECT_TRUE(a.has_value());
+        EXPECT_EQ(a->value, 10);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
+
+        // E -> T via value assignment throws: old E stays alive.
+        ThrowingCopyNothrowMove::throws_on_copy = 0;
+        ThrowingCopyNothrowMove::throws_on_value = 1;
+        EXPECT_THROW(e = 123, int);
+        EXPECT_FALSE(e.has_value());
+        EXPECT_EQ(e.error().value, 99);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
+
+        // Non-throwing cross-alternative assignment succeeds cleanly after failed attempts.
+        ThrowingCopyNothrowMove::throws_on_value = 0;
+        a = e;
+        EXPECT_FALSE(a.has_value());
+        EXPECT_EQ(a.error().value, 99);
+        e = 55;
+        EXPECT_TRUE(e.has_value());
+        EXPECT_EQ(e->value, 55);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
+    }
+    EXPECT_EQ(ThrowingCopyNothrowMove::alive, 0);
 }
 
 } // namespace

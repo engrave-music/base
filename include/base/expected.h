@@ -96,6 +96,23 @@ class Expected {
     template <class T2, class E2>
     friend class Expected;
 
+    static constexpr bool kCanCopyAssign = is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> &&
+                                           is_copy_assignable_v<E> &&
+                                           (is_nothrow_copy_constructible_v<T> || is_nothrow_move_constructible_v<T>) &&
+                                           (is_nothrow_copy_constructible_v<E> || is_nothrow_move_constructible_v<E>);
+
+    static constexpr bool kTrivialCopyAssign =
+        kCanCopyAssign && is_trivially_copy_constructible_v<T> && is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T> &&
+        is_trivially_copy_constructible_v<E> && is_trivially_copy_assignable_v<E> && is_trivially_destructible_v<E>;
+
+    static constexpr bool kCanMoveAssign = is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> &&
+                                           is_move_assignable_v<E> && is_nothrow_move_constructible_v<T> &&
+                                           is_nothrow_move_constructible_v<E>;
+
+    static constexpr bool kTrivialMoveAssign =
+        kCanMoveAssign && is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T> &&
+        is_trivially_move_constructible_v<E> && is_trivially_move_assignable_v<E> && is_trivially_destructible_v<E>;
+
 public:
     using value_type = T;
     using error_type = E;
@@ -115,9 +132,9 @@ public:
                  !(is_trivially_copy_constructible_v<T> && is_trivially_copy_constructible_v<E>) )
         : storage_(detail::ExpectedUninitTag{}), has_val_(other.has_val_) {
         if (other.has_val_) {
-            detail::construct_at(base::addressof(storage_.val_), other.storage_.val_);
+            construct_val(other.storage_.val_);
         } else {
-            detail::construct_at(base::addressof(storage_.err_), other.storage_.err_);
+            construct_err(other.storage_.err_);
         }
     }
 
@@ -135,9 +152,9 @@ public:
                  !(is_trivially_move_constructible_v<T> && is_trivially_move_constructible_v<E>) )
         : storage_(detail::ExpectedUninitTag{}), has_val_(other.has_val_) {
         if (other.has_val_) {
-            detail::construct_at(base::addressof(storage_.val_), base::move(other.storage_.val_));
+            construct_val(base::move(other.storage_.val_));
         } else {
-            detail::construct_at(base::addressof(storage_.err_), base::move(other.storage_.err_));
+            construct_err(base::move(other.storage_.err_));
         }
     }
 
@@ -165,9 +182,10 @@ public:
     constexpr explicit(!is_convertible_v<G, E>) Expected(Unexpected<G> &&u) noexcept(is_nothrow_constructible_v<E, G>)
         : storage_(unexpect, base::move(u.error())), has_val_(false) {}
 
-    template <class U = T>
+    template <class U = remove_cv_t<T>>
         requires(!SameAs<remove_cvref_t<U>, Expected> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, UnexpectT> &&
-                 !detail::is_unexpected_v<remove_cvref_t<U>> && is_constructible_v<T, U>)
+                 !detail::is_unexpected_v<remove_cvref_t<U>> &&
+                 !(SameAs<remove_cv_t<T>, bool> && detail::is_expected_v<remove_cvref_t<U>>) && is_constructible_v<T, U>)
     constexpr explicit(!is_convertible_v<U, T>) Expected(U &&val) noexcept(is_nothrow_constructible_v<T, U>)
         : storage_(in_place, base::forward<U>(val)), has_val_(true) {}
 
@@ -178,28 +196,20 @@ public:
     constexpr ~Expected() { destroy_active(); }
 
     constexpr Expected &operator=(const Expected &)
-        requires(is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> && is_copy_assignable_v<E> &&
-                 is_trivially_copy_constructible_v<T> && is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T> &&
-                 is_trivially_copy_constructible_v<E> && is_trivially_copy_assignable_v<E> && is_trivially_destructible_v<E>)
+        requires(kTrivialCopyAssign)
     = default;
 
     constexpr Expected &operator=(const Expected &other) noexcept(is_nothrow_copy_constructible_v<T> && is_nothrow_copy_assignable_v<T> &&
                                                                   is_nothrow_copy_constructible_v<E> && is_nothrow_copy_assignable_v<E>)
-        requires(is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> && is_copy_assignable_v<E> &&
-                 !(is_trivially_copy_constructible_v<T> && is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T> &&
-                   is_trivially_copy_constructible_v<E> && is_trivially_copy_assignable_v<E> && is_trivially_destructible_v<E>) )
+        requires(kCanCopyAssign && !kTrivialCopyAssign)
     {
         if (this == base::addressof(other)) return *this;
         if (has_val_ && other.has_val_) {
             storage_.val_ = other.storage_.val_;
         } else if (has_val_) {
-            detail::destroy_at(base::addressof(storage_.val_));
-            detail::construct_at(base::addressof(storage_.err_), other.storage_.err_);
-            has_val_ = false;
+            reinit_err(other.storage_.err_);
         } else if (other.has_val_) {
-            detail::destroy_at(base::addressof(storage_.err_));
-            detail::construct_at(base::addressof(storage_.val_), other.storage_.val_);
-            has_val_ = true;
+            reinit_val(other.storage_.val_);
         } else {
             storage_.err_ = other.storage_.err_;
         }
@@ -207,32 +217,24 @@ public:
     }
 
     Expected &operator=(const Expected &)
-        requires(!(is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> && is_copy_assignable_v<E>) )
+        requires(!kCanCopyAssign)
     = delete;
 
     constexpr Expected &operator=(Expected &&)
-        requires(is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> && is_move_assignable_v<E> &&
-                 is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T> &&
-                 is_trivially_move_constructible_v<E> && is_trivially_move_assignable_v<E> && is_trivially_destructible_v<E>)
+        requires(kTrivialMoveAssign)
     = default;
 
     constexpr Expected &operator=(Expected &&other) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_move_assignable_v<T> &&
                                                              is_nothrow_move_constructible_v<E> && is_nothrow_move_assignable_v<E>)
-        requires(is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> && is_move_assignable_v<E> &&
-                 !(is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T> &&
-                   is_trivially_move_constructible_v<E> && is_trivially_move_assignable_v<E> && is_trivially_destructible_v<E>) )
+        requires(kCanMoveAssign && !kTrivialMoveAssign)
     {
         if (this == base::addressof(other)) return *this;
         if (has_val_ && other.has_val_) {
             storage_.val_ = base::move(other.storage_.val_);
         } else if (has_val_) {
-            detail::destroy_at(base::addressof(storage_.val_));
-            detail::construct_at(base::addressof(storage_.err_), base::move(other.storage_.err_));
-            has_val_ = false;
+            reinit_err(base::move(other.storage_.err_));
         } else if (other.has_val_) {
-            detail::destroy_at(base::addressof(storage_.err_));
-            detail::construct_at(base::addressof(storage_.val_), base::move(other.storage_.val_));
-            has_val_ = true;
+            reinit_val(base::move(other.storage_.val_));
         } else {
             storage_.err_ = base::move(other.storage_.err_);
         }
@@ -240,30 +242,28 @@ public:
     }
 
     Expected &operator=(Expected &&)
-        requires(!(is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> && is_move_assignable_v<E>) )
+        requires(!kCanMoveAssign)
     = delete;
 
-    template <class U = T>
+    template <class U = remove_cv_t<T>>
         requires(!SameAs<remove_cvref_t<U>, Expected> && !detail::is_unexpected_v<remove_cvref_t<U>> && is_constructible_v<T, U> &&
-                 is_assignable_v<T &, U>)
-    constexpr Expected &operator=(U &&val) {
+                 is_assignable_v<T &, U> && (is_nothrow_constructible_v<T, U> || is_nothrow_move_constructible_v<T>) )
+    constexpr Expected &operator=(U &&val) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
         if (has_val_) {
             storage_.val_ = base::forward<U>(val);
         } else {
-            detail::destroy_at(base::addressof(storage_.err_));
-            detail::construct_at(base::addressof(storage_.val_), base::forward<U>(val));
-            has_val_ = true;
+            reinit_val(base::forward<U>(val));
         }
         return *this;
     }
 
     template <class G>
-        requires(is_constructible_v<E, const G &> && is_assignable_v<E &, const G &>)
-    constexpr Expected &operator=(const Unexpected<G> &u) {
+        requires(is_constructible_v<E, const G &> && is_assignable_v<E &, const G &> &&
+                 (is_nothrow_constructible_v<E, const G &> || is_nothrow_move_constructible_v<E>) )
+    constexpr Expected &operator=(const Unexpected<G> &u) noexcept(is_nothrow_constructible_v<E, const G &> &&
+                                                                   is_nothrow_assignable_v<E &, const G &>) {
         if (has_val_) {
-            detail::destroy_at(base::addressof(storage_.val_));
-            detail::construct_at(base::addressof(storage_.err_), u.error());
-            has_val_ = false;
+            reinit_err(u.error());
         } else {
             storage_.err_ = u.error();
         }
@@ -271,12 +271,11 @@ public:
     }
 
     template <class G>
-        requires(is_constructible_v<E, G> && is_assignable_v<E &, G>)
-    constexpr Expected &operator=(Unexpected<G> &&u) {
+        requires(is_constructible_v<E, G> && is_assignable_v<E &, G> &&
+                 (is_nothrow_constructible_v<E, G> || is_nothrow_move_constructible_v<E>) )
+    constexpr Expected &operator=(Unexpected<G> &&u) noexcept(is_nothrow_constructible_v<E, G> && is_nothrow_assignable_v<E &, G>) {
         if (has_val_) {
-            detail::destroy_at(base::addressof(storage_.val_));
-            detail::construct_at(base::addressof(storage_.err_), base::move(u.error()));
-            has_val_ = false;
+            reinit_err(base::move(u.error()));
         } else {
             storage_.err_ = base::move(u.error());
         }
@@ -284,10 +283,10 @@ public:
     }
 
     template <class... Args>
-        requires(is_constructible_v<T, Args...>)
-    constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        requires(is_nothrow_constructible_v<T, Args...>)
+    constexpr T &emplace(Args &&...args) noexcept {
         destroy_active();
-        detail::construct_at(base::addressof(storage_.val_), base::forward<Args>(args)...);
+        construct_val(base::forward<Args>(args)...);
         has_val_ = true;
         return storage_.val_;
     }
@@ -566,11 +565,69 @@ private:
     constexpr explicit Expected(detail::ExpectedTransformErrTag tag, F &&f, Arg &&arg)
         : storage_(tag, base::forward<F>(f), base::forward<Arg>(arg)), has_val_(false) {}
 
+    template <class... Args>
+    constexpr void construct_val(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        if consteval {
+            if constexpr (is_trivially_destructible_v<T> && is_trivially_destructible_v<E> && is_trivially_move_assignable_v<T> &&
+                          is_trivially_move_assignable_v<E>) {
+                storage_ = Storage(in_place, base::forward<Args>(args)...);
+                return;
+            } else if constexpr (is_trivially_default_constructible_v<T> && is_trivially_move_assignable_v<T>) {
+                storage_.val_ = T(base::forward<Args>(args)...);
+                return;
+            }
+        }
+        base::construct_at(base::addressof(storage_.val_), base::forward<Args>(args)...);
+    }
+
+    template <class... Args>
+    constexpr void construct_err(Args &&...args) noexcept(is_nothrow_constructible_v<E, Args...>) {
+        if consteval {
+            if constexpr (is_trivially_destructible_v<T> && is_trivially_destructible_v<E> && is_trivially_move_assignable_v<T> &&
+                          is_trivially_move_assignable_v<E>) {
+                storage_ = Storage(unexpect, base::forward<Args>(args)...);
+                return;
+            } else if constexpr (is_trivially_default_constructible_v<E> && is_trivially_move_assignable_v<E>) {
+                storage_.err_ = E(base::forward<Args>(args)...);
+                return;
+            }
+        }
+        base::construct_at(base::addressof(storage_.err_), base::forward<Args>(args)...);
+    }
+
+    template <class... Args>
+    constexpr void reinit_val(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        if constexpr (is_nothrow_constructible_v<T, Args...>) {
+            base::destroy_at(base::addressof(storage_.err_));
+            construct_val(base::forward<Args>(args)...);
+            has_val_ = true;
+        } else {
+            T tmp(base::forward<Args>(args)...);
+            base::destroy_at(base::addressof(storage_.err_));
+            construct_val(base::move(tmp));
+            has_val_ = true;
+        }
+    }
+
+    template <class... Args>
+    constexpr void reinit_err(Args &&...args) noexcept(is_nothrow_constructible_v<E, Args...>) {
+        if constexpr (is_nothrow_constructible_v<E, Args...>) {
+            base::destroy_at(base::addressof(storage_.val_));
+            construct_err(base::forward<Args>(args)...);
+            has_val_ = false;
+        } else {
+            E tmp(base::forward<Args>(args)...);
+            base::destroy_at(base::addressof(storage_.val_));
+            construct_err(base::move(tmp));
+            has_val_ = false;
+        }
+    }
+
     constexpr void destroy_active() noexcept {
         if (has_val_) {
-            detail::destroy_at(base::addressof(storage_.val_));
+            base::destroy_at(base::addressof(storage_.val_));
         } else {
-            detail::destroy_at(base::addressof(storage_.err_));
+            base::destroy_at(base::addressof(storage_.err_));
         }
     }
 
@@ -602,7 +659,7 @@ public:
         requires(is_copy_constructible_v<E> && !is_trivially_copy_constructible_v<E>)
         : storage_(), has_val_(other.has_val_) {
         if (!other.has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), other.storage_.err_);
+            construct_err(other.storage_.err_);
         }
     }
 
@@ -618,7 +675,7 @@ public:
         requires(is_move_constructible_v<E> && !is_trivially_move_constructible_v<E>)
         : storage_(), has_val_(other.has_val_) {
         if (!other.has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), base::move(other.storage_.err_));
+            construct_err(base::move(other.storage_.err_));
         }
     }
 
@@ -661,7 +718,7 @@ public:
             return *this;
         }
         if (has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), other.storage_.err_);
+            construct_err(other.storage_.err_);
             has_val_ = false;
         } else if (other.has_val_) {
             destroy_err();
@@ -690,7 +747,7 @@ public:
             return *this;
         }
         if (has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), base::move(other.storage_.err_));
+            construct_err(base::move(other.storage_.err_));
             has_val_ = false;
         } else if (other.has_val_) {
             destroy_err();
@@ -707,9 +764,10 @@ public:
 
     template <class G>
         requires(is_constructible_v<E, const G &> && is_assignable_v<E &, const G &>)
-    constexpr Expected &operator=(const Unexpected<G> &u) {
+    constexpr Expected &operator=(const Unexpected<G> &u) noexcept(is_nothrow_constructible_v<E, const G &> &&
+                                                                   is_nothrow_assignable_v<E &, const G &>) {
         if (has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), u.error());
+            construct_err(u.error());
             has_val_ = false;
         } else {
             storage_.err_ = u.error();
@@ -719,9 +777,9 @@ public:
 
     template <class G>
         requires(is_constructible_v<E, G> && is_assignable_v<E &, G>)
-    constexpr Expected &operator=(Unexpected<G> &&u) {
+    constexpr Expected &operator=(Unexpected<G> &&u) noexcept(is_nothrow_constructible_v<E, G> && is_nothrow_assignable_v<E &, G>) {
         if (has_val_) {
-            detail::construct_at(base::addressof(storage_.err_), base::move(u.error()));
+            construct_err(base::move(u.error()));
             has_val_ = false;
         } else {
             storage_.err_ = base::move(u.error());
@@ -957,9 +1015,20 @@ private:
     constexpr explicit Expected(detail::ExpectedTransformErrTag tag, F &&f, Arg &&arg)
         : storage_(tag, base::forward<F>(f), base::forward<Arg>(arg)), has_val_(false) {}
 
+    template <class... Args>
+    constexpr void construct_err(Args &&...args) noexcept(is_nothrow_constructible_v<E, Args...>) {
+        if consteval {
+            if constexpr (is_trivially_destructible_v<E> && is_trivially_move_assignable_v<E>) {
+                storage_ = Storage(unexpect, base::forward<Args>(args)...);
+                return;
+            }
+        }
+        base::construct_at(base::addressof(storage_.err_), base::forward<Args>(args)...);
+    }
+
     constexpr void destroy_err() noexcept {
         if (!has_val_) {
-            detail::destroy_at(base::addressof(storage_.err_));
+            base::destroy_at(base::addressof(storage_.err_));
         }
     }
 

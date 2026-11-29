@@ -6,12 +6,16 @@
 namespace base {
 
 struct NullOptT {
-    explicit constexpr NullOptT() = default;
+    struct Tag {
+        explicit constexpr Tag() = default;
+    };
+
+    explicit constexpr NullOptT(Tag) noexcept {}
 };
 
 using nullopt_t = NullOptT;
 
-inline constexpr NullOptT nullopt{};
+inline constexpr NullOptT nullopt{NullOptT::Tag{}};
 
 template <class T>
 class Optional;
@@ -82,9 +86,9 @@ public:
     constexpr explicit Optional(InPlaceT, Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>)
         : storage_(in_place, base::forward<Args>(args)...), engaged_(true) {}
 
-    template <class U = T>
+    template <class U = remove_cv_t<T>>
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
-                 is_constructible_v<T, U>)
+                 !(SameAs<remove_cv_t<T>, bool> && detail::is_optional_v<remove_cvref_t<U>>) && is_constructible_v<T, U>)
     constexpr explicit(!is_convertible_v<U, T>) Optional(U &&val) noexcept(is_nothrow_constructible_v<T, U>)
         : storage_(in_place, base::forward<U>(val)), engaged_(true) {}
 
@@ -151,9 +155,9 @@ public:
         requires(!(is_move_constructible_v<T> && is_move_assignable_v<T>) )
     = delete;
 
-    template <class U = T>
-        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> && is_constructible_v<T, U> &&
-                 is_assignable_v<T &, U>)
+    template <class U = remove_cv_t<T>>
+        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> &&
+                 !(is_scalar_v<T> && SameAs<T, decay_t<U>>) && is_constructible_v<T, U> && is_assignable_v<T &, U>)
     constexpr Optional &operator=(U &&val) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
         if (engaged_) {
             storage_.value_ = base::forward<U>(val);
@@ -221,7 +225,7 @@ public:
 
     constexpr void reset() noexcept {
         if (engaged_) {
-            detail::destroy_at(base::addressof(storage_.value_));
+            base::destroy_at(base::addressof(storage_.value_));
             engaged_ = false;
         }
     }
@@ -356,7 +360,14 @@ private:
 
     template <class... Args>
     constexpr void construct(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
-        detail::construct_at(base::addressof(storage_.value_), base::forward<Args>(args)...);
+        if consteval {
+            if constexpr (is_trivially_destructible_v<T> && is_trivially_move_assignable_v<T>) {
+                storage_ = Storage(in_place, base::forward<Args>(args)...);
+                engaged_ = true;
+                return;
+            }
+        }
+        base::construct_at(base::addressof(storage_.value_), base::forward<Args>(args)...);
         engaged_ = true;
     }
 

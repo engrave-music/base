@@ -180,7 +180,19 @@ constexpr invoke_result_t<F, Args...> invoke(F &&f, Args &&...args) noexcept(is_
 
 namespace detail {
 
+struct IgnoreT {
+    template <class T>
+    constexpr const IgnoreT &operator=(const T &) const noexcept {
+        return *this;
+    }
+};
+
+} // namespace detail
+
+inline constexpr detail::IgnoreT ignore{};
+
 template <class T, class... Args>
+    requires(is_constructible_v<T, Args...>)
 constexpr T *construct_at(T *p, Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
     if consteval {
         if constexpr (is_trivially_default_constructible_v<T> && is_assignable_v<T &, T>) {
@@ -188,15 +200,24 @@ constexpr T *construct_at(T *p, Args &&...args) noexcept(is_nothrow_constructibl
             return p;
         }
     }
-    return ::new (static_cast<void *>(p), PlacementTag{}) T(base::forward<Args>(args)...);
+    return ::new (static_cast<void *>(p), detail::PlacementTag{}) T(base::forward<Args>(args)...);
 }
 
 template <class T>
 constexpr void destroy_at(T *p) noexcept {
-    if constexpr (!is_trivially_destructible_v<T>) {
+    if constexpr (is_array_v<T>) {
+        for (auto &elem : *p) {
+            base::destroy_at(base::addressof(elem));
+        }
+    } else if constexpr (!is_trivially_destructible_v<T>) {
         p->~T();
     }
 }
+
+namespace detail {
+
+using base::construct_at;
+using base::destroy_at;
 
 } // namespace detail
 

@@ -14,15 +14,15 @@ Zero-std, macro-free, module-ready C++23 foundational vocabulary library for `en
 
 | Header | Contents |
 | --- | --- |
-| `base/traits.h` | Fixed-width & size aliases (`u8`..`u64`, `i8`..`i64`, `usize`, `isize`), core type traits, `INVOKE` traits (`invoke_result_t`, `is_invocable_r_v`), and core concepts (`SameAs`, `DerivedFrom`, `ConvertibleTo`, `Integral`, `FloatingPoint`, `Enum`, `Invocable`). |
-| `base/utility.h` | `addressof`, `move`, `forward`, `exchange`, `swap`, `declval`, `in_place`, `Pair<A, B>`, `to_underlying`, `Defer` (RAII scope exit), `invoke`. |
+| `base/traits.h` | Fixed-width, pointer-width & size aliases (`u8`..`u64`, `i8`..`i64`, `uptr`, `iptr`, `usize`, `isize`), core type traits (`is_scalar_v`, `is_signed_v`, `is_unsigned_v`, ...), `INVOKE` traits (`invoke_result_t`, `is_invocable_r_v`), and core concepts (`SameAs`, `DerivedFrom`, `ConvertibleTo`, `Integral`, `FloatingPoint`, `Enum`, `Invocable`). |
+| `base/utility.h` | `addressof`, `move`, `forward`, `exchange`, `swap`, `declval`, `in_place`, `ignore`, `construct_at`, `destroy_at`, `Pair<A, B>`, `to_underlying`, `Defer` (RAII scope exit), `invoke`. |
 | `base/str_view.h` | `constexpr` `StrView` (`substr`, `find`, `rfind`, `find_first_of`, `find_last_of`, `starts_with`, `ends_with`, `contains`, `remove_prefix`, `remove_suffix`, `compare`, `fnv1a_64`, zero-header string interop). |
 | `base/span.h` | `Span<T, Extent>` (dynamic and fixed extent, `Span<T>` to `Span<const T>` qualification conversion, `first`, `last`, `subspan`, `as_bytes`, `as_writable_bytes`, contiguous container interop). |
 | `base/array.h` | Aggregate `Array<T, N>` (including `N == 0` specialization), comparisons, CTAD. |
 | `base/optional.h` | `Optional<T>`, `NullOptT` / `nullopt`, monadic `and_then` / `transform` / `or_else`. |
 | `base/expected.h` | `Expected<T, E>`, `Expected<void, E>`, `Unexpected<E>`, `unexpect`, monadic `and_then` / `transform` / `or_else` / `transform_error`. |
-| `base/fn.h` | 16-byte trivially copyable `FnRef<R(Args...)>` (`const`/`noexcept` qualifiers, member pointers, `nontype<V>` unbound/bound targets, `.get()` reference-wrapper unwrapping). |
-| `base/algo.h` | `min`, `max`, `clamp`, `find`, `find_if`, `any_of`, `all_of`, `none_of`, `count_if`, `lower_bound`, `upper_bound`, `equal`, `copy`, `fill`, `reverse`, `lexicographical_compare`, `sort` (introsort). |
+| `base/fn.h` | 16-byte trivially copyable `FnRef<R(Args...)>` (`const`/`noexcept` qualifiers, `nontype<V>` unbound/bound targets & member pointers, `.get()` reference-wrapper unwrapping). |
+| `base/algo.h` | `Less` (strict total order on pointers), `min`, `max`, `clamp`, `find`, `find_if`, `any_of`, `all_of`, `none_of`, `count_if`, `lower_bound`, `upper_bound`, `equal`, `copy`, `fill`, `reverse`, `lexicographical_compare`, `insertion_sort`, `sort` (introsort), `stable_sort` (in-place and scratch-buffer). |
 | `base/base.h` | Umbrella header including all Tier 1 headers. |
 
 ## Building and Testing (Bazel)
