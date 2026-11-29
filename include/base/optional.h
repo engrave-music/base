@@ -1,0 +1,430 @@
+#pragma once
+
+#include "base/traits.h"
+#include "base/utility.h"
+
+namespace base {
+
+struct NullOptT {
+    explicit constexpr NullOptT() = default;
+};
+
+using nullopt_t = NullOptT;
+
+inline constexpr NullOptT nullopt{};
+
+template <class T>
+class Optional;
+
+namespace detail {
+
+template <class T>
+inline constexpr bool is_optional_v = false;
+
+template <class T>
+inline constexpr bool is_optional_v<Optional<T>> = true;
+
+struct OptionalTransformTag {};
+
+} // namespace detail
+
+template <class T>
+class Optional {
+    static_assert(!is_reference_v<T>, "base::Optional cannot hold a reference type");
+    static_assert(!is_void_v<T>, "base::Optional cannot hold void");
+    static_assert(!SameAs<remove_cv_t<T>, NullOptT>, "base::Optional cannot hold NullOptT");
+    static_assert(!SameAs<remove_cv_t<T>, InPlaceT>, "base::Optional cannot hold InPlaceT");
+
+    template <class U>
+    friend class Optional;
+
+public:
+    using value_type = T;
+
+    constexpr Optional() noexcept : engaged_(false) {}
+
+    constexpr Optional(NullOptT) noexcept : engaged_(false) {}
+
+    constexpr Optional(const Optional &)
+        requires(is_copy_constructible_v<T> && is_trivially_copy_constructible_v<T>)
+    = default;
+
+    constexpr Optional(const Optional &other) noexcept(is_nothrow_copy_constructible_v<T>)
+        requires(is_copy_constructible_v<T> && !is_trivially_copy_constructible_v<T>)
+        : engaged_(false) {
+        if (other.engaged_) {
+            construct(other.storage_.value_);
+        }
+    }
+
+    Optional(const Optional &)
+        requires(!is_copy_constructible_v<T>)
+    = delete;
+
+    constexpr Optional(Optional &&)
+        requires(is_move_constructible_v<T> && is_trivially_move_constructible_v<T>)
+    = default;
+
+    constexpr Optional(Optional &&other) noexcept(is_nothrow_move_constructible_v<T>)
+        requires(is_move_constructible_v<T> && !is_trivially_move_constructible_v<T>)
+        : engaged_(false) {
+        if (other.engaged_) {
+            construct(base::move(other.storage_.value_));
+        }
+    }
+
+    Optional(Optional &&)
+        requires(!is_move_constructible_v<T>)
+    = delete;
+
+    template <class... Args>
+        requires(is_constructible_v<T, Args...>)
+    constexpr explicit Optional(InPlaceT, Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>)
+        : storage_(in_place, base::forward<Args>(args)...), engaged_(true) {}
+
+    template <class U = T>
+        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
+                 is_constructible_v<T, U>)
+    constexpr explicit(!is_convertible_v<U, T>) Optional(U &&val) noexcept(is_nothrow_constructible_v<T, U>)
+        : storage_(in_place, base::forward<U>(val)), engaged_(true) {}
+
+    constexpr ~Optional()
+        requires(is_trivially_destructible_v<T>)
+    = default;
+
+    constexpr ~Optional() { reset(); }
+
+    constexpr Optional &operator=(NullOptT) noexcept {
+        reset();
+        return *this;
+    }
+
+    constexpr Optional &operator=(const Optional &)
+        requires(is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_trivially_copy_constructible_v<T> &&
+                 is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T>)
+    = default;
+
+    constexpr Optional &operator=(const Optional &other) noexcept(is_nothrow_copy_constructible_v<T> && is_nothrow_copy_assignable_v<T>)
+        requires(is_copy_constructible_v<T> && is_copy_assignable_v<T> &&
+                 !(is_trivially_copy_constructible_v<T> && is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T>) )
+    {
+        if (this == base::addressof(other)) return *this;
+        if (other.engaged_) {
+            if (engaged_) {
+                storage_.value_ = other.storage_.value_;
+            } else {
+                construct(other.storage_.value_);
+            }
+        } else {
+            reset();
+        }
+        return *this;
+    }
+
+    Optional &operator=(const Optional &)
+        requires(!(is_copy_constructible_v<T> && is_copy_assignable_v<T>) )
+    = delete;
+
+    constexpr Optional &operator=(Optional &&)
+        requires(is_move_constructible_v<T> && is_move_assignable_v<T> && is_trivially_move_constructible_v<T> &&
+                 is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T>)
+    = default;
+
+    constexpr Optional &operator=(Optional &&other) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_move_assignable_v<T>)
+        requires(is_move_constructible_v<T> && is_move_assignable_v<T> &&
+                 !(is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T>) )
+    {
+        if (this == base::addressof(other)) return *this;
+        if (other.engaged_) {
+            if (engaged_) {
+                storage_.value_ = base::move(other.storage_.value_);
+            } else {
+                construct(base::move(other.storage_.value_));
+            }
+        } else {
+            reset();
+        }
+        return *this;
+    }
+
+    Optional &operator=(Optional &&)
+        requires(!(is_move_constructible_v<T> && is_move_assignable_v<T>) )
+    = delete;
+
+    template <class U = T>
+        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> && is_constructible_v<T, U> &&
+                 is_assignable_v<T &, U>)
+    constexpr Optional &operator=(U &&val) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
+        if (engaged_) {
+            storage_.value_ = base::forward<U>(val);
+        } else {
+            construct(base::forward<U>(val));
+        }
+        return *this;
+    }
+
+    [[nodiscard]] constexpr bool has_value() const noexcept { return engaged_; }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return engaged_; }
+
+    [[nodiscard]] constexpr T *operator->() noexcept { return base::addressof(storage_.value_); }
+
+    [[nodiscard]] constexpr const T *operator->() const noexcept { return base::addressof(storage_.value_); }
+
+    [[nodiscard]] constexpr T &operator*() & noexcept { return storage_.value_; }
+
+    [[nodiscard]] constexpr const T &operator*() const & noexcept { return storage_.value_; }
+
+    [[nodiscard]] constexpr T &&operator*() && noexcept { return base::move(storage_.value_); }
+
+    [[nodiscard]] constexpr const T &&operator*() const && noexcept { return base::move(storage_.value_); }
+
+    [[nodiscard]] constexpr T &value() & noexcept {
+        if (!engaged_) __builtin_trap();
+        return storage_.value_;
+    }
+
+    [[nodiscard]] constexpr const T &value() const & noexcept {
+        if (!engaged_) __builtin_trap();
+        return storage_.value_;
+    }
+
+    [[nodiscard]] constexpr T &&value() && noexcept {
+        if (!engaged_) __builtin_trap();
+        return base::move(storage_.value_);
+    }
+
+    [[nodiscard]] constexpr const T &&value() const && noexcept {
+        if (!engaged_) __builtin_trap();
+        return base::move(storage_.value_);
+    }
+
+    template <class U>
+        requires(is_copy_constructible_v<T> && is_convertible_v<U &&, T>)
+    [[nodiscard]] constexpr T value_or(U &&default_val) const & {
+        return engaged_ ? storage_.value_ : static_cast<T>(base::forward<U>(default_val));
+    }
+
+    template <class U>
+        requires(is_move_constructible_v<T> && is_convertible_v<U &&, T>)
+    [[nodiscard]] constexpr T value_or(U &&default_val) && {
+        return engaged_ ? base::move(storage_.value_) : static_cast<T>(base::forward<U>(default_val));
+    }
+
+    template <class... Args>
+        requires(is_constructible_v<T, Args...>)
+    constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        reset();
+        construct(base::forward<Args>(args)...);
+        return storage_.value_;
+    }
+
+    constexpr void reset() noexcept {
+        if (engaged_) {
+            detail::destroy_at(base::addressof(storage_.value_));
+            engaged_ = false;
+        }
+    }
+
+    constexpr void swap(Optional &other) noexcept(is_nothrow_move_constructible_v<T> &&
+                                                  noexcept(base::swap(storage_.value_, other.storage_.value_)))
+        requires(is_move_constructible_v<T>)
+    {
+        if (engaged_ && other.engaged_) {
+            base::swap(storage_.value_, other.storage_.value_);
+        } else if (engaged_) {
+            other.construct(base::move(storage_.value_));
+            reset();
+        } else if (other.engaged_) {
+            construct(base::move(other.storage_.value_));
+            other.reset();
+        }
+    }
+
+    // Monadic operations.
+
+    template <class F>
+    constexpr auto and_then(F &&f) & {
+        using Result = remove_cvref_t<invoke_result_t<F, T &>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return engaged_ ? base::invoke(base::forward<F>(f), storage_.value_) : Result{};
+    }
+
+    template <class F>
+    constexpr auto and_then(F &&f) const & {
+        using Result = remove_cvref_t<invoke_result_t<F, const T &>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return engaged_ ? base::invoke(base::forward<F>(f), storage_.value_) : Result{};
+    }
+
+    template <class F>
+    constexpr auto and_then(F &&f) && {
+        using Result = remove_cvref_t<invoke_result_t<F, T &&>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return engaged_ ? base::invoke(base::forward<F>(f), base::move(storage_.value_)) : Result{};
+    }
+
+    template <class F>
+    constexpr auto and_then(F &&f) const && {
+        using Result = remove_cvref_t<invoke_result_t<F, const T &&>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return engaged_ ? base::invoke(base::forward<F>(f), base::move(storage_.value_)) : Result{};
+    }
+
+    template <class F>
+    constexpr auto transform(F &&f) & {
+        using U = remove_cv_t<invoke_result_t<F, T &>>;
+        if (!engaged_) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), storage_.value_);
+    }
+
+    template <class F>
+    constexpr auto transform(F &&f) const & {
+        using U = remove_cv_t<invoke_result_t<F, const T &>>;
+        if (!engaged_) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), storage_.value_);
+    }
+
+    template <class F>
+    constexpr auto transform(F &&f) && {
+        using U = remove_cv_t<invoke_result_t<F, T &&>>;
+        if (!engaged_) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(storage_.value_));
+    }
+
+    template <class F>
+    constexpr auto transform(F &&f) const && {
+        using U = remove_cv_t<invoke_result_t<F, const T &&>>;
+        if (!engaged_) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(storage_.value_));
+    }
+
+    template <class F>
+        requires(is_copy_constructible_v<T> && Invocable<F>)
+    constexpr Optional or_else(F &&f) const & {
+        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
+                      "Optional::or_else callback must return the same Optional type");
+        return engaged_ ? *this : base::invoke(base::forward<F>(f));
+    }
+
+    template <class F>
+        requires(is_move_constructible_v<T> && Invocable<F>)
+    constexpr Optional or_else(F &&f) && {
+        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
+                      "Optional::or_else callback must return the same Optional type");
+        return engaged_ ? base::move(*this) : base::invoke(base::forward<F>(f));
+    }
+
+private:
+    union Storage {
+        char dummy_;
+        T value_;
+
+        constexpr Storage() noexcept : dummy_(0) {}
+
+        template <class... Args>
+        constexpr explicit Storage(InPlaceT, Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>)
+            : value_(base::forward<Args>(args)...) {}
+
+        template <class F, class Arg>
+        constexpr explicit Storage(detail::OptionalTransformTag, F &&f, Arg &&arg)
+            : value_(base::invoke(base::forward<F>(f), base::forward<Arg>(arg))) {}
+
+        constexpr Storage(const Storage &)
+            requires(is_trivially_copy_constructible_v<T>)
+        = default;
+        constexpr Storage(Storage &&)
+            requires(is_trivially_move_constructible_v<T>)
+        = default;
+        constexpr Storage &operator=(const Storage &)
+            requires(is_trivially_copy_assignable_v<T>)
+        = default;
+        constexpr Storage &operator=(Storage &&)
+            requires(is_trivially_move_assignable_v<T>)
+        = default;
+
+        constexpr ~Storage()
+            requires(is_trivially_destructible_v<T>)
+        = default;
+
+        constexpr ~Storage() {}
+    };
+
+    template <class F, class Arg>
+    constexpr explicit Optional(detail::OptionalTransformTag tag, F &&f, Arg &&arg)
+        : storage_(tag, base::forward<F>(f), base::forward<Arg>(arg)), engaged_(true) {}
+
+    template <class... Args>
+    constexpr void construct(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        detail::construct_at(base::addressof(storage_.value_), base::forward<Args>(args)...);
+        engaged_ = true;
+    }
+
+    Storage storage_;
+    bool engaged_;
+};
+
+template <class T>
+Optional(T) -> Optional<T>;
+
+template <class T, class U>
+[[nodiscard]] constexpr bool operator==(const Optional<T> &lhs, const Optional<U> &rhs) {
+    if (lhs.has_value() != rhs.has_value()) return false;
+    return !lhs.has_value() || *lhs == *rhs;
+}
+
+template <class T, class U>
+[[nodiscard]] constexpr bool operator!=(const Optional<T> &lhs, const Optional<U> &rhs) {
+    return !(lhs == rhs);
+}
+
+template <class T>
+[[nodiscard]] constexpr bool operator==(const Optional<T> &opt, NullOptT) noexcept {
+    return !opt.has_value();
+}
+
+template <class T>
+[[nodiscard]] constexpr bool operator==(NullOptT, const Optional<T> &opt) noexcept {
+    return !opt.has_value();
+}
+
+template <class T>
+[[nodiscard]] constexpr bool operator!=(const Optional<T> &opt, NullOptT) noexcept {
+    return opt.has_value();
+}
+
+template <class T>
+[[nodiscard]] constexpr bool operator!=(NullOptT, const Optional<T> &opt) noexcept {
+    return opt.has_value();
+}
+
+template <class T, class U>
+    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT>)
+[[nodiscard]] constexpr bool operator==(const Optional<T> &opt, const U &val) {
+    return opt.has_value() && *opt == val;
+}
+
+template <class T, class U>
+    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT>)
+[[nodiscard]] constexpr bool operator==(const T &val, const Optional<U> &opt) {
+    return opt.has_value() && val == *opt;
+}
+
+template <class T, class U>
+    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT>)
+[[nodiscard]] constexpr bool operator!=(const Optional<T> &opt, const U &val) {
+    return !(opt == val);
+}
+
+template <class T, class U>
+    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT>)
+[[nodiscard]] constexpr bool operator!=(const T &val, const Optional<U> &opt) {
+    return !(val == opt);
+}
+
+template <class T>
+constexpr void swap(Optional<T> &lhs, Optional<T> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
+    lhs.swap(rhs);
+}
+
+} // namespace base

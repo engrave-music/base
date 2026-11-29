@@ -1,0 +1,186 @@
+#include <functional>
+
+#include <base/traits.h>
+#include <base/utility.h>
+#include <gtest/gtest.h>
+
+namespace {
+
+struct BaseType {};
+
+struct DerivedType : BaseType {};
+
+struct UnrelatedType {};
+
+enum class Color : base::u16 { Red = 1, Green = 7, Blue = 42 };
+
+struct SampleObj {
+    int value = 10;
+
+    int add(int x) { return value + x; }
+
+    int mul(int x) const noexcept { return value * x; }
+};
+
+struct MoveOnly {
+    int v;
+
+    explicit MoveOnly(int x) : v(x) {}
+
+    MoveOnly(const MoveOnly &) = delete;
+    MoveOnly &operator=(const MoveOnly &) = delete;
+
+    MoveOnly(MoveOnly &&o) noexcept : v(base::exchange(o.v, -1)) {}
+
+    MoveOnly &operator=(MoveOnly &&o) noexcept {
+        v = base::exchange(o.v, -1);
+        return *this;
+    }
+};
+
+struct ThrowingMove {
+    ThrowingMove() = default;
+
+    ThrowingMove(const ThrowingMove &) {}
+
+    ThrowingMove(ThrowingMove &&) {}
+};
+
+// Compile-time checks for traits.h.
+static_assert(base::SameAs<base::remove_cvref_t<const volatile int &>, int>);
+static_assert(base::SameAs<base::remove_cvref_t<int &&>, int>);
+static_assert(base::SameAs<base::remove_reference_t<int &>, int>);
+static_assert(base::SameAs<base::conditional_t<true, int, double>, int>);
+static_assert(base::SameAs<base::conditional_t<false, int, double>, double>);
+static_assert(base::SameAs<base::enable_if_t<true, long>, long>);
+static_assert(base::SameAs<base::decay_t<int[4]>, int *>);
+static_assert(base::SameAs<base::decay_t<const int &>, int>);
+static_assert(base::SameAs<base::decay_t<int(double)>, int (*)(double)>);
+static_assert(base::SameAs<base::underlying_type_t<Color>, base::u16>);
+
+static_assert(base::DerivedFrom<DerivedType, BaseType>);
+static_assert(!base::DerivedFrom<BaseType, DerivedType>);
+static_assert(!base::DerivedFrom<UnrelatedType, BaseType>);
+static_assert(base::ConvertibleTo<DerivedType *, BaseType *>);
+static_assert(!base::ConvertibleTo<BaseType *, DerivedType *>);
+static_assert(base::Integral<int>);
+static_assert(base::SignedIntegral<base::i64>);
+static_assert(base::UnsignedIntegral<base::u64>);
+static_assert(!base::Integral<double>);
+static_assert(base::FloatingPoint<float>);
+static_assert(base::FloatingPoint<double>);
+static_assert(base::Enum<Color>);
+static_assert(!base::Enum<int>);
+
+static_assert(base::is_trivially_copyable_v<int>);
+static_assert(base::is_trivially_destructible_v<int>);
+static_assert(base::is_trivially_copy_constructible_v<int>);
+static_assert(base::is_trivially_move_constructible_v<int>);
+static_assert(base::is_nothrow_move_constructible_v<MoveOnly>);
+static_assert(!base::is_copy_constructible_v<MoveOnly>);
+static_assert(!base::is_nothrow_move_constructible_v<ThrowingMove>);
+static_assert(!base::is_trivially_copyable_v<ThrowingMove>);
+
+// Invoke trait checks across free functions, lambdas, member pointers, and ref wrappers.
+using AddFn = int (SampleObj::*)(int);
+using MulFn = int (SampleObj::*)(int) const noexcept;
+using ValMem = int SampleObj::*;
+
+static_assert(base::is_invocable_v<AddFn, SampleObj &, int>);
+static_assert(!base::is_invocable_v<AddFn, const SampleObj &, int>);
+static_assert(base::is_invocable_r_v<long, AddFn, SampleObj &, int>);
+static_assert(!base::is_nothrow_invocable_r_v<int, AddFn, SampleObj &, int>);
+static_assert(base::is_nothrow_invocable_r_v<int, MulFn, const SampleObj &, int>);
+static_assert(base::is_nothrow_invocable_r_v<int, MulFn, const SampleObj *, int>);
+static_assert(base::is_nothrow_invocable_r_v<int, MulFn, std::reference_wrapper<const SampleObj>, int>);
+static_assert(base::SameAs<base::invoke_result_t<ValMem, SampleObj &>, int &>);
+static_assert(base::SameAs<base::invoke_result_t<ValMem, const SampleObj &>, const int &>);
+
+// Pair triviality & constexpr checks.
+static_assert(base::is_trivially_copyable_v<base::Pair<int, double>>);
+
+constexpr int constexpr_utility_suite() {
+    int a = 3;
+    int b = 9;
+    base::swap(a, b);
+    int old = base::exchange(a, 100);
+    base::Pair p{1, 2};
+    base::Pair q{1, 5};
+    int res = (a == 100 && b == 3 && old == 9 && p < q && p != q) ? 1 : 0;
+    res += static_cast<int>(base::to_underlying(Color::Blue));
+    int deferred = 0;
+    {
+        base::Defer d([&] { deferred += 10; });
+        base::Defer dismissed([&] { deferred += 1000; });
+        dismissed.dismiss();
+    }
+    return res + deferred;
+}
+
+static_assert(constexpr_utility_suite() == 53);
+
+TEST(TraitsUtilityTest, MoveForwardExchangeSwap) {
+    MoveOnly a(10);
+    MoveOnly b(20);
+    base::swap(a, b);
+    EXPECT_EQ(a.v, 20);
+    EXPECT_EQ(b.v, 10);
+
+    MoveOnly c = base::exchange(a, MoveOnly(99));
+    EXPECT_EQ(c.v, 20);
+    EXPECT_EQ(a.v, 99);
+
+    int arr1[3] = {1, 2, 3};
+    int arr2[3] = {4, 5, 6};
+    base::swap(arr1, arr2);
+    EXPECT_EQ(arr1[0], 4);
+    EXPECT_EQ(arr1[2], 6);
+    EXPECT_EQ(arr2[0], 1);
+    EXPECT_EQ(arr2[2], 3);
+}
+
+TEST(TraitsUtilityTest, PairOperationsAndStructuredBindings) {
+    base::Pair p1{2, 10};
+    base::Pair p2{2, 20};
+    base::Pair p3{3, 1};
+    EXPECT_LT(p1, p2);
+    EXPECT_LT(p2, p3);
+    EXPECT_GT(p3, p1);
+    EXPECT_LE(p1, p1);
+    EXPECT_GE(p1, p1);
+    EXPECT_NE(p1, p2);
+
+    base::swap(p1, p3);
+    auto [k, v] = p1;
+    EXPECT_EQ(k, 3);
+    EXPECT_EQ(v, 1);
+}
+
+TEST(TraitsUtilityTest, DeferRunsInReverseOrderAndSupportsMoveDismiss) {
+    int log = 0;
+    {
+        base::Defer d1([&] { log = log * 10 + 1; });
+        base::Defer d2([&] { log = log * 10 + 2; });
+        base::Defer d3 = base::make_defer([&] { log = log * 10 + 3; });
+        base::Defer d3_moved = base::move(d3);
+        EXPECT_FALSE(d3.active());
+        EXPECT_TRUE(d3_moved.active());
+
+        base::Defer skipped([&] { log = -999; });
+        skipped.dismiss();
+        EXPECT_FALSE(skipped.active());
+    }
+    EXPECT_EQ(log, 321);
+}
+
+TEST(TraitsUtilityTest, InvokeMemberPointersAndRefWrapper) {
+    SampleObj obj{7};
+    EXPECT_EQ(base::invoke(&SampleObj::add, obj, 5), 12);
+    EXPECT_EQ(base::invoke(&SampleObj::mul, &obj, 6), 42);
+    EXPECT_EQ(base::invoke(&SampleObj::mul, std::cref(obj), 3), 21);
+    EXPECT_EQ(base::invoke(&SampleObj::value, obj), 7);
+    base::invoke(&SampleObj::value, obj) = 19;
+    EXPECT_EQ(obj.value, 19);
+}
+
+} // namespace

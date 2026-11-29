@@ -1,0 +1,54 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["LICENSE"])
+
+TEST_COPTS = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Werror",
+]
+
+cc_library(
+    name = "base",
+    hdrs = [
+        "include/base/algo.h",
+        "include/base/array.h",
+        "include/base/base.h",
+        "include/base/expected.h",
+        "include/base/fn.h",
+        "include/base/optional.h",
+        "include/base/span.h",
+        "include/base/str_view.h",
+        "include/base/traits.h",
+        "include/base/utility.h",
+    ],
+    includes = ["include"],
+)
+
+cc_test(
+    name = "base_test",
+    size = "small",
+    srcs = [
+        "tests/fn_algo_test.cpp",
+        "tests/optional_expected_test.cpp",
+        "tests/test_main.cpp",
+        "tests/traits_utility_test.cpp",
+        "tests/views_array_test.cpp",
+    ],
+    copts = TEST_COPTS,
+    deps = [
+        ":base",
+        "@gtest",
+    ],
+)
+
+cc_test(
+    name = "noexcept_zero_std_test",
+    size = "small",
+    srcs = ["tests/noexcept_zero_std_test.cpp"],
+    copts = TEST_COPTS + ["-fno-exceptions"],
+    deps = [":base"],
+)
