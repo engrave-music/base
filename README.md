@@ -18,8 +18,10 @@ Zero-std, macro-free, module-ready C++23 foundational vocabulary library for `en
 | Header | Contents |
 | --- | --- |
 | `base/traits.h` | Fixed-width, pointer-width & size aliases (`u8`..`u64`, `i8`..`i64`, `uptr`, `iptr`, `usize`, `isize`), core type traits, `INVOKE` traits, core concepts (`SameAs`, `Movable`, `NothrowMovable`, `Copyable`, `Relocatable`, `TriviallyRelocatable`), and `IsTriviallyRelocatable<T>`. |
-| `base/utility.h` | `addressof`, `move`, `forward`, `exchange`, `swap`, `declval`, `in_place`, `ignore`, `construct_at`, `destroy_at`, `destroy_n`, `mem_copy`/`mem_move`/`mem_set`, `relocate_at`/`relocate_n`/`relocate_backward_n`, `Pair<A, B>`, `to_underlying`, `Defer`, `invoke`. |
+| `base/utility.h` | `addressof`, `move`, `forward`, `exchange`, `swap`, `declval`, `in_place`, `ignore`, `unreachable`, `IntegerSeq`/`IndexSeq`/`MakeIndexSeq`, `construct_at`, `destroy_at`, `destroy_n`, `mem_copy`/`mem_move`/`mem_set`, `relocate_at`/`relocate_n`/`relocate_backward_n`, `Pair<A, B>`, `to_underlying`, `Defer`, `invoke`. |
 | `base/alloc.h` | Centralized sized+aligned allocator seam (`default_align`, `alloc_bytes`, `realloc_bytes`, `free_bytes`, `oom_abort`, overflow-checked `alloc_array`/`realloc_array`/`free_array`). |
+| `base/arena.h` | Chained-block monotonic bump allocator `Arena` (geometric 2× block growth, `free_blocks_` reuse across `rewind`/`reset`, dedicated oversized blocks, LIFO non-trivial destructor tracking, ASan manual poisoning, `Mark`, `ArenaScope`, `TriviallyRelocatable`). |
+| `base/offset_allocator.h` | O(1) two-level segregated float-bin suballocator `OffsetAllocator` (32×8 bins, `k_max_size = 0xf0000000`, bidirectional neighbor coalescing, `OffsetAlloc`, `OffsetAllocReport`, `OffsetAllocFullReport`, `TriviallyRelocatable`). |
 | `base/str_view.h` | `constexpr` `StrView` (`substr`, `find`, `rfind`, `find_first_of`, `find_last_of`, `starts_with`, `ends_with`, `contains`, `remove_prefix`, `remove_suffix`, `compare`, `fnv1a_64`, zero-header string interop). |
 | `base/span.h` | `Span<T, Extent>` (dynamic and fixed extent, qualification conversion, `first`, `last`, `subspan`, `as_bytes`, `as_writable_bytes`, contiguous container interop). |
 | `base/array.h` | Aggregate `Array<T, N>` (including `N == 0` specialization), comparisons, CTAD, `IsTriviallyRelocatable` propagation. |
@@ -27,7 +29,7 @@ Zero-std, macro-free, module-ready C++23 foundational vocabulary library for `en
 | `base/expected.h` | `Expected<T, E>`, `Expected<void, E>`, `Unexpected<E>`, `unexpect`, monadic `and_then` / `transform` / `or_else` / `transform_error`, `IsTriviallyRelocatable` propagation. |
 | `base/fn.h` | 16-byte trivially copyable `FnRef<R(Args...)>` (`const`/`noexcept` qualifiers, `nontype<V>` targets & member pointers, `.get()` reference-wrapper unwrapping). |
 | `base/unique_fn.h` | 32-byte move-only owning `UniqueFn<R(Args...)>` (`const`/`noexcept` qualifiers, 24-byte SBO for small trivial targets, allocator-backed heap fallback). |
-| `base/algo.h` | `Less` (strict total order on pointers), `min`, `max`, `clamp`, `find`, `find_if`, `any_of`, `all_of`, `none_of`, `count_if`, `lower_bound`, `upper_bound`, `equal`, `copy`, `fill`, `reverse`, `lexicographical_compare`, `insertion_sort`, `sort` (introsort), `stable_sort`. |
+| `base/algo.h` | `Less` (strict total order on pointers), `min`, `max`, `clamp`, `gcd`, `lcm`, `find`, `find_if`, `any_of`, `all_of`, `none_of`, `count_if`, `lower_bound`, `upper_bound`, `equal`, `copy`, `fill`, `reverse`, `unique`, `lexicographical_compare`, `insertion_sort`, `sort` (introsort), `stable_sort`. |
 | `base/box.h` | 8-byte single-owner `Box<T>` (`make_box`, `try_make_box`, `Box::from_raw`, unconditionally `TriviallyRelocatable`). |
 | `base/vec.h` | 24-byte `Vec<T>` (1.5× geometric growth, `realloc`/`memmove` fast paths, standard copy when `Copyable<T>`, move-only support, `try_*` OOM API, aliasing-safe operations, unconditionally `TriviallyRelocatable`). |
 | `base/small_vec.h` | Non-self-referential `SmallVec<T, N>` (`TriviallyRelocatable` whenever `T` is, 1.5× heap growth, inline shrink). |

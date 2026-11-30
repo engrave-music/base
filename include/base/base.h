@@ -2,11 +2,13 @@
 
 #include "base/algo.h"
 #include "base/alloc.h"
+#include "base/arena.h"
 #include "base/array.h"
 #include "base/box.h"
 #include "base/expected.h"
 #include "base/fmt.h"
 #include "base/fn.h"
+#include "base/offset_allocator.h"
 #include "base/optional.h"
 #include "base/small_vec.h"
 #include "base/span.h"

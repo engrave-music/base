@@ -24,6 +24,20 @@ static_assert(base::TriviallyRelocatable<base::Vec<int>>);
 static_assert(base::TriviallyRelocatable<base::String>);
 static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
 static_assert(base::TriviallyRelocatable<Row>);
+static_assert(base::TriviallyRelocatable<base::Arena>);
+static_assert(base::TriviallyRelocatable<base::OffsetAlloc>);
+static_assert(base::TriviallyRelocatable<base::OffsetAllocator>);
+static_assert(base::SameAs<base::MakeIndexSeq<3>, base::IndexSeq<0, 1, 2>>);
+
+constexpr int zero_std_switch(int v) noexcept {
+    switch (v & 1) {
+        case 0: return 10;
+        case 1: return 20;
+        default: base::unreachable();
+    }
+}
+
+static_assert(zero_std_switch(1) == 20);
 
 } // namespace
 
@@ -117,7 +131,7 @@ int main() {
                 ready = true;
             }
             cv.notify_one();
-            (void) st.stop_possible();
+            base::ignore = st.stop_possible();
         });
         base::UniqueLock lock(mtx);
         cv.wait(lock, [&]() noexcept { return ready; });
@@ -145,6 +159,44 @@ int main() {
     big.data[9] = 4;
     base::UniqueFn<int(int) const noexcept> uf_heap = big;
     if (!uf_heap || uf_heap(5) != 12) return 22;
+
+    // v0.3.0 smoke checks: Arena, ArenaScope, OffsetAllocator, gcd/lcm, unique, IndexSeq, unreachable.
+    if (base::gcd(-48, 18) != 6 || base::lcm(12, 18) != 36) return 23;
+    base::Array<int, 6> uarr = {1, 1, 2, 2, 3, 2};
+    if (base::unique(uarr.begin(), uarr.end()) - uarr.begin() != 4) return 24;
+
+    int arena_dtors = 0;
+
+    struct ArenaObj {
+        int *cnt;
+
+        explicit ArenaObj(int *c) noexcept : cnt(c) {}
+
+        ~ArenaObj() noexcept { ++(*cnt); }
+    };
+
+    {
+        base::Arena arena(512, 2048);
+        base::ignore = arena.make<ArenaObj>(&arena_dtors);
+        {
+            base::ArenaScope scope(arena);
+            base::ignore = arena.make<ArenaObj>(&arena_dtors);
+            base::StrView s = arena.copy_str("zero-std");
+            if (s != "zero-std" || s.data()[s.size()] != '\0') return 25;
+        }
+        if (arena_dtors != 1) return 26;
+        base::Span<int> zeros = arena.alloc_array<int>(4);
+        if (zeros.size() != 4 || zeros[0] != 0 || zeros[3] != 0) return 27;
+    }
+    if (arena_dtors != 2) return 28;
+
+    base::OffsetAllocator oa(4096, 64);
+    base::OffsetAlloc h1 = oa.allocate(1024);
+    base::OffsetAlloc h2 = oa.allocate(1024);
+    if (!h1 || !h2 || oa.allocation_size(h1) != 1024 || oa.storage_report().total_free_space != 2048) return 29;
+    oa.free(h1);
+    oa.free(h2);
+    if (oa.storage_report().total_free_space != 4096) return 30;
 
     return 0;
 }

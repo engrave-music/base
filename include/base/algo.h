@@ -468,4 +468,123 @@ constexpr void stable_sort(It first, It last) {
     base::stable_sort(first, last, Less{});
 }
 
+namespace detail {
+
+template <class T>
+struct make_unsigned_impl {
+    using U = remove_cv_t<T>;
+    using type =
+        conditional_t<is_unsigned_v<U>, U,
+                      conditional_t<sizeof(U) == 1, u8, conditional_t<sizeof(U) == 2, u16, conditional_t<sizeof(U) == 4, u32, u64>>>>;
+};
+
+template <>
+struct make_unsigned_impl<signed char> {
+    using type = unsigned char;
+};
+
+template <>
+struct make_unsigned_impl<short> {
+    using type = unsigned short;
+};
+
+template <>
+struct make_unsigned_impl<int> {
+    using type = unsigned int;
+};
+
+template <>
+struct make_unsigned_impl<long> {
+    using type = unsigned long;
+};
+
+template <>
+struct make_unsigned_impl<long long> {
+    using type = unsigned long long;
+};
+
+#if defined(__SIZEOF_INT128__)
+template <>
+struct make_unsigned_impl<__int128> {
+    using type = unsigned __int128;
+};
+
+template <>
+struct make_unsigned_impl<unsigned __int128> {
+    using type = unsigned __int128;
+};
+#endif
+
+template <class T>
+using make_unsigned_t = typename make_unsigned_impl<remove_cv_t<T>>::type;
+
+template <class M, class N>
+using common_int_t = remove_cvref_t<decltype(true ? declval<remove_cv_t<M>>() : declval<remove_cv_t<N>>())>;
+
+template <Integral T>
+constexpr auto unsigned_abs(T v) noexcept {
+    using U = make_unsigned_t<T>;
+    if constexpr (is_signed_v<T>) {
+        // Compute negation in unsigned arithmetic to avoid signed overflow on INT_MIN.
+        return v < 0 ? static_cast<U>(static_cast<U>(0) - static_cast<U>(v)) : static_cast<U>(v);
+    } else {
+        return static_cast<U>(v);
+    }
+}
+
+template <UnsignedIntegral U>
+constexpr U gcd_unsigned(U a, U b) noexcept {
+    while (b != 0) {
+        const U r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+} // namespace detail
+
+template <Integral M, Integral N>
+    requires(!SameAs<remove_cv_t<M>, bool> && !SameAs<remove_cv_t<N>, bool>)
+[[nodiscard]] constexpr detail::common_int_t<M, N> gcd(M a, N b) noexcept {
+    using R = detail::common_int_t<M, N>;
+    using U = detail::make_unsigned_t<R>;
+    const U ua = static_cast<U>(detail::unsigned_abs(a));
+    const U ub = static_cast<U>(detail::unsigned_abs(b));
+    return static_cast<R>(detail::gcd_unsigned(ua, ub));
+}
+
+template <Integral M, Integral N>
+    requires(!SameAs<remove_cv_t<M>, bool> && !SameAs<remove_cv_t<N>, bool>)
+[[nodiscard]] constexpr detail::common_int_t<M, N> lcm(M a, N b) noexcept {
+    using R = detail::common_int_t<M, N>;
+    using U = detail::make_unsigned_t<R>;
+    using W = conditional_t<(sizeof(U) < sizeof(unsigned int)), unsigned int, U>;
+    if (a == 0 || b == 0) return R(0);
+    const U ua = static_cast<U>(detail::unsigned_abs(a));
+    const U ub = static_cast<U>(detail::unsigned_abs(b));
+    const U g = detail::gcd_unsigned(ua, ub);
+    return static_cast<R>(static_cast<W>(ua / g) * static_cast<W>(ub));
+}
+
+template <class It, class Eq>
+[[nodiscard]] constexpr It unique(It first, It last, Eq pred) {
+    if (first == last) return last;
+    It write = first;
+    while (++first != last) {
+        if (!pred(*write, *first)) {
+            ++write;
+            if (write != first) {
+                *write = base::move(*first);
+            }
+        }
+    }
+    return ++write;
+}
+
+template <class It>
+[[nodiscard]] constexpr It unique(It first, It last) {
+    return base::unique(first, last, [](const auto &a, const auto &b) { return a == b; });
+}
+
 } // namespace base

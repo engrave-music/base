@@ -195,6 +195,21 @@ struct IgnoreT {
 
 inline constexpr detail::IgnoreT ignore{};
 
+[[noreturn]] inline constexpr void unreachable() noexcept { __builtin_unreachable(); }
+
+template <class T, T... Ns>
+struct IntegerSeq {
+    using value_type = T;
+
+    [[nodiscard]] static constexpr usize size() noexcept { return sizeof...(Ns); }
+};
+
+template <usize... Ns>
+using IndexSeq = IntegerSeq<usize, Ns...>;
+
+template <usize N>
+using MakeIndexSeq = __make_integer_seq<IntegerSeq, usize, N>;
+
 template <class T, class... Args>
     requires(is_constructible_v<T, Args...>)
 constexpr T *construct_at(T *p, Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
