@@ -8,6 +8,7 @@
 #include "base/expected.h"
 #include "base/fmt.h"
 #include "base/fn.h"
+#include "base/json.h"
 #include "base/offset_allocator.h"
 #include "base/optional.h"
 #include "base/small_vec.h"

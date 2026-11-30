@@ -43,6 +43,7 @@ cc_library(
     name = "base",
     srcs = [
         "src/fmt.cpp",
+        "src/json.cpp",
         "src/offset_allocator.cpp",
         "src/sync.cpp",
         "src/thread.cpp",
@@ -57,6 +58,7 @@ cc_library(
         "include/base/expected.h",
         "include/base/fmt.h",
         "include/base/fn.h",
+        "include/base/json.h",
         "include/base/offset_allocator.h",
         "include/base/optional.h",
         "include/base/small_vec.h",
@@ -91,6 +93,7 @@ cc_test(
         "tests/containers_test.cpp",
         "tests/fmt_sync_test.cpp",
         "tests/fn_algo_test.cpp",
+        "tests/json_test.cpp",
         "tests/optional_expected_test.cpp",
         "tests/test_main.cpp",
         "tests/traits_utility_test.cpp",

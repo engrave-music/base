@@ -17,7 +17,7 @@ Zero-std, macro-free, module-ready C++23 foundational vocabulary library for `en
 
 | Header | Contents |
 | --- | --- |
-| `base/traits.h` | Fixed-width, pointer-width & size aliases (`u8`..`u64`, `i8`..`i64`, `uptr`, `iptr`, `usize`, `isize`), core type traits, `INVOKE` traits, core concepts (`SameAs`, `Movable`, `NothrowMovable`, `Copyable`, `Relocatable`, `TriviallyRelocatable`), and `IsTriviallyRelocatable<T>`. |
+| `base/traits.h` | Fixed-width, pointer-width & size aliases (`u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `uptr`, `iptr`, `usize`, `isize`), core type traits, `INVOKE` traits, core concepts (`SameAs`, `Movable`, `NothrowMovable`, `Copyable`, `Relocatable`, `TriviallyRelocatable`), and `IsTriviallyRelocatable<T>`. |
 | `base/utility.h` | `addressof`, `move`, `forward`, `exchange`, `swap`, `declval`, `in_place`, `ignore`, `unreachable`, `IntegerSeq`/`IndexSeq`/`MakeIndexSeq`, `construct_at`, `destroy_at`, `destroy_n`, `mem_copy`/`mem_move`/`mem_set`, `relocate_at`/`relocate_n`/`relocate_backward_n`, `Pair<A, B>`, `to_underlying`, `Defer`, `invoke`. |
 | `base/alloc.h` | Centralized sized+aligned allocator seam (`default_align`, `alloc_bytes`, `realloc_bytes`, `free_bytes`, `oom_abort`, overflow-checked `alloc_array`/`realloc_array`/`free_array`). |
 | `base/arena.h` | Chained-block monotonic bump allocator `Arena` (geometric 2× block growth, `free_blocks_` reuse across `rewind`/`reset`, dedicated oversized blocks, LIFO non-trivial destructor tracking, ASan manual poisoning, `Mark`, `ArenaScope`, `TriviallyRelocatable`). |
@@ -35,6 +35,7 @@ Zero-std, macro-free, module-ready C++23 foundational vocabulary library for `en
 | `base/small_vec.h` | Non-self-referential `SmallVec<T, N>` (`TriviallyRelocatable` whenever `T` is, 1.5× heap growth, inline shrink). |
 | `base/string.h` | 24-byte little-endian 23-byte non-self-referential SSO `String` (always NUL-terminated, 1.5× heap growth, unconditionally `TriviallyRelocatable`). |
 | `base/fmt.h` | `StrBuf`, `FormatSpec`, C++23 `consteval`-validated `FormatString<Args...>`, type-erased `format` / `format_to` / `vformat_to`, `Formatter<T>` customization point. |
+| `base/json.h` | Strict RFC 8259 streaming `JsonReader` pull parser, `JsonWriter` serializer (compact & pretty, default-on UTF-8 repair, optional slash/DEL escaping and `sort_keys`), 32-byte `TriviallyRelocatable` `Json` DOM (`JsonArray`, `JsonObject` insertion-ordered & sorted modes, zero-alloc empty `[]`/`{}`), `json_equal`, `parse_json`, `dump_json`, `format_json_error`, and RFC 3629 `is_valid_utf8` / `repair_utf8`. |
 | `base/time.h` | `Duration`, `TimePoint`, `SteadyClock` (QPC / `CLOCK_MONOTONIC`), `SystemClock` (`GetSystemTimePreciseAsFileTime` / `CLOCK_REALTIME`). |
 | `base/sync.h` | Opaque-storage `Mutex` (`SRWLOCK` / `pthread_mutex_t`), `LockGuard`, `UniqueLock`, `CondVar` (`CONDITION_VARIABLE` / monotonic `pthread_cond_t`), `OnceFlag` / `call_once`. |
 | `base/thread.h` | `ThreadId`, `StopToken`, single auto-joining `Thread` (jthread semantics with built-in cooperative stop, `try_spawn`, `native_handle`), `this_thread::{id, sleep_for, yield}`. |

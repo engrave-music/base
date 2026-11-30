@@ -18,6 +18,10 @@ using u32 = __UINT32_TYPE__;
 using u64 = __UINT64_TYPE__;
 using iptr = __INTPTR_TYPE__;
 using uptr = __UINTPTR_TYPE__;
+using f32 = float;
+using f64 = double;
+
+static_assert(sizeof(f32) == 4 && sizeof(f64) == 8, "base::f32/f64 require IEEE 32/64-bit floats");
 
 template <class T, T V>
 struct integral_constant {

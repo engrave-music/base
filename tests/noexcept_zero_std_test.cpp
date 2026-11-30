@@ -27,6 +27,11 @@ static_assert(base::TriviallyRelocatable<Row>);
 static_assert(base::TriviallyRelocatable<base::Arena>);
 static_assert(base::TriviallyRelocatable<base::OffsetAlloc>);
 static_assert(base::TriviallyRelocatable<base::OffsetAllocator>);
+static_assert(base::TriviallyRelocatable<base::Json>);
+static_assert(base::TriviallyRelocatable<base::JsonArray>);
+static_assert(base::TriviallyRelocatable<base::JsonObject>);
+static_assert(sizeof(base::Json) == 32);
+static_assert(!base::is_constructible_v<base::Json, int *>);
 static_assert(base::SameAs<base::MakeIndexSeq<3>, base::IndexSeq<0, 1, 2>>);
 
 constexpr int zero_std_switch(int v) noexcept {
@@ -197,6 +202,44 @@ int main() {
     oa.free(h1);
     oa.free(h2);
     if (oa.storage_report().total_free_space != 4096) return 30;
+
+    // v0.4.0 smoke checks: UTF-8, JsonReader, JsonWriter, Json DOM under -fno-exceptions and zero std headers.
+    if (!base::is_valid_utf8("ok\xC3\xA9") || base::is_valid_utf8("\xED\xA0\x80")) return 31;
+    if (base::repair_utf8("a\xFF"
+                          "b")
+            .view() != "a\xEF\xBF\xBD"
+                       "b")
+        return 32;
+
+    base::JsonWriter jw;
+    jw.begin_object();
+    jw.key("n");
+    jw.write_int(42);
+    jw.key("arr");
+    jw.begin_array();
+    jw.write_bool(true);
+    jw.write_string("hi");
+    jw.end_array();
+    jw.end_object();
+    if (jw.view() != "{\"n\":42,\"arr\":[true,\"hi\"]}") return 33;
+
+    auto parsed = base::parse_json(jw.view(), {}, true);
+    if (!parsed || !parsed->is_sorted_object() || (*parsed)["n"].as_i64() != 42) return 34;
+    if ((*parsed)["arr"][1].as_str() != "hi") return 35;
+
+    base::JsonReader jr("  [10, \"ok\"] ");
+    if (!jr.begin_array()) return 36;
+    bool first = true;
+    int first_val = 0;
+    base::String second_val;
+    if (!jr.next_array_elem(first) || !jr.read_int(first_val) || first_val != 10) return 37;
+    if (!jr.next_array_elem(first) || !jr.read_string(second_val) || second_val.view() != "ok") return 38;
+    if (jr.next_array_elem(first) || jr.has_error() || !jr.expect_eof()) return 39;
+
+    auto bad = base::parse_json("{\"a\":01}");
+    if (bad || bad.error().code != base::JsonErrorCode::InvalidNumber) return 40;
+    base::String diag = base::format_json_error(bad.error(), "{\"a\":01}");
+    if (!diag.contains("InvalidNumber") || !diag.contains("^")) return 41;
 
     return 0;
 }

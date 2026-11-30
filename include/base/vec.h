@@ -100,13 +100,17 @@ struct Vec {
 
     Vec &operator=(Vec &&other) noexcept {
         if (this == &other) return *this;
+        // Detach incoming storage before destroying old storage: other may live inside *this.
+        T *new_data = base::exchange(other.data_, nullptr);
+        const usize new_size = base::exchange(other.size_, 0);
+        const usize new_cap = base::exchange(other.cap_, 0);
         if (data_) {
             base::destroy_n(data_, size_);
             base::free_bytes(data_, cap_ * sizeof(T), alignof(T));
         }
-        data_ = base::exchange(other.data_, nullptr);
-        size_ = base::exchange(other.size_, 0);
-        cap_ = base::exchange(other.cap_, 0);
+        data_ = new_data;
+        size_ = new_size;
+        cap_ = new_cap;
         return *this;
     }
 
