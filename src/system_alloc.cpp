@@ -1,0 +1,71 @@
+#include <cstdlib>
+#include <cstring>
+
+#include "base/alloc.h"
+
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+
+namespace base {
+
+namespace {
+
+constexpr bool is_power_of_two(usize x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
+
+} // namespace
+
+void *alloc_bytes(usize bytes, usize align) noexcept {
+    if (bytes == 0) return nullptr;
+    if (!is_power_of_two(align)) return nullptr;
+    if (align <= default_align) {
+        return std::malloc(bytes);
+    }
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, align);
+#else
+    const usize eff_align = align < sizeof(void *) ? sizeof(void *) : align;
+    void *ptr = nullptr;
+    if (posix_memalign(&ptr, eff_align, bytes) != 0) return nullptr;
+    return ptr;
+#endif
+}
+
+void *realloc_bytes(void *ptr, usize old_bytes, usize new_bytes, usize align) noexcept {
+    if (!is_power_of_two(align)) return nullptr;
+    if (new_bytes == 0) {
+        free_bytes(ptr, old_bytes, align);
+        return nullptr;
+    }
+    if (ptr == nullptr) {
+        return alloc_bytes(new_bytes, align);
+    }
+    if (align <= default_align) {
+        return std::realloc(ptr, new_bytes);
+    }
+    void *next = alloc_bytes(new_bytes, align);
+    if (next == nullptr) return nullptr;
+    const usize copy_bytes = old_bytes < new_bytes ? old_bytes : new_bytes;
+    if (copy_bytes > 0) {
+        std::memcpy(next, ptr, copy_bytes);
+    }
+    free_bytes(ptr, old_bytes, align);
+    return next;
+}
+
+void free_bytes(void *ptr, usize, usize align) noexcept {
+    if (ptr == nullptr) return;
+    if (align <= default_align) {
+        std::free(ptr);
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+[[noreturn]] void oom_abort() noexcept { __builtin_trap(); }
+
+} // namespace base

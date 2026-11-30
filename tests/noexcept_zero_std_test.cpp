@@ -13,6 +13,18 @@ struct Accum {
     }
 };
 
+struct Row {
+    base::String name;
+    base::Vec<int> ids;
+    base::Box<int> extra;
+};
+
+static_assert(base::TriviallyRelocatable<base::Box<int>>);
+static_assert(base::TriviallyRelocatable<base::Vec<int>>);
+static_assert(base::TriviallyRelocatable<base::String>);
+static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
+static_assert(base::TriviallyRelocatable<Row>);
+
 } // namespace
 
 int main() {
@@ -65,6 +77,74 @@ int main() {
         base::Defer d([&] { deferred = 1; });
     }
     if (deferred != 1) return 7;
+
+    // Tier-2 smoke checks: alloc, Box, Vec, SmallVec, String, fmt, time, sync, thread.
+    auto box = base::make_box<int>(123);
+    if (!box || *box != 123) return 13;
+
+    base::Vec<int> vec;
+    vec.push_back(10);
+    vec.push_back(20);
+    if (vec.size() != 2 || vec[1] != 20) return 14;
+
+    base::SmallVec<int, 4> svec;
+    svec.push_back(1);
+    svec.push_back(2);
+    if (svec.size() != 2 || svec.back() != 2) return 15;
+
+    base::String str("hello");
+    str.append(" world");
+    if (str.view() != "hello world") return 16;
+
+    base::String formatted = base::format("v={} hex={:02x}", 42, 0x0a);
+    if (formatted.view() != "v=42 hex=0a") return 17;
+
+    const base::TimePoint t0 = base::SteadyClock::now();
+    base::this_thread::sleep_for(base::Duration::ms(1));
+    const base::TimePoint t1 = base::SteadyClock::now();
+    if (t1 < t0) return 18;
+
+    base::Mutex mtx;
+    base::CondVar cv;
+    bool ready = false;
+    base::OnceFlag once;
+    int once_count = 0;
+    {
+        base::Thread worker([&](base::StopToken st) noexcept {
+            base::call_once(once, [&]() noexcept { ++once_count; });
+            {
+                base::LockGuard lock(mtx);
+                ready = true;
+            }
+            cv.notify_one();
+            (void) st.stop_possible();
+        });
+        base::UniqueLock lock(mtx);
+        cv.wait(lock, [&]() noexcept { return ready; });
+    }
+    if (!ready || once_count != 1) return 19;
+
+    int uf_accum = 0;
+    base::UniqueFn<int(int) noexcept> uf = [&uf_accum](int v) noexcept {
+        uf_accum += v;
+        return uf_accum;
+    };
+    if (!uf || uf(10) != 10 || uf(5) != 15) return 20;
+    base::UniqueFn<int(int) noexcept> uf2 = base::move(uf);
+    if (uf || !uf2 || uf2(7) != 22) return 21;
+
+    // Heap-allocated UniqueFn target (> 24 bytes SBO).
+    struct BigCallable {
+        int data[10];
+
+        int operator()(int x) const noexcept { return data[0] + data[9] + x; }
+    };
+
+    BigCallable big{};
+    big.data[0] = 3;
+    big.data[9] = 4;
+    base::UniqueFn<int(int) const noexcept> uf_heap = big;
+    if (!uf_heap || uf_heap(5) != 12) return 22;
 
     return 0;
 }

@@ -107,6 +107,10 @@ constexpr void swap(Pair<A, B> &lhs, Pair<A, B> &rhs) noexcept(noexcept(lhs.swap
     lhs.swap(rhs);
 }
 
+template <class A, class B>
+struct IsTriviallyRelocatable<Pair<A, B>>
+    : bool_constant<!is_reference_v<A> && !is_reference_v<B> && is_trivially_relocatable_v<A> && is_trivially_relocatable_v<B>> {};
+
 template <Enum E>
 [[nodiscard]] constexpr underlying_type_t<E> to_underlying(E e) noexcept {
     return static_cast<underlying_type_t<E>>(e);
@@ -212,6 +216,84 @@ constexpr void destroy_at(T *p) noexcept {
     } else if constexpr (!is_trivially_destructible_v<T>) {
         p->~T();
     }
+}
+
+inline void mem_copy(void *dst, const void *src, usize bytes) noexcept {
+    if (bytes != 0) {
+        __builtin_memcpy(dst, src, bytes);
+    }
+}
+
+inline void mem_move(void *dst, const void *src, usize bytes) noexcept {
+    if (bytes != 0) {
+        __builtin_memmove(dst, src, bytes);
+    }
+}
+
+inline void mem_set(void *dst, int val, usize bytes) noexcept {
+    if (bytes != 0) {
+        __builtin_memset(dst, val, bytes);
+    }
+}
+
+template <class T>
+constexpr void destroy_n(T *ptr, usize count) noexcept {
+    if constexpr (!is_trivially_destructible_v<T>) {
+        for (usize i = 0; i < count; ++i) {
+            base::destroy_at(ptr + i);
+        }
+    }
+}
+
+template <Relocatable T>
+constexpr T *relocate_at(T *src, T *dst) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    if (src == dst) return dst;
+    if constexpr (TriviallyRelocatable<T>) {
+        if !consteval {
+            __builtin_memmove(static_cast<void *>(dst), static_cast<const void *>(src), sizeof(T));
+            return __builtin_launder(dst);
+        }
+    }
+    T *res = base::construct_at(dst, base::move(*src));
+    base::destroy_at(src);
+    return res;
+}
+
+// Forward-relocates [src, src + count) to [dst, dst + count); safe for non-overlapping or left-shift (dst <= src).
+template <Relocatable T>
+constexpr T *relocate_n(T *src, usize count, T *dst) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    if (count == 0) return dst;
+    if (src == dst) return dst + count;
+    if constexpr (TriviallyRelocatable<T>) {
+        if !consteval {
+            __builtin_memmove(static_cast<void *>(dst), static_cast<const void *>(src), count * sizeof(T));
+            return dst + count;
+        }
+    }
+    for (usize i = 0; i < count; ++i) {
+        base::construct_at(dst + i, base::move(src[i]));
+        base::destroy_at(src + i);
+    }
+    return dst + count;
+}
+
+// Reverse-relocates [src, src + count) to [dst, dst + count); safe for non-overlapping or right-shift (dst >= src).
+template <Relocatable T>
+constexpr T *relocate_backward_n(T *src, usize count, T *dst) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    if (count == 0) return dst;
+    if (src == dst) return dst;
+    if constexpr (TriviallyRelocatable<T>) {
+        if !consteval {
+            __builtin_memmove(static_cast<void *>(dst), static_cast<const void *>(src), count * sizeof(T));
+            return dst;
+        }
+    }
+    for (usize i = count; i > 0; --i) {
+        const usize idx = i - 1;
+        base::construct_at(dst + idx, base::move(src[idx]));
+        base::destroy_at(src + idx);
+    }
+    return dst;
 }
 
 namespace detail {

@@ -438,4 +438,7 @@ constexpr void swap(Optional<T> &lhs, Optional<T> &rhs) noexcept(noexcept(lhs.sw
     lhs.swap(rhs);
 }
 
+template <class T>
+struct IsTriviallyRelocatable<Optional<T>> : bool_constant<is_trivially_relocatable_v<T>> {};
+
 } // namespace base

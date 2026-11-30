@@ -1098,4 +1098,13 @@ template <class G, class T, class E>
     return !(u == rhs);
 }
 
+template <class E>
+struct IsTriviallyRelocatable<Unexpected<E>> : bool_constant<is_trivially_relocatable_v<E>> {};
+
+template <class T, class E>
+struct IsTriviallyRelocatable<Expected<T, E>> : bool_constant<is_trivially_relocatable_v<T> && is_trivially_relocatable_v<E>> {};
+
+template <class E>
+struct IsTriviallyRelocatable<Expected<void, E>> : bool_constant<is_trivially_relocatable_v<E>> {};
+
 } // namespace base

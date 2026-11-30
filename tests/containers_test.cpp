@@ -1,0 +1,1026 @@
+#include <string>
+#include <string_view>
+
+#include <base/box.h>
+#include <base/small_vec.h>
+#include <base/string.h>
+#include <base/vec.h>
+#include <gtest/gtest.h>
+
+namespace {
+
+// Sentinel that IS trivially relocatable via intrusive opt-in, tracking copies/moves/dtors.
+struct RelocSentinel {
+    using trivially_relocatable_self = RelocSentinel;
+
+    static inline int copies = 0;
+    static inline int moves = 0;
+    static inline int dtors = 0;
+
+    static void reset() {
+        copies = 0;
+        moves = 0;
+        dtors = 0;
+    }
+
+    int value = 0;
+
+    explicit RelocSentinel(int v = 0) noexcept : value(v) {}
+
+    RelocSentinel(const RelocSentinel &o) noexcept : value(o.value) { ++copies; }
+
+    RelocSentinel &operator=(const RelocSentinel &o) noexcept {
+        value = o.value;
+        ++copies;
+        return *this;
+    }
+
+    RelocSentinel(RelocSentinel &&o) noexcept : value(o.value) {
+        o.value = -1;
+        ++moves;
+    }
+
+    RelocSentinel &operator=(RelocSentinel &&o) noexcept {
+        value = o.value;
+        o.value = -1;
+        ++moves;
+        return *this;
+    }
+
+    ~RelocSentinel() noexcept { ++dtors; }
+};
+
+// Self-referential type that is NOT trivially relocatable (stores pointer to its own member).
+struct SelfRef {
+    static inline int moves = 0;
+    static inline int dtors = 0;
+
+    static void reset() {
+        moves = 0;
+        dtors = 0;
+    }
+
+    int value = 0;
+    int *self = nullptr;
+
+    explicit SelfRef(int v = 0) noexcept : value(v), self(&value) {}
+
+    SelfRef(const SelfRef &o) noexcept : value(o.value), self(&value) {}
+
+    SelfRef &operator=(const SelfRef &o) noexcept {
+        value = o.value;
+        self = &value;
+        return *this;
+    }
+
+    SelfRef(SelfRef &&o) noexcept : value(o.value), self(&value) {
+        o.value = -1;
+        ++moves;
+    }
+
+    SelfRef &operator=(SelfRef &&o) noexcept {
+        value = o.value;
+        self = &value;
+        o.value = -1;
+        ++moves;
+        return *this;
+    }
+
+    ~SelfRef() noexcept {
+        EXPECT_EQ(self, &value);
+        ++dtors;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return self == &value; }
+};
+
+struct alignas(64) Aligned64 {
+    base::u64 data[8]{};
+
+    explicit Aligned64(base::u64 v = 0) noexcept {
+        for (int i = 0; i < 8; ++i) data[i] = v + static_cast<base::u64>(i);
+    }
+};
+
+struct NonTrivialCopyItem {
+    base::String label;
+    int tag = 0;
+
+    NonTrivialCopyItem(base::StrView s, int t) : label(s), tag(t) {}
+};
+
+// Static layout & relocation trait assertions.
+static_assert(sizeof(base::Vec<int>) == 24);
+static_assert(sizeof(base::Vec<SelfRef>) == 24);
+static_assert(sizeof(base::String) == 24);
+
+static_assert(base::TriviallyRelocatable<RelocSentinel>);
+static_assert(!base::TriviallyRelocatable<SelfRef>);
+static_assert(base::TriviallyRelocatable<base::Vec<int>>);
+static_assert(base::TriviallyRelocatable<base::Vec<SelfRef>>);
+static_assert(base::TriviallyRelocatable<base::String>);
+static_assert(base::TriviallyRelocatable<base::SmallVec<int, 4>>);
+static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
+static_assert(base::TriviallyRelocatable<base::SmallVec<RelocSentinel, 4>>);
+static_assert(!base::TriviallyRelocatable<base::SmallVec<SelfRef, 4>>);
+static_assert(base::TriviallyRelocatable<base::Vec<base::Box<int>>>);
+static_assert(!base::Copyable<base::Vec<base::Box<int>>>);
+static_assert(!base::Copyable<base::SmallVec<base::Box<int>, 4>>);
+static_assert(!base::is_constructible_v<base::String, base::nullptr_t>);
+
+TEST(VecTest, BasicGrowthAndOperations) {
+    base::Vec<int> v;
+    EXPECT_TRUE(v.empty());
+    EXPECT_EQ(v.size(), 0u);
+    EXPECT_EQ(v.capacity(), 0u);
+    EXPECT_EQ(v.get(0), nullptr);
+
+    v.push_back(10);
+    EXPECT_EQ(v.size(), 1u);
+    EXPECT_EQ(v.capacity(), 8u); // sizeof(int) <= 8 initial jump to 8
+    EXPECT_EQ(v[0], 10);
+    EXPECT_EQ(*v.get(0), 10);
+    EXPECT_EQ(v.get(1), nullptr);
+
+    for (int i = 1; i < 9; ++i) {
+        v.push_back(10 + i);
+    }
+    EXPECT_EQ(v.size(), 9u);
+    EXPECT_EQ(v.capacity(), 12u); // 1.5x growth: 8 -> 12
+    EXPECT_EQ(v.front(), 10);
+    EXPECT_EQ(v.back(), 18);
+
+    v.pop_back();
+    EXPECT_EQ(v.size(), 8u);
+    EXPECT_EQ(v.back(), 17);
+
+    v.swap_remove(1);
+    EXPECT_EQ(v.size(), 7u);
+    EXPECT_EQ(v[1], 17);
+
+    v.shrink_to_fit();
+    EXPECT_EQ(v.capacity(), 7u);
+
+    base::Vec<int> copy = v;
+    EXPECT_EQ(copy, v);
+    copy[0] = 999;
+    EXPECT_NE(copy, v);
+    EXPECT_LT(v, copy);
+    EXPECT_GT(copy, v);
+
+    base::Vec<int> moved = base::move(copy);
+    EXPECT_TRUE(copy.empty());
+    EXPECT_EQ(copy.data(), nullptr);
+    EXPECT_EQ(moved[0], 999);
+}
+
+TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
+    auto v = base::Vec<int>::of(1, 2, 3, 4);
+    EXPECT_EQ(v.size(), 4u);
+    EXPECT_EQ(v[0], 1);
+    EXPECT_EQ(v[3], 4);
+
+    auto filled = base::Vec<int>::filled(3, 7);
+    EXPECT_EQ(filled, base::Vec<int>::of(7, 7, 7));
+
+    int raw[] = {5, 6, 7};
+    auto from_sp = base::Vec<int>::from_span(base::Span<const int>(raw));
+    EXPECT_EQ(from_sp, base::Vec<int>::of(5, 6, 7));
+
+    base::Vec<int> sized(4);
+    EXPECT_EQ(sized, base::Vec<int>::of(0, 0, 0, 0));
+
+    v.insert(v.begin() + 2, 99);
+    EXPECT_EQ(v, base::Vec<int>::of(1, 2, 99, 3, 4));
+
+    auto *after_erase = v.erase(v.begin() + 2);
+    EXPECT_EQ(*after_erase, 3);
+    EXPECT_EQ(v, base::Vec<int>::of(1, 2, 3, 4));
+
+    v.erase(v.begin() + 1, v.begin() + 3);
+    EXPECT_EQ(v, base::Vec<int>::of(1, 4));
+
+    v.resize(5, 8);
+    EXPECT_EQ(v, base::Vec<int>::of(1, 4, 8, 8, 8));
+
+    v.resize_for_overwrite(7);
+    v[5] = 11;
+    v[6] = 12;
+    EXPECT_EQ(v.size(), 7u);
+    EXPECT_EQ(v[6], 12);
+
+    v.assign(raw, raw + 3);
+    EXPECT_EQ(v, base::Vec<int>::of(5, 6, 7));
+}
+
+TEST(VecTest, TriviallyRelocatableZeroMoveCtors) {
+    RelocSentinel::reset();
+    {
+        base::Vec<RelocSentinel> v;
+        for (int i = 0; i < 64; ++i) {
+            v.emplace_back(i);
+        }
+        // Multiple reallocations happened (0 -> 8 -> 12 -> 18 -> 27 -> 40 -> 60 -> 90).
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::copies, 0);
+        EXPECT_EQ(RelocSentinel::dtors, 0);
+
+        v.insert(v.begin() + 5, RelocSentinel(999));
+        // Only the temporary argument moved into slot; shifting 59 tail elements used memmove (0 moves).
+        EXPECT_EQ(RelocSentinel::moves, 1);
+        EXPECT_EQ(v[5].value, 999);
+        EXPECT_EQ(v[6].value, 5);
+
+        const int moves_before_erase = RelocSentinel::moves;
+        v.erase(v.begin() + 5);
+        EXPECT_EQ(RelocSentinel::moves, moves_before_erase);
+        EXPECT_EQ(v[5].value, 5);
+
+        v.erase(v.begin() + 10, v.begin() + 25);
+        EXPECT_EQ(RelocSentinel::moves, moves_before_erase);
+        EXPECT_EQ(v.size(), 49u);
+
+        v.swap_remove(2);
+        EXPECT_EQ(RelocSentinel::moves, moves_before_erase);
+        EXPECT_EQ(v[2].value, 63);
+    }
+    EXPECT_EQ(RelocSentinel::dtors, 66); // 64 emplaced + 1 temporary + 1 move-constructed slot
+}
+
+TEST(VecTest, SelfRefNonRelocatableInvokesMoveAndDtor) {
+    SelfRef::reset();
+    {
+        base::Vec<SelfRef> v;
+        for (int i = 0; i < 32; ++i) {
+            v.emplace_back(i);
+        }
+        EXPECT_GT(SelfRef::moves, 0);
+        EXPECT_EQ(SelfRef::moves, SelfRef::dtors);
+        for (int i = 0; i < 32; ++i) {
+            EXPECT_TRUE(v[static_cast<base::usize>(i)].valid());
+            EXPECT_EQ(v[static_cast<base::usize>(i)].value, i);
+        }
+
+        const int moves_before = SelfRef::moves;
+        v.erase(v.begin() + 3);
+        EXPECT_GT(SelfRef::moves, moves_before);
+        for (const auto &item : v) {
+            EXPECT_TRUE(item.valid());
+        }
+
+        v.insert(v.begin() + 1, SelfRef(777));
+        EXPECT_EQ(v[1].value, 777);
+        for (const auto &item : v) {
+            EXPECT_TRUE(item.valid());
+        }
+    }
+    // Destructor assertions inside ~SelfRef also verified every element's self pointer.
+    EXPECT_GT(SelfRef::dtors, 32);
+}
+
+TEST(VecTest, AliasingSafetyAcrossRealloc) {
+    base::Vec<base::String> v;
+    v.reserve_exact(2);
+    v.emplace_back("alpha-long-heap-string-exceeding-23-bytes");
+    v.emplace_back("beta");
+    // Triggers realloc while referencing v[0].
+    v.push_back(v[0]);
+    EXPECT_EQ(v.size(), 3u);
+    EXPECT_EQ(v[0], "alpha-long-heap-string-exceeding-23-bytes");
+    EXPECT_EQ(v[2], "alpha-long-heap-string-exceeding-23-bytes");
+
+    // Triggers realloc while emplacing from a view into v[1]'s inline SSO buffer.
+    v.shrink_to_fit();
+    v.emplace_back(v[1].view());
+    EXPECT_EQ(v[3], "beta");
+
+    // Triggers realloc on insert referencing v[0].
+    v.shrink_to_fit();
+    v.insert(v.begin() + 1, v[0]);
+    EXPECT_EQ(v[1], "alpha-long-heap-string-exceeding-23-bytes");
+
+    // In-place insert (no realloc) referencing shifted tail element.
+    v.reserve(v.size() + 4);
+    v.insert(v.begin(), v[2]);
+    EXPECT_EQ(v[0], "beta");
+
+    // Self append_range across realloc.
+    v.shrink_to_fit();
+    const base::usize prev_size = v.size();
+    v.append_range(v.as_span());
+    EXPECT_EQ(v.size(), prev_size * 2);
+    for (base::usize i = 0; i < prev_size; ++i) {
+        EXPECT_EQ(v[i], v[i + prev_size]);
+    }
+
+    // Self subrange assign.
+    v.assign(v.as_span().subspan(1, 2));
+    EXPECT_EQ(v.size(), 2u);
+    EXPECT_EQ(v[0], "alpha-long-heap-string-exceeding-23-bytes");
+    EXPECT_EQ(v[1], "alpha-long-heap-string-exceeding-23-bytes");
+
+    // Emplace from member of element inside vector across realloc.
+    base::Vec<NonTrivialCopyItem> items;
+    items.reserve_exact(1);
+    items.emplace_back("hello-from-element", 1);
+    items.emplace_back(items[0].label.view(), 2);
+    EXPECT_EQ(items[1].label, "hello-from-element");
+    EXPECT_EQ(items[1].tag, 2);
+}
+
+TEST(VecTest, MoveOnlyAndOverAlignedAndTryReserve) {
+    base::Vec<base::Box<int>> boxes;
+    for (int i = 0; i < 20; ++i) {
+        boxes.push_back(base::make_box<int>(i * 3));
+    }
+    EXPECT_EQ(boxes.size(), 20u);
+    EXPECT_EQ(*boxes[19], 57);
+    boxes.insert(boxes.begin(), base::make_box<int>(999));
+    EXPECT_EQ(*boxes[0], 999);
+    boxes.erase(boxes.begin() + 1);
+    EXPECT_EQ(*boxes[1], 3);
+    boxes.swap_remove(0);
+    EXPECT_EQ(*boxes[0], 57);
+
+    base::Vec<Aligned64> aligned;
+    for (base::u64 i = 0; i < 20; ++i) {
+        aligned.emplace_back(i);
+        EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+    }
+    EXPECT_EQ(aligned[19].data[7], 26u);
+
+    base::Vec<int> v;
+    EXPECT_TRUE(v.try_reserve(16));
+    EXPECT_GE(v.capacity(), 16u);
+    EXPECT_FALSE(v.try_reserve(base::Vec<int>::max_size() + 1));
+    EXPECT_FALSE(v.try_reserve_exact(base::Vec<int>::max_size() + 1));
+}
+
+TEST(SmallVecTest, InlineToHeapAndShrink) {
+    base::SmallVec<int, 4> sv;
+    EXPECT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv.capacity(), 4u);
+
+    for (int i = 0; i < 4; ++i) {
+        sv.push_back(i * 10);
+    }
+    EXPECT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv.size(), 4u);
+
+    sv.push_back(40);
+    EXPECT_TRUE(sv.is_heap());
+    EXPECT_EQ(sv.size(), 5u);
+    EXPECT_GE(sv.capacity(), 6u);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(sv[static_cast<base::usize>(i)], i * 10);
+    }
+
+    sv.pop_back();
+    sv.pop_back();
+    sv.shrink_to_fit();
+    EXPECT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv.capacity(), 4u);
+    EXPECT_EQ(sv.size(), 3u);
+    EXPECT_EQ(sv[2], 20);
+}
+
+TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
+    RelocSentinel::reset();
+    {
+        base::SmallVec<RelocSentinel, 4> sv;
+        for (int i = 0; i < 20; ++i) {
+            sv.emplace_back(i);
+        }
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        sv.erase(sv.begin() + 2);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        sv.swap_remove(0);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+
+        base::SmallVec<RelocSentinel, 4> moved = base::move(sv);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_FALSE(sv.is_heap());
+        EXPECT_TRUE(sv.empty());
+        EXPECT_EQ(moved.size(), 18u);
+    }
+
+    SelfRef::reset();
+    {
+        base::SmallVec<SelfRef, 4> a;
+        a.emplace_back(1);
+        a.emplace_back(2);
+        base::SmallVec<SelfRef, 4> b = base::move(a); // inline -> inline move
+        EXPECT_GT(SelfRef::moves, 0);
+        EXPECT_TRUE(a.empty());
+        EXPECT_EQ(b.size(), 2u);
+        EXPECT_TRUE(b[0].valid());
+        EXPECT_TRUE(b[1].valid());
+
+        for (int i = 3; i <= 10; ++i) {
+            b.emplace_back(i); // inline -> heap -> heap grow
+        }
+        for (const auto &item : b) {
+            EXPECT_TRUE(item.valid());
+        }
+
+        // Swap heap vs inline.
+        a.emplace_back(99);
+        base::swap(a, b);
+        EXPECT_TRUE(a.is_heap());
+        EXPECT_FALSE(b.is_heap());
+        EXPECT_EQ(b.size(), 1u);
+        EXPECT_EQ(b[0].value, 99);
+        EXPECT_TRUE(b[0].valid());
+        EXPECT_EQ(a.size(), 10u);
+        for (const auto &item : a) {
+            EXPECT_TRUE(item.valid());
+        }
+    }
+
+    // Aliasing on inline -> heap spill!
+    base::SmallVec<base::String, 2> svec;
+    svec.emplace_back("inline-string-0-that-exceeds-23-bytes");
+    svec.emplace_back("s1");
+    svec.push_back(svec[0]); // spills from inline to heap while referencing svec[0]
+    EXPECT_TRUE(svec.is_heap());
+    EXPECT_EQ(svec[0], "inline-string-0-that-exceeds-23-bytes");
+    EXPECT_EQ(svec[2], "inline-string-0-that-exceeds-23-bytes");
+
+    svec.append_range(svec.as_span());
+    EXPECT_EQ(svec.size(), 6u);
+    EXPECT_EQ(svec[3], svec[0]);
+
+    // Over-aligned SmallVec.
+    base::SmallVec<Aligned64, 2> aligned;
+    aligned.emplace_back(1);
+    aligned.emplace_back(2);
+    EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+    aligned.emplace_back(3);
+    EXPECT_TRUE(aligned.is_heap());
+    EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+    EXPECT_EQ(aligned[2].data[0], 3u);
+
+    // Move-only SmallVec.
+    base::SmallVec<base::Box<int>, 2> boxes;
+    boxes.push_back(base::make_box<int>(10));
+    boxes.push_back(base::make_box<int>(20));
+    boxes.push_back(base::make_box<int>(30));
+    EXPECT_EQ(*boxes[2], 30);
+}
+
+TEST(StringTest, SsoBoundariesAndNullTermination) {
+    base::String empty;
+    EXPECT_TRUE(empty.empty());
+    EXPECT_EQ(empty.size(), 0u);
+    EXPECT_EQ(empty.length(), 0u);
+    EXPECT_EQ(empty.capacity(), 23u);
+    EXPECT_EQ(empty.c_str()[0], '\0');
+
+    const base::usize lens[] = {0, 1, 2, 15, 22, 23, 24, 25, 31, 32, 33, 64, 1000};
+    for (base::usize len : lens) {
+        std::string expected(len, 'a');
+        for (base::usize i = 0; i < len; ++i) {
+            expected[i] = static_cast<char>('a' + (i % 26));
+        }
+
+        base::String s(expected.data(), expected.size());
+        EXPECT_EQ(s.size(), len);
+        EXPECT_EQ(s.c_str()[len], '\0');
+        EXPECT_EQ(s, expected);
+        if (len <= 23) {
+            EXPECT_EQ(s.capacity(), 23u);
+        } else {
+            EXPECT_GE(s.capacity(), 32u);
+        }
+
+        // Incremental push_back crossing SSO boundary at 23 -> 24.
+        base::String inc;
+        for (char c : expected) {
+            inc.push_back(c);
+        }
+        EXPECT_EQ(inc.size(), len);
+        EXPECT_EQ(inc.c_str()[len], '\0');
+        EXPECT_EQ(inc, s);
+
+        // Copy & move preserve exact contents.
+        base::String cp = s;
+        EXPECT_EQ(cp, s);
+        base::String mv = base::move(cp);
+        EXPECT_TRUE(cp.empty());
+        EXPECT_EQ(cp.c_str()[0], '\0');
+        EXPECT_EQ(mv, s);
+        EXPECT_EQ(mv.c_str()[len], '\0');
+    }
+
+    // Shrink back from heap to SSO.
+    base::String s(100, 'x');
+    EXPECT_GE(s.capacity(), 100u);
+    s.resize(23);
+    s.shrink_to_fit();
+    EXPECT_EQ(s.size(), 23u);
+    EXPECT_EQ(s.capacity(), 23u);
+    EXPECT_EQ(s.c_str()[23], '\0');
+    EXPECT_EQ(s, base::String(23, 'x'));
+}
+
+TEST(StringTest, AliasingAppendAssignAndOperators) {
+    // Self-append inside SSO.
+    base::String s = "abc";
+    s.append(s);
+    EXPECT_EQ(s, "abcabc");
+    EXPECT_EQ(s.capacity(), 23u);
+
+    // Self-append crossing SSO -> heap boundary.
+    s = "0123456789012345"; // 16 chars
+    s.append(s);            // 32 chars -> heap
+    EXPECT_EQ(s, "01234567890123450123456789012345");
+    EXPECT_EQ(s.size(), 32u);
+    EXPECT_EQ(s.c_str()[32], '\0');
+
+    // Self-append substring on heap forcing reallocation.
+    s.append(s.view().substr(5, 20));
+    EXPECT_EQ(s, "0123456789012345012345678901234556789012345012345678");
+
+    // Self-assignment.
+    auto &self_ref = s;
+    s = self_ref;
+    EXPECT_EQ(s.size(), 52u);
+
+    // Overlapping assign from own substring.
+    s.assign(s.view().substr(2, 6));
+    EXPECT_EQ(s, "234567");
+
+    // Concatenation operators.
+    base::String a = "hello";
+    base::StrView sep = ", ";
+    base::String b = "world";
+    EXPECT_EQ(a + sep + b + '!', "hello, world!");
+    EXPECT_EQ('[' + a + ']', "[hello]");
+    EXPECT_EQ(sep + b, ", world");
+    EXPECT_EQ("pre:" + a, "pre:hello");
+    EXPECT_EQ(a + ":post", "hello:post");
+    EXPECT_EQ(a + b, "helloworld");
+
+    // Heterogeneous comparisons with StrView, const char*, std::string_view.
+    EXPECT_EQ(a, "hello");
+    EXPECT_EQ("hello", a);
+    EXPECT_EQ(a, base::StrView("hello"));
+    EXPECT_EQ(base::StrView("hello"), a);
+    EXPECT_EQ(a, std::string_view("hello"));
+    EXPECT_NE(a, "world");
+    EXPECT_LT(a, "world");
+    EXPECT_GT("world", a);
+    EXPECT_LE(a, base::StrView("hello"));
+    EXPECT_GE(base::StrView("hello"), a);
+}
+
+TEST(StringTest, SearchSubstrHashAndResize) {
+    base::String s = "engrave::base::String";
+    EXPECT_TRUE(s.starts_with("engrave"));
+    EXPECT_TRUE(s.starts_with('e'));
+    EXPECT_TRUE(s.ends_with("String"));
+    EXPECT_TRUE(s.ends_with('g'));
+    EXPECT_TRUE(s.contains("base"));
+    EXPECT_TRUE(s.contains(':'));
+    EXPECT_EQ(s.find("base"), 9u);
+    EXPECT_EQ(s.rfind(':'), 14u);
+    EXPECT_EQ(s.substr(9, 4), "base");
+    EXPECT_EQ(s.substr(999), "");
+    EXPECT_EQ(s.hash(), s.view().hash());
+    EXPECT_EQ(base::String("foobar").hash(), 0x85944171f73967e8ULL);
+
+    s.pop_back();
+    EXPECT_EQ(s.back(), 'n');
+    EXPECT_EQ(s.front(), 'e');
+
+    s.resize_for_overwrite(4);
+    s[0] = 't';
+    s[1] = 'e';
+    s[2] = 's';
+    s[3] = 't';
+    EXPECT_EQ(s, "test");
+    EXPECT_EQ(s.c_str()[4], '\0');
+
+    base::String zero(5, '\0');
+    EXPECT_EQ(zero.size(), 5u);
+    zero[2] = 'z';
+    EXPECT_EQ(zero.find('z'), 2u);
+}
+
+TEST(StringTest, NulInclusiveSelfAliasing) {
+    // 23-byte SSO: assign(data, size + 1) must grow to heap without corrupting tag byte.
+    base::String sso = "01234567890123456789012";
+    ASSERT_EQ(sso.size(), 23u);
+    ASSERT_EQ(sso.capacity(), 23u);
+    sso.assign(sso.data(), sso.size() + 1);
+    EXPECT_EQ(sso.size(), 24u);
+    EXPECT_GE(sso.capacity(), 32u);
+    EXPECT_EQ(sso.view().substr(0, 23), "01234567890123456789012");
+    EXPECT_EQ(sso[23], '\0');
+    EXPECT_EQ(sso.c_str()[24], '\0');
+
+    // 23-byte SSO: append(data, size + 1) must preserve NUL and overlap safely.
+    base::String sso2 = "01234567890123456789012";
+    ASSERT_EQ(sso2.size(), 23u);
+    ASSERT_EQ(sso2.capacity(), 23u);
+    sso2.append(sso2.data(), sso2.size() + 1);
+    EXPECT_EQ(sso2.size(), 47u);
+    EXPECT_EQ(sso2.view().substr(0, 23), "01234567890123456789012");
+    EXPECT_EQ(sso2.view().substr(23, 23), "01234567890123456789012");
+    EXPECT_EQ(sso2[46], '\0');
+    EXPECT_EQ(sso2.c_str()[47], '\0');
+
+    // Full heap string (size == capacity): assign and append including trailing NUL.
+    base::String heap(32, 'a');
+    ASSERT_EQ(heap.size(), 32u);
+    ASSERT_EQ(heap.capacity(), 32u);
+    heap.assign(heap.data(), heap.size() + 1);
+    EXPECT_EQ(heap.size(), 33u);
+    EXPECT_EQ(heap.view().substr(0, 32), base::String(32, 'a'));
+    EXPECT_EQ(heap[32], '\0');
+    EXPECT_EQ(heap.c_str()[33], '\0');
+
+    base::String heap2(32, 'b');
+    ASSERT_EQ(heap2.size(), 32u);
+    ASSERT_EQ(heap2.capacity(), 32u);
+    heap2.append(heap2.data(), heap2.size() + 1);
+    EXPECT_EQ(heap2.size(), 65u);
+    EXPECT_EQ(heap2.view().substr(0, 32), base::String(32, 'b'));
+    EXPECT_EQ(heap2.view().substr(32, 32), base::String(32, 'b'));
+    EXPECT_EQ(heap2[64], '\0');
+    EXPECT_EQ(heap2.c_str()[65], '\0');
+
+    // Pointer right at the NUL terminator byte (empty, SSO, heap).
+    base::String empty;
+    empty.append(empty.c_str(), 1);
+    EXPECT_EQ(empty.size(), 1u);
+    EXPECT_EQ(empty[0], '\0');
+    empty.assign(empty.c_str() + empty.size(), 1);
+    EXPECT_EQ(empty.size(), 1u);
+    EXPECT_EQ(empty[0], '\0');
+
+    base::String sso3 = "01234567890123456789012";
+    sso3.assign(sso3.data() + 1, 23);
+    EXPECT_EQ(sso3.size(), 23u);
+    EXPECT_EQ(sso3.view().substr(0, 22), "1234567890123456789012");
+    EXPECT_EQ(sso3[22], '\0');
+    EXPECT_EQ(sso3.c_str()[23], '\0');
+}
+
+TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
+    // Trivial type cycle.
+    base::SmallVec<int, 4> sv;
+    for (int i = 0; i < 10; ++i) sv.push_back(i);
+    ASSERT_TRUE(sv.is_heap());
+    sv.erase(sv.begin() + 3, sv.end());
+    sv.shrink_to_fit();
+    ASSERT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv.size(), 3u);
+    sv.emplace_back(30);
+    EXPECT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv[3], 30);
+    sv.emplace_back(40);
+    EXPECT_TRUE(sv.is_heap());
+    EXPECT_EQ(sv.size(), 5u);
+    EXPECT_EQ(sv[4], 40);
+
+    // Non-trivial String + SelfRef cycle, including move-assign heap <- inline -> re-emplace.
+    base::SmallVec<base::String, 2> svec;
+    svec.emplace_back("long-heap-string-exceeding-23-bytes-0");
+    svec.emplace_back("long-heap-string-exceeding-23-bytes-1");
+    svec.emplace_back("long-heap-string-exceeding-23-bytes-2");
+    ASSERT_TRUE(svec.is_heap());
+    svec.pop_back();
+    svec.pop_back();
+    svec.shrink_to_fit();
+    ASSERT_FALSE(svec.is_heap());
+    svec.emplace_back("re-emplaced-inline");
+    EXPECT_FALSE(svec.is_heap());
+    EXPECT_EQ(svec[1], "re-emplaced-inline");
+    svec.emplace_back("spilled-again");
+    EXPECT_TRUE(svec.is_heap());
+
+    base::SmallVec<base::String, 2> inline_src;
+    inline_src.emplace_back("inline-only");
+    svec = base::move(inline_src);
+    ASSERT_FALSE(svec.is_heap());
+    EXPECT_EQ(svec.size(), 1u);
+    svec.emplace_back("second-inline");
+    EXPECT_EQ(svec[0], "inline-only");
+    EXPECT_EQ(svec[1], "second-inline");
+
+    SelfRef::reset();
+    {
+        base::SmallVec<SelfRef, 2> sr;
+        sr.emplace_back(1);
+        sr.emplace_back(2);
+        sr.emplace_back(3);
+        ASSERT_TRUE(sr.is_heap());
+        sr.pop_back();
+        sr.pop_back();
+        sr.shrink_to_fit();
+        ASSERT_FALSE(sr.is_heap());
+        EXPECT_TRUE(sr[0].valid());
+        sr.emplace_back(22);
+        EXPECT_FALSE(sr.is_heap());
+        EXPECT_TRUE(sr[0].valid());
+        EXPECT_TRUE(sr[1].valid());
+        sr.emplace_back(33);
+        EXPECT_TRUE(sr.is_heap());
+        for (const auto &item : sr) EXPECT_TRUE(item.valid());
+    }
+}
+
+#if defined(__cpp_exceptions)
+
+struct ThrowErr {};
+
+struct ThrowCopyNothrowMove {
+    static inline int live = 0;
+    static inline int copy_countdown = -1;
+    static inline int default_countdown = -1;
+
+    static void reset(int copy_cd = -1, int default_cd = -1) {
+        live = 0;
+        copy_countdown = copy_cd;
+        default_countdown = default_cd;
+    }
+
+    int value = 0;
+
+    ThrowCopyNothrowMove() : value(0) {
+        if (default_countdown == 0) throw ThrowErr{};
+        if (default_countdown > 0) --default_countdown;
+        ++live;
+    }
+
+    explicit ThrowCopyNothrowMove(int v) noexcept : value(v) { ++live; }
+
+    ThrowCopyNothrowMove(const ThrowCopyNothrowMove &o) : value(o.value) {
+        if (copy_countdown == 0) throw ThrowErr{};
+        if (copy_countdown > 0) --copy_countdown;
+        ++live;
+    }
+
+    ThrowCopyNothrowMove &operator=(const ThrowCopyNothrowMove &o) {
+        if (copy_countdown == 0) throw ThrowErr{};
+        if (copy_countdown > 0) --copy_countdown;
+        value = o.value;
+        return *this;
+    }
+
+    ThrowCopyNothrowMove(ThrowCopyNothrowMove &&o) noexcept : value(o.value) {
+        o.value = -1;
+        ++live;
+    }
+
+    ThrowCopyNothrowMove &operator=(ThrowCopyNothrowMove &&o) noexcept {
+        value = o.value;
+        o.value = -1;
+        return *this;
+    }
+
+    ~ThrowCopyNothrowMove() noexcept { --live; }
+};
+
+struct ThrowMove {
+    static inline int live = 0;
+    static inline int move_countdown = -1;
+    static inline int copy_countdown = -1;
+
+    static void reset(int move_cd = -1, int copy_cd = -1) {
+        live = 0;
+        move_countdown = move_cd;
+        copy_countdown = copy_cd;
+    }
+
+    int value = 0;
+    int *self = nullptr;
+
+    explicit ThrowMove(int v = 0) noexcept : value(v), self(&value) { ++live; }
+
+    ThrowMove(const ThrowMove &o) : value(o.value), self(&value) {
+        if (copy_countdown == 0) throw ThrowErr{};
+        if (copy_countdown > 0) --copy_countdown;
+        ++live;
+    }
+
+    ThrowMove &operator=(const ThrowMove &o) {
+        if (copy_countdown == 0) throw ThrowErr{};
+        if (copy_countdown > 0) --copy_countdown;
+        value = o.value;
+        self = &value;
+        return *this;
+    }
+
+    ThrowMove(ThrowMove &&o) : value(o.value), self(&value) {
+        if (move_countdown == 0) throw ThrowErr{};
+        if (move_countdown > 0) --move_countdown;
+        o.value = -1;
+        ++live;
+    }
+
+    ThrowMove &operator=(ThrowMove &&o) {
+        if (move_countdown == 0) throw ThrowErr{};
+        if (move_countdown > 0) --move_countdown;
+        value = o.value;
+        self = &value;
+        o.value = -1;
+        return *this;
+    }
+
+    ~ThrowMove() noexcept {
+        EXPECT_EQ(self, &value);
+        --live;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return self == &value; }
+};
+
+static_assert(noexcept(base::declval<base::Vec<int> &>().try_reserve(10)));
+static_assert(noexcept(base::declval<base::Vec<SelfRef> &>().try_reserve(10)));
+static_assert(!noexcept(base::declval<base::Vec<ThrowMove> &>().try_reserve(10)));
+static_assert(!noexcept(base::declval<base::Vec<ThrowMove> &>().try_reserve_exact(10)));
+static_assert(noexcept(base::declval<base::SmallVec<int, 4> &>().try_reserve(10)));
+static_assert(noexcept(base::declval<base::SmallVec<SelfRef, 4> &>().try_reserve(10)));
+static_assert(!noexcept(base::declval<base::SmallVec<ThrowMove, 4> &>().try_reserve(10)));
+static_assert(!noexcept(base::declval<base::SmallVec<ThrowMove, 4> &>().try_reserve_exact(10)));
+
+TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
+    // 1. Default ctor (usize) throwing mid-way.
+    ThrowCopyNothrowMove::reset(-1, 3);
+    EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(8)), ThrowErr);
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 2. Fill ctor (usize, val) throwing mid-way.
+    ThrowCopyNothrowMove::reset(2, -1);
+    {
+        ThrowCopyNothrowMove proto(42);
+        EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(6, proto)), ThrowErr);
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 3. Copy ctor throwing mid-way.
+    ThrowCopyNothrowMove::reset();
+    {
+        base::Vec<ThrowCopyNothrowMove> src;
+        for (int i = 0; i < 6; ++i) src.emplace_back(i);
+        ThrowCopyNothrowMove::copy_countdown = 3;
+        EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(src)), ThrowErr);
+        EXPECT_EQ(ThrowCopyNothrowMove::live, 6);
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 4. Middle insert with throwing copy ctor (both in-place and realloc) leaves vector intact (no dead hole!).
+    ThrowCopyNothrowMove::reset();
+    {
+        base::Vec<ThrowCopyNothrowMove> v;
+        v.reserve_exact(8);
+        for (int i = 0; i < 4; ++i) v.emplace_back(i * 10);
+        ThrowCopyNothrowMove val(99);
+        ThrowCopyNothrowMove::copy_countdown = 0;
+        EXPECT_THROW(v.insert(v.begin() + 1, val), ThrowErr);
+        EXPECT_EQ(v.size(), 4u);
+        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<base::usize>(i)].value, i * 10);
+        EXPECT_EQ(ThrowCopyNothrowMove::live, 5);
+
+        v.shrink_to_fit();
+        ThrowCopyNothrowMove::copy_countdown = 0;
+        EXPECT_THROW(v.insert(v.begin() + 2, val), ThrowErr);
+        EXPECT_EQ(v.size(), 4u);
+        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<base::usize>(i)].value, i * 10);
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 5. Throwing move ctor during growth & middle insert (both in-place and realloc).
+    ThrowMove::reset();
+    {
+        base::Vec<ThrowMove> v;
+        v.reserve_exact(4);
+        for (int i = 0; i < 4; ++i) v.emplace_back(i + 1);
+        ThrowMove::move_countdown = 2;
+        EXPECT_THROW(base::ignore = v.try_reserve(16), ThrowErr);
+        EXPECT_EQ(v.size(), 4u);
+        for (const auto &item : v) EXPECT_TRUE(item.valid());
+        EXPECT_EQ(ThrowMove::live, 4);
+
+        // Throwing move during middle insert (realloc).
+        ThrowMove extra(99);
+        ThrowMove::move_countdown = 1;
+        EXPECT_THROW(v.insert(v.begin() + 2, extra), ThrowErr);
+        EXPECT_EQ(v.size(), 4u);
+        for (const auto &item : v) EXPECT_TRUE(item.valid());
+
+        // Throwing move during middle insert (with spare capacity).
+        ThrowMove::move_countdown = -1;
+        v.reserve_exact(8);
+        ThrowMove::move_countdown = 2;
+        EXPECT_THROW(v.insert(v.begin() + 1, extra), ThrowErr);
+        EXPECT_EQ(v.size(), 4u);
+        for (const auto &item : v) EXPECT_TRUE(item.valid());
+    }
+    EXPECT_EQ(ThrowMove::live, 0);
+}
+
+TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
+    // 1. Default ctor throwing (both inline and heap).
+    ThrowCopyNothrowMove::reset(-1, 2);
+    EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 4>(3)), ThrowErr);
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    ThrowCopyNothrowMove::reset(-1, 4);
+    EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 4>(8)), ThrowErr);
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 2. Fill ctor throwing (heap).
+    ThrowCopyNothrowMove::reset(3, -1);
+    {
+        ThrowCopyNothrowMove proto(7);
+        EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 2>(6, proto)), ThrowErr);
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 3. Copy ctor throwing (heap).
+    ThrowCopyNothrowMove::reset();
+    {
+        base::SmallVec<ThrowCopyNothrowMove, 2> src;
+        for (int i = 0; i < 5; ++i) src.emplace_back(i);
+        ThrowCopyNothrowMove::copy_countdown = 3;
+        EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 2>(src)), ThrowErr);
+        EXPECT_EQ(ThrowCopyNothrowMove::live, 5);
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 4. Middle insert with throwing copy ctor (inline in-place and spill).
+    ThrowCopyNothrowMove::reset();
+    {
+        base::SmallVec<ThrowCopyNothrowMove, 4> sv;
+        sv.emplace_back(1);
+        sv.emplace_back(2);
+        sv.emplace_back(3);
+        ThrowCopyNothrowMove val(99);
+        ThrowCopyNothrowMove::copy_countdown = 0;
+        EXPECT_THROW(sv.insert(sv.begin() + 1, val), ThrowErr);
+        EXPECT_EQ(sv.size(), 3u);
+        EXPECT_EQ(sv[0].value, 1);
+        EXPECT_EQ(sv[1].value, 2);
+        EXPECT_EQ(sv[2].value, 3);
+
+        sv.emplace_back(4);
+        ThrowCopyNothrowMove::copy_countdown = 0;
+        EXPECT_THROW(sv.insert(sv.begin() + 2, val), ThrowErr);
+        EXPECT_EQ(sv.size(), 4u);
+        EXPECT_FALSE(sv.is_heap());
+    }
+    EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
+
+    // 5. Throwing move ctor during inline->heap growth, heap->heap growth, middle insert, and shrink_to_fit.
+    ThrowMove::reset();
+    {
+        base::SmallVec<ThrowMove, 3> sv;
+        sv.emplace_back(10);
+        sv.emplace_back(20);
+        sv.emplace_back(30);
+        ASSERT_FALSE(sv.is_heap());
+
+        // Inline -> heap throw.
+        ThrowMove::move_countdown = 1;
+        EXPECT_THROW(base::ignore = sv.try_reserve(10), ThrowErr);
+        EXPECT_FALSE(sv.is_heap());
+        EXPECT_EQ(sv.size(), 3u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+        EXPECT_EQ(ThrowMove::live, 3);
+
+        // Succeed inline -> heap, then throw on heap -> heap grow.
+        ThrowMove::move_countdown = -1;
+        ASSERT_TRUE(sv.try_reserve_exact(4));
+        ASSERT_TRUE(sv.is_heap());
+        sv.emplace_back(40);
+        ThrowMove::move_countdown = 2;
+        EXPECT_THROW(sv.push_back(ThrowMove(50)), ThrowErr);
+        EXPECT_EQ(sv.size(), 4u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+
+        // Throw on middle insert.
+        ThrowMove extra(99);
+        ThrowMove::move_countdown = 2;
+        EXPECT_THROW(sv.insert(sv.begin() + 1, extra), ThrowErr);
+        EXPECT_EQ(sv.size(), 4u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+
+        // Throw on heap -> inline shrink_to_fit.
+        ThrowMove::move_countdown = -1;
+        sv.pop_back();
+        ASSERT_EQ(sv.size(), 3u);
+        ThrowMove::move_countdown = 1;
+        EXPECT_THROW(sv.shrink_to_fit(), ThrowErr);
+        EXPECT_TRUE(sv.is_heap());
+        EXPECT_EQ(sv.size(), 3u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+    }
+    EXPECT_EQ(ThrowMove::live, 0);
+}
+
+#endif // defined(__cpp_exceptions)
+
+} // namespace

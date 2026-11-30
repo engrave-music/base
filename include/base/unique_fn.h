@@ -1,0 +1,323 @@
+#pragma once
+
+#include "base/alloc.h"
+#include "base/fn.h"
+#include "base/traits.h"
+#include "base/utility.h"
+
+namespace base {
+
+namespace detail {
+
+// Rejects reference_wrapper<UniqueFn<SameSig>> (and const) via a structural .get() check
+// to avoid libc++ reference_wrapper converting-constructor constraint recursion without <functional>.
+template <class T, class Self>
+concept SelfRefWrapper = requires(const T &w) {
+    typename T::type;
+    requires is_same_v<remove_cv_t<typename T::type>, Self>;
+    requires is_same_v<decltype(w.get()), typename T::type &>;
+};
+
+template <class R, bool IsConst, bool IsNoexcept, class... Args>
+struct UniqueFnBase {
+    using is_nullable_callable = void;
+
+    UniqueFnBase() noexcept = default;
+
+    UniqueFnBase(nullptr_t) noexcept {}
+
+    UniqueFnBase(UniqueFnBase &&other) noexcept {
+        if (other.ops_) {
+            base::mem_copy(buf_, other.buf_, k_sbo_size);
+            ops_ = base::exchange(other.ops_, nullptr);
+        }
+    }
+
+    UniqueFnBase(const UniqueFnBase &) = delete;
+    UniqueFnBase &operator=(const UniqueFnBase &) = delete;
+
+    ~UniqueFnBase() {
+        // A target destructor can install another target while the wrapper is being destroyed.
+        while (ops_) {
+            reset();
+        }
+    }
+
+    UniqueFnBase &operator=(UniqueFnBase &&other) noexcept {
+        if (this != base::addressof(other)) {
+            const Ops *old_ops = ops_;
+            void *old_ptr = nullptr;
+            if (old_ops && old_ops->destroy) {
+                base::mem_copy(&old_ptr, buf_, sizeof(old_ptr));
+            }
+            if (other.ops_) {
+                base::mem_copy(buf_, other.buf_, k_sbo_size);
+            }
+            ops_ = base::exchange(other.ops_, nullptr);
+            if (old_ops && old_ops->destroy) {
+                old_ops->destroy(old_ptr);
+            }
+        }
+        return *this;
+    }
+
+    template <class F>
+    static consteval bool valid_target() {
+        using Decayed = decay_t<F>;
+        if constexpr (is_fn_ref_v<Decayed> || !is_constructible_v<Decayed, F>) {
+            return false;
+        } else {
+            using Target = conditional_t<IsConst, const Decayed, Decayed>;
+            constexpr bool invocable = IsNoexcept ? is_nothrow_invocable_r_v<R, Target &, Args...> : is_invocable_r_v<R, Target &, Args...>;
+            if constexpr (!invocable) {
+                return false;
+            } else {
+                return valid_callable_return<R, Target &, Args...>();
+            }
+        }
+    }
+
+    void reset() noexcept {
+        if (const Ops *ops = base::exchange(ops_, nullptr)) {
+            if (ops->destroy) {
+                void *ptr = nullptr;
+                base::mem_copy(&ptr, buf_, sizeof(ptr));
+                ops->destroy(ptr);
+            }
+        }
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
+
+    friend bool operator==(const UniqueFnBase &fn, nullptr_t) noexcept { return fn.ops_ == nullptr; }
+
+    friend bool operator==(nullptr_t, const UniqueFnBase &fn) noexcept { return fn.ops_ == nullptr; }
+
+    friend bool operator!=(const UniqueFnBase &fn, nullptr_t) noexcept { return fn.ops_ != nullptr; }
+
+    friend bool operator!=(nullptr_t, const UniqueFnBase &fn) noexcept { return fn.ops_ != nullptr; }
+
+private:
+    static constexpr usize k_sbo_size = 3 * sizeof(void *);
+    static constexpr usize k_sbo_align = alignof(void *);
+    using InvokeByte = conditional_t<IsConst, const u8, u8>;
+
+    struct Ops {
+        R (*invoke)(InvokeByte *, Args &&...) noexcept(IsNoexcept);
+        void (*destroy)(void *) noexcept;
+    };
+
+    // Trivially copyable, trivially move-constructible, and trivially destructible targets are
+    // implicit-lifetime types that relocate via memcpy with no user code running during moves or reset.
+    template <class T>
+    static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_trivially_copyable_v<T> &&
+                                        is_trivially_move_constructible_v<T> && is_trivially_destructible_v<T>;
+
+    template <class T, class Byte>
+    static auto *target(Byte *buf) noexcept {
+        using Target = conditional_t<is_const_v<Byte>, const T, T>;
+        if constexpr (fits_inline<T>) {
+            return __builtin_launder(reinterpret_cast<Target *>(buf));
+        } else {
+            void *ptr = nullptr;
+            base::mem_copy(&ptr, buf, sizeof(ptr));
+            return static_cast<Target *>(ptr);
+        }
+    }
+
+    template <class T>
+    static void destroy_heap(void *ptr) noexcept {
+        auto *obj = static_cast<T *>(ptr);
+        base::destroy_at(obj);
+        base::free_bytes(obj, sizeof(T), alignof(T));
+    }
+
+    template <class T>
+    static constexpr Ops target_ops{
+        [](InvokeByte *buf, Args &&...args) noexcept(IsNoexcept) -> R {
+            return detail::invoke_r_or_void<R>(*target<T>(buf), base::forward<Args>(args)...);
+        },
+        fits_inline<T> ? nullptr : &destroy_heap<T>,
+    };
+
+protected:
+    alignas(k_sbo_align) u8 buf_[k_sbo_size];
+    const Ops *ops_ = nullptr;
+
+    template <class F>
+    void emplace(F &&fn) {
+        if constexpr (NullableCallable<F>) {
+            if (!fn) {
+                return;
+            }
+        }
+
+        using Decayed = decay_t<F>;
+        if constexpr (fits_inline<Decayed>) {
+            base::construct_at(reinterpret_cast<Decayed *>(buf_), base::forward<F>(fn));
+        } else {
+            void *mem = base::alloc_bytes(sizeof(Decayed), alignof(Decayed));
+            if (!mem) base::oom_abort();
+            auto guard = base::make_defer([mem]() noexcept { base::free_bytes(mem, sizeof(Decayed), alignof(Decayed)); });
+            void *ptr = base::construct_at(static_cast<Decayed *>(mem), base::forward<F>(fn));
+            guard.dismiss();
+            base::mem_copy(buf_, &ptr, sizeof(ptr));
+        }
+        ops_ = &target_ops<Decayed>;
+    }
+
+    template <class F>
+    void assign(F &&fn) {
+        UniqueFnBase tmp;
+        tmp.emplace(base::forward<F>(fn));
+        *this = base::move(tmp);
+    }
+};
+
+} // namespace detail
+
+// Owning move-only callable with 32-byte total footprint (24-byte inline SBO + ops pointer).
+// Empty function pointers, member pointers, and nullable wrappers yield an empty UniqueFn.
+template <class Sig>
+struct UniqueFn;
+
+template <class R, class... Args>
+struct UniqueFn<R(Args...)> : detail::UniqueFnBase<R, false, false, Args...> {
+    using Base = detail::UniqueFnBase<R, false, false, Args...>;
+    using Base::Base;
+    using Base::operator bool;
+    using Base::reset;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(base::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(base::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+};
+
+template <class R, class... Args>
+struct UniqueFn<R(Args...) const> : detail::UniqueFnBase<R, true, false, Args...> {
+    using Base = detail::UniqueFnBase<R, true, false, Args...>;
+    using Base::Base;
+    using Base::operator bool;
+    using Base::reset;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(base::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(base::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) const { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+};
+
+template <class R, class... Args>
+struct UniqueFn<R(Args...) noexcept> : detail::UniqueFnBase<R, false, true, Args...> {
+    using Base = detail::UniqueFnBase<R, false, true, Args...>;
+    using Base::Base;
+    using Base::operator bool;
+    using Base::reset;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(base::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(base::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) noexcept { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+};
+
+template <class R, class... Args>
+struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true, Args...> {
+    using Base = detail::UniqueFnBase<R, true, true, Args...>;
+    using Base::Base;
+    using Base::operator bool;
+    using Base::reset;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(base::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(base::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) const noexcept { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+};
+
+template <class Sig>
+struct IsTriviallyRelocatable<UniqueFn<Sig>> : false_type {};
+
+} // namespace base

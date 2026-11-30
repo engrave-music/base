@@ -137,4 +137,10 @@ constexpr void swap(Array<T, N> &lhs, Array<T, N> &rhs) noexcept(noexcept(lhs.sw
     lhs.swap(rhs);
 }
 
+template <class T, usize N>
+struct IsTriviallyRelocatable<Array<T, N>> : bool_constant<is_trivially_relocatable_v<T>> {};
+
+template <class T>
+struct IsTriviallyRelocatable<Array<T, 0>> : true_type {};
+
 } // namespace base

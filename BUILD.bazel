@@ -4,6 +4,13 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["LICENSE"])
 
+LIB_COPTS = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Werror",
+]
+
 TEST_COPTS = [
     "-Wall",
     "-Wextra",
@@ -12,26 +19,73 @@ TEST_COPTS = [
 ]
 
 cc_library(
+    name = "allocator_hdr",
+    hdrs = [
+        "include/base/alloc.h",
+        "include/base/traits.h",
+    ],
+    includes = ["include"],
+)
+
+cc_library(
+    name = "system_alloc",
+    srcs = ["src/system_alloc.cpp"],
+    copts = LIB_COPTS,
+    deps = [":allocator_hdr"],
+)
+
+label_flag(
+    name = "allocator",
+    build_setting_default = ":system_alloc",
+)
+
+cc_library(
     name = "base",
+    srcs = [
+        "src/fmt.cpp",
+        "src/sync.cpp",
+        "src/thread.cpp",
+        "src/time.cpp",
+    ],
     hdrs = [
         "include/base/algo.h",
         "include/base/array.h",
         "include/base/base.h",
+        "include/base/box.h",
         "include/base/expected.h",
+        "include/base/fmt.h",
         "include/base/fn.h",
         "include/base/optional.h",
+        "include/base/small_vec.h",
         "include/base/span.h",
         "include/base/str_view.h",
-        "include/base/traits.h",
+        "include/base/string.h",
+        "include/base/sync.h",
+        "include/base/thread.h",
+        "include/base/time.h",
+        "include/base/unique_fn.h",
         "include/base/utility.h",
+        "include/base/vec.h",
     ],
+    copts = LIB_COPTS,
     includes = ["include"],
+    linkopts = select({
+        "@platforms//os:linux": ["-lpthread"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":allocator",
+        ":allocator_hdr",
+    ],
 )
 
 cc_test(
     name = "base_test",
     size = "small",
     srcs = [
+        "tests/alloc_reloc_box_test.cpp",
+        "tests/containers_test.cpp",
+        "tests/fmt_sync_test.cpp",
         "tests/fn_algo_test.cpp",
         "tests/optional_expected_test.cpp",
         "tests/test_main.cpp",

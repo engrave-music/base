@@ -618,4 +618,91 @@ inline constexpr bool is_nothrow_invocable_r_v = detail::check_nothrow_invocable
 template <class F, class... Args>
 concept Invocable = is_invocable_v<F, Args...>;
 
+template <class T>
+concept Movable = is_object_v<T> && is_move_constructible_v<T> && is_move_assignable_v<T> && is_destructible_v<T>;
+
+template <class T>
+concept NothrowMovable =
+    Movable<T> && is_nothrow_move_constructible_v<T> && is_nothrow_move_assignable_v<T> && is_nothrow_destructible_v<T>;
+
+template <class T>
+concept Copyable = Movable<T> && is_copy_constructible_v<T> && is_copy_assignable_v<T>;
+
+template <class T>
+concept Relocatable = is_move_constructible_v<T> && is_destructible_v<T>;
+
+template <class T>
+struct IsTriviallyRelocatable;
+
+template <class T>
+inline constexpr bool is_trivially_relocatable_v = IsTriviallyRelocatable<remove_cv_t<T>>::value;
+
+template <class T>
+concept TriviallyRelocatable = is_trivially_relocatable_v<T>;
+
+namespace detail {
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc++26-extensions"
+#endif
+
+template <class T>
+auto aggregate_trivially_relocatable_probe(T &t) {
+    [[maybe_unused]] auto &[... m] = t;
+    constexpr bool no_refs = (!is_reference_v<decltype(m)> && ...);
+    if constexpr (!no_refs) {
+        return false_type{};
+    } else {
+        constexpr bool all_reloc = (is_trivially_relocatable_v<remove_cvref_t<decltype(m)>> && ...);
+        constexpr bool all_triv_dtor = (is_trivially_destructible_v<remove_cvref_t<decltype(m)>> && ...);
+        constexpr bool all_triv_move = (is_trivially_move_constructible_v<remove_cvref_t<decltype(m)>> && ...);
+        constexpr bool all_nothrow_move = (is_nothrow_move_constructible_v<remove_cvref_t<decltype(m)>> && ...);
+        constexpr bool any_throwing_or_deleted_copy = ((!is_nothrow_copy_constructible_v<remove_cvref_t<decltype(m)>>) || ...);
+        constexpr bool direct_agg_init = requires { T{declval<remove_cvref_t<decltype(m)>>()...}; };
+        constexpr bool has_extra_base_slot = requires { T{{}, declval<remove_cvref_t<decltype(m)>>()...}; };
+        constexpr bool wrapped_single_base = (sizeof...(m) >= 2) && requires { T{{declval<remove_cvref_t<decltype(m)>>()...}}; };
+        constexpr bool base_free = direct_agg_init && !has_extra_base_slot && !wrapped_single_base;
+        constexpr bool dtor_ok = all_triv_dtor ? is_trivially_destructible_v<T> :
+                                                 (any_throwing_or_deleted_copy && all_nothrow_move && is_nothrow_move_constructible_v<T>);
+        constexpr bool move_ok = !all_triv_move || is_trivially_move_constructible_v<T>;
+        return bool_constant<all_reloc && base_free && dtor_ok && move_ok>{};
+    }
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+template <class T>
+consteval bool eval_trivially_relocatable() {
+    if constexpr (!is_object_v<T> || is_unbounded_array_v<T>) {
+        return false;
+    } else if constexpr (requires {
+                             typename T::trivially_relocatable_self;
+                             requires SameAs<typename T::trivially_relocatable_self, T>;
+                         }) {
+        return true;
+    } else if constexpr (__is_trivially_copyable(T) && is_move_constructible_v<T> && is_destructible_v<T>) {
+        return true;
+    } else if constexpr (__is_aggregate(T) && !__is_union(T) && is_move_constructible_v<T> && is_destructible_v<T>) {
+        if constexpr (requires { __builtin_structured_binding_size(T); }) {
+            if constexpr (__builtin_structured_binding_size(T) > 0) {
+                return decltype(aggregate_trivially_relocatable_probe(declval<T &>()))::value;
+            }
+        }
+        return false;
+    } else {
+        return false;
+    }
+}
+
+} // namespace detail
+
+template <class T>
+struct IsTriviallyRelocatable : bool_constant<detail::eval_trivially_relocatable<T>()> {};
+
+template <class T, usize N>
+struct IsTriviallyRelocatable<T[N]> : bool_constant<is_trivially_relocatable_v<T>> {};
+
 } // namespace base
