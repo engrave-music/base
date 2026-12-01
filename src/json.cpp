@@ -4203,30 +4203,24 @@ struct JsonFastAccess {
         w.cur_.pos = dst + 2 + spaces;
     }
 
-    static inline void emit_ascii_escape_cur(JsonWriter &w, char *&dst, char *&cur_end, u8 c, usize rem_from_idx) {
-        if (static_cast<usize>(cur_end - dst) < rem_from_idx + 7) [[unlikely]] {
-            w.cur_.pos = dst;
-            ensure_space(w, rem_from_idx + 64);
-            dst = w.cur_.pos;
-            cur_end = w.cur_.end;
-        }
+    static inline char *write_ascii_escape_to(char *dst, u8 c) noexcept {
         const u8 esc = kEscapeSuffix[c];
         if (esc != 0) [[likely]] {
             dst[0] = '\\';
             dst[1] = static_cast<char>(esc);
-            dst += 2;
-        } else {
-            dst[0] = '\\';
-            dst[1] = 'u';
-            dst[2] = '0';
-            dst[3] = '0';
-            dst[4] = kLowerHex[c >> 4];
-            dst[5] = kLowerHex[c & 0x0Fu];
-            dst += 6;
+            return dst + 2;
         }
+        dst[0] = '\\';
+        dst[1] = 'u';
+        dst[2] = '0';
+        dst[3] = '0';
+        dst[4] = kLowerHex[c >> 4];
+        dst[5] = kLowerHex[c & 0x0Fu];
+        return dst + 6;
     }
 
-    static inline void write_utf8_run_cur(JsonWriter &w, const char *p, usize n, usize &i, char *&dst, char *&cur_end) {
+    static usize write_utf8_run_cur(JsonWriter &w, const char *p, usize n, usize i, char *dst) {
+        char *cur_end = w.cur_.end;
         do {
             bool valid = false;
             const usize step = utf8_step_raw(p, n, i, valid);
@@ -4260,6 +4254,8 @@ struct JsonFastAccess {
                 i += step;
             }
         } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
+        w.cur_.pos = dst;
+        return i;
     }
 
     static void write_escaped_string_cur(JsonWriter &w, StrView s) {
@@ -4278,115 +4274,105 @@ struct JsonFastAccess {
         if (!esc_slash && !esc_del) [[likely]] {
             // Single-pass copy-while-scanning fast path; maintains invariant: cur_end - dst >= (n - i) + 1.
 #if defined(__SSE2__)
-            const __m128i v20 = _mm_set1_epi8(0x20);
-            const __m128i vq = _mm_set1_epi8('"');
-            const __m128i vb = _mm_set1_epi8('\\');
-            auto copy_small_lt16 = [](char *d, const char *src, usize len) noexcept {
-                if (len >= 8) {
-                    __builtin_memcpy(d, src, 8);
-                    __builtin_memcpy(d + len - 8, src + len - 8, 8);
-                } else if (len >= 4) {
-                    __builtin_memcpy(d, src, 4);
-                    __builtin_memcpy(d + len - 4, src + len - 4, 4);
-                } else if (len >= 2) {
-                    __builtin_memcpy(d, src, 2);
-                    __builtin_memcpy(d + len - 2, src + len - 2, 2);
-                } else if (len == 1) {
-                    *d = *src;
-                }
-            };
-            // Drains all escape/UTF-8 bits in a 16-byte chunk already stored at dst; returns true iff i == chunk_start + 16.
-            auto drain_sse2_chunk = [&](const char *chunk_src, unsigned mask) -> bool {
-                const usize chunk_start = i;
-                unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
-                dst += bit;
-                usize prev_pos = bit;
-                for (;;) {
-                    const usize gap = bit - prev_pos;
-                    if (gap > 0) {
-                        copy_small_lt16(dst, chunk_src + prev_pos, gap);
-                        dst += gap;
-                    }
-                    const usize idx = chunk_start + bit;
-                    const u8 c = static_cast<u8>(p[idx]);
-                    if (c < 0x80u) [[likely]] {
-                        emit_ascii_escape_cur(w, dst, cur_end, c, n - idx);
-                        prev_pos = bit + 1;
-                        mask &= mask - 1u;
-                    } else if (!repair) {
-                        *dst++ = static_cast<char>(c);
-                        prev_pos = bit + 1;
-                        mask &= mask - 1u;
-                    } else {
-                        i = idx;
-                        write_utf8_run_cur(w, p, n, i, dst, cur_end);
-                        if (i >= chunk_start + 16) {
-                            return i == chunk_start + 16;
+            if (n >= 16) {
+                const __m128i v20 = _mm_set1_epi8(0x20);
+                const __m128i vq = _mm_set1_epi8('"');
+                const __m128i vb = _mm_set1_epi8('\\');
+                while (i < n) {
+                    unsigned mask = 0;
+                    __m128i vchunk;
+                    while (i + 32 <= n) {
+                        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+                        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i + 16));
+                        const __m128i m0 =
+                            _mm_or_si128(_mm_cmplt_epi8(v0, v20), _mm_or_si128(_mm_cmpeq_epi8(v0, vq), _mm_cmpeq_epi8(v0, vb)));
+                        const __m128i m1 =
+                            _mm_or_si128(_mm_cmplt_epi8(v1, v20), _mm_or_si128(_mm_cmpeq_epi8(v1, vq), _mm_cmpeq_epi8(v1, vb)));
+                        if (_mm_movemask_epi8(_mm_or_si128(m0, m1)) == 0) [[likely]] {
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v0);
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 16), v1);
+                            i += 32;
+                            dst += 32;
+                            continue;
                         }
-                        prev_pos = i - chunk_start;
-                        mask &= ~((1u << prev_pos) - 1u);
+                        mask = static_cast<unsigned>(_mm_movemask_epi8(m0));
+                        if (mask != 0) {
+                            vchunk = v0;
+                        } else {
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v0);
+                            i += 16;
+                            dst += 16;
+                            vchunk = v1;
+                            mask = static_cast<unsigned>(_mm_movemask_epi8(m1));
+                        }
+                        goto drain_sse2_chunk;
                     }
-                    if (mask == 0) break;
-                    bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    while (i + 16 <= n) {
+                        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+                        const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
+                        mask = static_cast<unsigned>(_mm_movemask_epi8(m));
+                        if (mask == 0) [[likely]] {
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v);
+                            i += 16;
+                            dst += 16;
+                            continue;
+                        }
+                        vchunk = v;
+                        goto drain_sse2_chunk;
+                    }
+                    break;
+
+                drain_sse2_chunk:
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), vchunk);
+                    const usize chunk_start = i;
+                    const usize chunk_end = i + 16;
+                    unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    dst += bit;
+                    i += bit;
+                    for (;;) {
+                        const usize target = chunk_start + bit;
+                        while (i < target) {
+                            *dst++ = p[i++];
+                        }
+                        const u8 c = static_cast<u8>(p[i]);
+                        if (c < 0x80u) [[likely]] {
+                            if (static_cast<usize>(cur_end - dst) < (n - i) + 7) [[unlikely]] {
+                                w.cur_.pos = dst;
+                                ensure_space(w, (n - i) + 64);
+                                dst = w.cur_.pos;
+                                cur_end = w.cur_.end;
+                            }
+                            dst = write_ascii_escape_to(dst, c);
+                            ++i;
+                            mask &= mask - 1u;
+                        } else if (!repair) {
+                            do {
+                                *dst++ = p[i++];
+                            } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
+                            if (i >= chunk_end) break;
+                            mask &= ~((1u << static_cast<unsigned>(i - chunk_start)) - 1u);
+                        } else {
+                            i = write_utf8_run_cur(w, p, n, i, dst);
+                            dst = w.cur_.pos;
+                            cur_end = w.cur_.end;
+                            if (i >= chunk_end) break;
+                            mask &= ~((1u << static_cast<unsigned>(i - chunk_start)) - 1u);
+                        }
+                        if (mask == 0) break;
+                        bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    }
+                    while (i < chunk_end) {
+                        *dst++ = p[i++];
+                    }
                 }
-                if (prev_pos < 16) {
-                    const usize tail = 16 - prev_pos;
-                    copy_small_lt16(dst, chunk_src + prev_pos, tail);
-                    dst += tail;
-                }
-                i = chunk_start + 16;
-                return true;
-            };
+            }
 #elif defined(__aarch64__)
             const int8x16_t v20 = vdupq_n_s8(0x20);
             const uint8x16_t vq = vdupq_n_u8('"');
             const uint8x16_t vb = vdupq_n_u8('\\');
 #endif
             while (i < n) {
-#if defined(__SSE2__)
-                while (i + 32 <= n) {
-                    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
-                    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i + 16));
-                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v0);
-                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 16), v1);
-                    const __m128i m0 = _mm_or_si128(_mm_cmplt_epi8(v0, v20), _mm_or_si128(_mm_cmpeq_epi8(v0, vq), _mm_cmpeq_epi8(v0, vb)));
-                    const __m128i m1 = _mm_or_si128(_mm_cmplt_epi8(v1, v20), _mm_or_si128(_mm_cmpeq_epi8(v1, vq), _mm_cmpeq_epi8(v1, vb)));
-                    if (_mm_movemask_epi8(_mm_or_si128(m0, m1)) == 0) [[likely]] {
-                        i += 32;
-                        dst += 32;
-                        continue;
-                    }
-                    const unsigned mask0 = static_cast<unsigned>(_mm_movemask_epi8(m0));
-                    const unsigned mask1 = static_cast<unsigned>(_mm_movemask_epi8(m1));
-                    if (mask0 != 0) {
-                        if (!drain_sse2_chunk(p + i, mask0)) {
-                            continue;
-                        }
-                        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v1);
-                    } else {
-                        i += 16;
-                        dst += 16;
-                    }
-                    if (mask1 == 0) {
-                        i += 16;
-                        dst += 16;
-                    } else {
-                        drain_sse2_chunk(p + i, mask1);
-                    }
-                }
-                while (i + 16 <= n) {
-                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
-                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), v);
-                    const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
-                    const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(m));
-                    if (mask == 0) [[likely]] {
-                        i += 16;
-                        dst += 16;
-                        continue;
-                    }
-                    drain_sse2_chunk(p + i, mask);
-                }
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
                 while (i + 16 <= n) {
                     const uint8x16_t v = vld1q_u8(reinterpret_cast<const u8 *>(p + i));
                     vst1q_u8(reinterpret_cast<u8 *>(dst), v);
@@ -4433,10 +4419,18 @@ struct JsonFastAccess {
                         } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
                         continue;
                     }
-                    write_utf8_run_cur(w, p, n, i, dst, cur_end);
+                    i = write_utf8_run_cur(w, p, n, i, dst);
+                    dst = w.cur_.pos;
+                    cur_end = w.cur_.end;
                     continue;
                 }
-                emit_ascii_escape_cur(w, dst, cur_end, c, n - i);
+                if (static_cast<usize>(cur_end - dst) < (n - i) + 7) [[unlikely]] {
+                    w.cur_.pos = dst;
+                    ensure_space(w, (n - i) + 64);
+                    dst = w.cur_.pos;
+                    cur_end = w.cur_.end;
+                }
+                dst = write_ascii_escape_to(dst, c);
                 ++i;
             }
             *dst++ = '"';
@@ -4479,7 +4473,13 @@ struct JsonFastAccess {
                 }
                 continue;
             }
-            emit_ascii_escape_cur(w, dst, cur_end, c, n - i);
+            if (static_cast<usize>(cur_end - dst) < (n - i) + 7) {
+                w.cur_.pos = dst;
+                ensure_space(w, (n - i) + 64);
+                dst = w.cur_.pos;
+                cur_end = w.cur_.end;
+            }
+            dst = write_ascii_escape_to(dst, c);
             ++i;
         }
         *dst++ = '"';
@@ -4536,19 +4536,60 @@ struct JsonFastAccess {
                 if (i != 0) put_char_nl_indent(w, ',', child_indent);
                 write_escaped_string_cur(w, entry.first.view());
                 put_bytes(w, ": ", 2);
-                write_dom_impl<true>(w, entry.second, child_indent, indent_step);
+                write_dom_pretty(w, entry.second, child_indent, indent_step);
             } else {
                 if (i != 0) put_char(w, ',');
                 write_escaped_string_cur(w, entry.first.view());
                 put_char(w, ':');
-                write_dom_impl<false>(w, entry.second);
+                write_dom_compact(w, entry.second);
             }
         }
     }
 
-    template <bool Pretty>
-    static void write_dom_impl(JsonWriter &w, const Json &value, [[maybe_unused]] usize cur_indent = 0,
-                               [[maybe_unused]] usize indent_step = 0) {
+    static void write_dom_compact(JsonWriter &w, const Json &value) {
+        switch (value.kind()) {
+            case JsonKind::Null:
+                ensure_space(w, 4);
+                __builtin_memcpy(w.cur_.pos, "null", 4);
+                w.cur_.pos += 4;
+                return;
+            case JsonKind::Bool: write_bool_cur(w, value.bool_or()); return;
+            case JsonKind::Int: write_i64_cur(w, value.i64_or()); return;
+            case JsonKind::Uint: write_u64_cur(w, value.u64_or()); return;
+            case JsonKind::Double: write_f64_cur(w, value.f64_or()); return;
+            case JsonKind::String: write_escaped_string_cur(w, value.str_or()); return;
+            case JsonKind::Array: {
+                put_char(w, '[');
+                const Span<const Json> elems = value.elements();
+                for (usize i = 0; i < elems.size(); ++i) {
+                    if (i != 0) put_char(w, ',');
+                    write_dom_compact(w, elems[i]);
+                }
+                put_char(w, ']');
+                return;
+            }
+            case JsonKind::Object: {
+                put_char(w, '{');
+                const JsonObject &obj = *value.try_object();
+                const auto *entries = obj.data();
+                const usize sz = obj.size();
+                if (w.opts_.sort_keys && !obj.is_sorted() && sz > 1) {
+                    write_dom_object_sorted<false>(w, entries, sz, 0, 0);
+                } else {
+                    for (usize i = 0; i < sz; ++i) {
+                        if (i != 0) put_char(w, ',');
+                        write_escaped_string_cur(w, entries[i].first.view());
+                        put_char(w, ':');
+                        write_dom_compact(w, entries[i].second);
+                    }
+                }
+                put_char(w, '}');
+                return;
+            }
+        }
+    }
+
+    static void write_dom_pretty(JsonWriter &w, const Json &value, usize cur_indent, usize indent_step) {
         switch (value.kind()) {
             case JsonKind::Null:
                 ensure_space(w, 4);
@@ -4562,78 +4603,74 @@ struct JsonFastAccess {
             case JsonKind::String: write_escaped_string_cur(w, value.str_or()); return;
             case JsonKind::Array: {
                 const Span<const Json> elems = value.elements();
-                if constexpr (Pretty) {
-                    if (elems.empty()) {
-                        put_bytes(w, "[]", 2);
-                        return;
-                    }
-                    const usize child_indent = cur_indent + indent_step;
-                    put_char_nl_indent(w, '[', child_indent);
-                    for (usize i = 0; i < elems.size(); ++i) {
-                        if (i != 0) put_char_nl_indent(w, ',', child_indent);
-                        write_dom_impl<true>(w, elems[i], child_indent, indent_step);
-                    }
-                    put_nl_indent_char(w, cur_indent, ']');
-                } else {
-                    put_char(w, '[');
-                    for (usize i = 0; i < elems.size(); ++i) {
-                        if (i != 0) put_char(w, ',');
-                        write_dom_impl<false>(w, elems[i]);
-                    }
-                    put_char(w, ']');
+                if (elems.empty()) {
+                    put_bytes(w, "[]", 2);
+                    return;
                 }
+                const usize child_indent = cur_indent + indent_step;
+                put_char_nl_indent(w, '[', child_indent);
+                for (usize i = 0; i < elems.size(); ++i) {
+                    if (i != 0) put_char_nl_indent(w, ',', child_indent);
+                    write_dom_pretty(w, elems[i], child_indent, indent_step);
+                }
+                put_nl_indent_char(w, cur_indent, ']');
                 return;
             }
             case JsonKind::Object: {
                 const JsonObject &obj = *value.try_object();
-                if constexpr (Pretty) {
-                    if (obj.empty()) {
-                        put_bytes(w, "{}", 2);
-                        return;
-                    }
-                    const usize child_indent = cur_indent + indent_step;
-                    put_char_nl_indent(w, '{', child_indent);
-                    const auto *entries = obj.data();
-                    const usize sz = obj.size();
-                    if (w.opts_.sort_keys && !obj.is_sorted() && sz > 1) {
-                        write_dom_object_sorted<true>(w, entries, sz, child_indent, indent_step);
-                    } else {
-                        for (usize i = 0; i < sz; ++i) {
-                            if (i != 0) put_char_nl_indent(w, ',', child_indent);
-                            write_escaped_string_cur(w, entries[i].first.view());
-                            put_bytes(w, ": ", 2);
-                            write_dom_impl<true>(w, entries[i].second, child_indent, indent_step);
-                        }
-                    }
-                    put_nl_indent_char(w, cur_indent, '}');
-                } else {
-                    put_char(w, '{');
-                    const auto *entries = obj.data();
-                    const usize sz = obj.size();
-                    if (w.opts_.sort_keys && !obj.is_sorted() && sz > 1) {
-                        write_dom_object_sorted<false>(w, entries, sz, 0, 0);
-                    } else {
-                        for (usize i = 0; i < sz; ++i) {
-                            if (i != 0) put_char(w, ',');
-                            write_escaped_string_cur(w, entries[i].first.view());
-                            put_char(w, ':');
-                            write_dom_impl<false>(w, entries[i].second);
-                        }
-                    }
-                    put_char(w, '}');
+                if (obj.empty()) {
+                    put_bytes(w, "{}", 2);
+                    return;
                 }
+                const usize child_indent = cur_indent + indent_step;
+                put_char_nl_indent(w, '{', child_indent);
+                const auto *entries = obj.data();
+                const usize sz = obj.size();
+                if (w.opts_.sort_keys && !obj.is_sorted() && sz > 1) {
+                    write_dom_object_sorted<true>(w, entries, sz, child_indent, indent_step);
+                } else {
+                    for (usize i = 0; i < sz; ++i) {
+                        if (i != 0) put_char_nl_indent(w, ',', child_indent);
+                        write_escaped_string_cur(w, entries[i].first.view());
+                        put_bytes(w, ": ", 2);
+                        write_dom_pretty(w, entries[i].second, child_indent, indent_step);
+                    }
+                }
+                put_nl_indent_char(w, cur_indent, '}');
                 return;
             }
         }
     }
 
-    static void write_dom_compact(JsonWriter &w, const Json &value) { write_dom_impl<false>(w, value); }
-
-    static void write_dom_pretty(JsonWriter &w, const Json &value, usize cur_indent, usize indent_step) {
-        write_dom_impl<true>(w, value, cur_indent, indent_step);
+    static inline usize est_json_node_o1(const Json &v, usize indent_extra) noexcept {
+        switch (v.kind()) {
+            case JsonKind::Null:
+            case JsonKind::Bool: return 5;
+            case JsonKind::Int:
+            case JsonKind::Uint: return 6;
+            case JsonKind::Double: return 14;
+            case JsonKind::String: return v.str_or().size() + 2;
+            case JsonKind::Array: {
+                const Span<const Json> elems = v.elements();
+                if (elems.empty()) return 2;
+                const usize per = (elems[0].is_string() ? elems[0].str_or().size() + 3 : 10) + indent_extra;
+                return 2 + (elems.size() <= 1048576 ? elems.size() * per : 1048576);
+            }
+            case JsonKind::Object: {
+                const JsonObject &obj = *v.try_object();
+                if (obj.empty()) return 2;
+                const auto &e0 = obj.data()[0];
+                const usize val_est = e0.second.is_object() ? (2 + e0.second.try_object()->size() * 16) :
+                                                              (e0.second.is_array() ? (2 + e0.second.elements().size() * 8) : 12);
+                const usize per = e0.first.size() + 4 + val_est + indent_extra;
+                return 2 + (obj.size() <= 1048576 ? obj.size() * per : 1048576);
+            }
+        }
+        return 8;
     }
 
     static inline void pre_reserve_dom(StrBuf &out, const Json &value, JsonWriteOptions opts) {
+        const usize indent_extra = (opts.indent >= 0) ? (2 + static_cast<usize>(opts.indent)) : 0;
         usize est = 0;
         switch (value.kind()) {
             case JsonKind::String: {
@@ -4644,23 +4681,36 @@ struct JsonFastAccess {
                 break;
             }
             case JsonKind::Array: {
-                const usize n = value.elements().size();
-                if (opts.indent < 0) {
-                    if (n >= 8) {
-                        est = (n <= (String::max_size() - 64) / 8) ? (2 + n * 8) : String::max_size();
-                    }
-                } else if (n >= 4) {
-                    const usize per = 8 + static_cast<usize>(opts.indent);
-                    est = (n <= (String::max_size() - 64) / per) ? (4 + n * per) : String::max_size();
+                const Span<const Json> elems = value.elements();
+                const usize n = elems.size();
+                if (n == 0) break;
+                const usize samples = n < 4 ? n : 4;
+                usize sample_sum = 0;
+                for (usize k = 0; k < samples; ++k) {
+                    const usize idx = (n < 4) ? k : ((k * (n - 1)) / 3);
+                    sample_sum += est_json_node_o1(elems[idx], indent_extra) + 1 + indent_extra;
                 }
+                const usize avg = (sample_sum + samples - 1) / samples;
+                const usize max_est = String::max_size() - 64;
+                est = (n <= max_est / avg) ? (4 + n * avg) : max_est;
+                if (est <= 64 && n < 4) est = 0;
                 break;
             }
             case JsonKind::Object: {
-                const usize n = value.try_object()->size();
-                if (n >= 4) {
-                    const usize per = (opts.indent < 0) ? 16 : (20 + static_cast<usize>(opts.indent));
-                    est = (n <= (String::max_size() - 64) / per) ? (4 + n * per) : String::max_size();
+                const JsonObject &obj = *value.try_object();
+                const usize n = obj.size();
+                if (n == 0) break;
+                const auto *entries = obj.data();
+                const usize samples = n < 4 ? n : 4;
+                usize sample_sum = 0;
+                for (usize k = 0; k < samples; ++k) {
+                    const usize idx = (n < 4) ? k : ((k * (n - 1)) / 3);
+                    sample_sum += entries[idx].first.size() + 4 + est_json_node_o1(entries[idx].second, indent_extra) + indent_extra;
                 }
+                const usize avg = (sample_sum + samples - 1) / samples;
+                const usize max_est = String::max_size() - 64;
+                est = (n <= max_est / avg) ? (4 + n * avg) : max_est;
+                if (est <= 64 && n < 4) est = 0;
                 break;
             }
             default: break;
