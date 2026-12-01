@@ -1758,59 +1758,66 @@ inline void skip_ws_ptr(const char *&cur, const char *end) noexcept {
     }
 }
 
-// Precondition: end - cur >= 17, *cur == '"', and detail::StringBufAccess::is_short(out).
-// Reads at most cur[1..16]; leaves cur and out untouched on fallback.
-[[gnu::always_inline]] inline bool try_parse_sso_string_interior(const char *&cur, String &out) noexcept {
+struct SsoStringScan {
+    u64 w0;
+    u64 w1;
+    usize len; // 0..15 on unescaped ASCII hit, 16 on fallback
+};
+
+// Precondition: end - cur >= 17 and *cur == '"'. Reads at most cur[1..16].
+[[gnu::always_inline]] inline SsoStringScan scan_sso_string_interior(const char *cur) noexcept {
     const char *const content = cur + 1;
     const u64 w0 = load_u64_unaligned(content);
     const u64 s0 = swar_string_stop(w0);
     if (s0 != 0) {
         const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
         if (content[len] == '"') [[likely]] {
-            detail::StringBufAccess::assign_sso_u64(out, w0, len);
-            cur = content + len + 1;
-            return true;
+            return SsoStringScan{w0, 0, len};
         }
-        return false;
+        return SsoStringScan{0, 0, 16};
     }
     const u64 w1 = load_u64_unaligned(content + 8);
     const u64 s1 = swar_string_stop(w1);
     if (s1 != 0) {
         const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
         if (content[8 + len1] == '"') [[likely]] {
-            detail::StringBufAccess::assign_sso_u64x2(out, w0, w1, 8 + len1);
-            cur = content + 8 + len1 + 1;
-            return true;
+            return SsoStringScan{w0, w1, 8 + len1};
         }
+    }
+    return SsoStringScan{0, 0, 16};
+}
+
+// Precondition: end - cur >= 17, *cur == '"', and detail::StringBufAccess::is_short(out).
+// Reads at most cur[1..16]; leaves cur and out untouched on fallback.
+[[gnu::always_inline]] inline bool try_parse_sso_string_interior(const char *&cur, String &out) noexcept {
+    const SsoStringScan scan = scan_sso_string_interior(cur);
+    if (scan.len <= 7) {
+        detail::StringBufAccess::assign_sso_u64(out, scan.w0, scan.len);
+        cur += scan.len + 2;
+        return true;
+    }
+    if (scan.len <= 15) {
+        detail::StringBufAccess::assign_sso_u64x2(out, scan.w0, scan.w1, scan.len);
+        cur += scan.len + 2;
+        return true;
     }
     return false;
 }
 
 // Precondition: end - cur >= 17 and *cur == '"'. Reads at most cur[1..16]; leaves cur and opt untouched on fallback.
 [[gnu::always_inline]] inline bool try_parse_opt_sso_string_interior(const char *&cur, Optional<String> &opt) noexcept {
-    const char *const content = cur + 1;
-    const u64 w0 = load_u64_unaligned(content);
-    const u64 s0 = swar_string_stop(w0);
-    if (s0 != 0) {
-        const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
-        if (content[len] == '"') [[likely]] {
-            String &s = opt.emplace();
-            detail::StringBufAccess::assign_sso_u64(s, w0, len);
-            cur = content + len + 1;
-            return true;
-        }
-        return false;
+    const SsoStringScan scan = scan_sso_string_interior(cur);
+    if (scan.len <= 7) {
+        String &s = opt.emplace();
+        detail::StringBufAccess::assign_sso_u64(s, scan.w0, scan.len);
+        cur += scan.len + 2;
+        return true;
     }
-    const u64 w1 = load_u64_unaligned(content + 8);
-    const u64 s1 = swar_string_stop(w1);
-    if (s1 != 0) {
-        const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
-        if (content[8 + len1] == '"') [[likely]] {
-            String &s = opt.emplace();
-            detail::StringBufAccess::assign_sso_u64x2(s, w0, w1, 8 + len1);
-            cur = content + 8 + len1 + 1;
-            return true;
-        }
+    if (scan.len <= 15) {
+        String &s = opt.emplace();
+        detail::StringBufAccess::assign_sso_u64x2(s, scan.w0, scan.w1, scan.len);
+        cur += scan.len + 2;
+        return true;
     }
     return false;
 }
@@ -1935,195 +1942,109 @@ inline void skip_ws_ptr(const char *&cur, const char *end) noexcept {
 }
 #endif
 
-// Precondition: end - cur >= 21 (hoisted int64 interior window). Max byte read: cur[16] (cur[neg..neg+15] + delim).
-// Parses 1..15 digits in one 16-byte SSE2 digit-span scan + parallel SSE2 pmaddwd reduction (or 2x 8B SWAR fallback);
-// >=16 digits fall back cleanly to Slow::run for exact INT64_MIN/MAX overflow handling.
-[[gnu::always_inline]] inline bool try_parse_i64_interior(const char *&cur, i64 &out) noexcept {
-    const char *q = cur;
-    const bool neg = (*q == '-');
-    q += neg; // end - q >= 20
+// Precondition: end - q >= 16. Reads at most q[0..15] (+ q[nd] <= q[15] when RequireDelim).
+// Parses 1..15 JSON integer digits (enforcing no leading zero) in one 16-byte SSE2 digit-span scan +
+// parallel SSE2 pmaddwd reduction (or 2x 8B XOR-SWAR fallback). Returns digit count 1..15 and advances q
+// past the digits on success; returns 0 (leaving q untouched) on >=16 digits, syntax error, or delim miss.
+template <bool RequireDelim>
+[[gnu::always_inline]] inline u32 scan_1_to_15_digits_interior(const char *&q, u64 &mag) noexcept {
 #if defined(__SSE2__)
-    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[neg..neg+15]
+    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads q[0..15]
     // Unsigned (byte - '0') >= 10 <=> signed (byte + (128 - '0')) > -119.
     const __m128i is_nondig =
         _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
     const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
     if (non_dig == 0u) [[unlikely]]
-        return false;                                        // >= 16 digits -> fallback
+        return 0u;                                           // >= 16 digits -> fallback
     const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
     if (nd == 0u) [[unlikely]]
-        return false;
+        return 0u;
     if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0') && nd > 1u) [[unlikely]]
-        return false;
-    const char *const stop = q + nd; // stop <= cur + neg + 15 <= cur + 16 < end
-    if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
-        return false;
+        return 0u;
+    const char *const stop = q + nd; // stop <= q + 15
+    if constexpr (RequireDelim) {
+        if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
+            return 0u;
+    }
     const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
-    u64 mag;
     if (nd <= 8u) {
         const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
         mag = parse_8_digits_sse2(lo);
     } else {
         mag = parse_9_to_15_digits_sse2(dvec, nd - 8u);
     }
-    cur = stop;
-    out = neg ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
-    return true;
+    q = stop;
+    return nd;
 #else
-    const u64 d0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg..neg+7]
+    const u64 d0 = swar_digit_xor(load_u64_unaligned(q)); // reads q[0..7]
     const u64 m0 = swar_nondigit_mask_from_d(d0);
-    u64 mag = 0;
+    u32 nd = 0;
+    u64 val = 0;
     if (m0 != 0) {
         const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
-        if (nd0 == 0) [[unlikely]]
-            return false;
+        if (nd0 == 0u) [[unlikely]]
+            return 0u;
         if (static_cast<u8>(d0) == 0u && nd0 > 1u) [[unlikely]]
-            return false;
-        mag = parse_n_digits_from_d(d0, nd0);
-        q += nd0;
+            return 0u;
+        val = parse_n_digits_from_d(d0, nd0);
+        nd = nd0;
     } else {
         if (static_cast<u8>(d0) == 0u) [[unlikely]]
-            return false;
-        mag = parse_n_digits_from_d(d0, 8u);
-        q += 8;                                               // 8 digits, end - q >= 12
-        const u64 d1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg+8..neg+15]
+            return 0u;
+        val = parse_n_digits_from_d(d0, 8u);
+        const u64 d1 = swar_digit_xor(load_u64_unaligned(q + 8)); // reads q[8..15]
         const u64 m1 = swar_nondigit_mask_from_d(d1);
         if (m1 == 0) [[unlikely]]
-            return false;                                           // >= 16 digits -> fallback
+            return 0u;                                              // >= 16 digits -> fallback
         const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
-        if (nd1 != 0) {
-            mag = mag * kPow10U64[nd1] + parse_n_digits_from_d(d1, nd1);
-            q += nd1;
+        if (nd1 != 0u) {
+            val = val * kPow10U64[nd1] + parse_n_digits_from_d(d1, nd1);
         }
+        nd = 8u + nd1;
     }
-    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
-        return false;
-    cur = q;
-    out = neg ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
-    return true;
+    const char *const stop = q + nd; // stop <= q + 15
+    if constexpr (RequireDelim) {
+        if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
+            return 0u;
+    }
+    mag = val;
+    q = stop;
+    return nd;
 #endif
 }
 
-// Precondition: end - cur >= 21 (hoisted uint64 interior window). Max byte read: cur[15] (cur[0..15] + delim).
-[[gnu::always_inline]] inline bool try_parse_u64_interior(const char *&cur, u64 &out) noexcept {
-    const char *q = cur;
-#if defined(__SSE2__)
-    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[0..15]
-    const __m128i is_nondig =
-        _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
-    const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
-    if (non_dig == 0u) [[unlikely]]
-        return false;                                        // >= 16 digits -> fallback
-    const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
-    if (nd == 0u) [[unlikely]]
-        return false;
-    if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0') && nd > 1u) [[unlikely]]
-        return false;
-    const char *const stop = q + nd; // stop <= cur + 15 < end
-    if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
-        return false;
-    const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
-    u64 mag;
-    if (nd <= 8u) {
-        const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
-        mag = parse_8_digits_sse2(lo);
-    } else {
-        mag = parse_9_to_15_digits_sse2(dvec, nd - 8u);
-    }
-    cur = stop;
-    out = mag;
-    return true;
-#else
-    const u64 d0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[0..7]
-    const u64 m0 = swar_nondigit_mask_from_d(d0);
-    u64 mag = 0;
-    if (m0 != 0) {
-        const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
-        if (nd0 == 0) [[unlikely]]
-            return false;
-        if (static_cast<u8>(d0) == 0u && nd0 > 1u) [[unlikely]]
-            return false;
-        mag = parse_n_digits_from_d(d0, nd0);
-        q += nd0;
-    } else {
-        if (static_cast<u8>(d0) == 0u) [[unlikely]]
-            return false;
-        mag = parse_n_digits_from_d(d0, 8u);
-        q += 8;                                               // 8 digits, end - q >= 13
-        const u64 d1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[8..15]
-        const u64 m1 = swar_nondigit_mask_from_d(d1);
-        if (m1 == 0) [[unlikely]]
-            return false;                                           // >= 16 digits -> fallback
-        const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
-        if (nd1 != 0) {
-            mag = mag * kPow10U64[nd1] + parse_n_digits_from_d(d1, nd1);
-            q += nd1;
-        }
-    }
-    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
-        return false;
-    cur = q;
-    out = mag;
-    return true;
-#endif
-}
-
-// Precondition: end - cur >= 24.
-// Dedicated pointer-based f64 parser with SSE2/SWAR fractional parsing and pure-integer Eisel-Lemire conversion.
-// Every sub-step past the initial integer scan explicitly checks remaining slack (end - q >= 16 / >= 8 / >= 5 / q < end).
-// Returns false leaving cur untouched on any fallback case (near EOF, >19 digits, >=4 exp digits, subnormal/ambiguous, or syntax error).
-[[gnu::always_inline]] inline bool try_parse_f64_interior(const char *&cur, const char *end, f64 &out) noexcept {
+// Precondition: end - cur >= 21 (hoisted int64 interior window). Max byte read: cur[16] (cur[neg..neg+15]).
+// >=16 digits fall back cleanly to Slow::run for exact INT64_MIN/MAX overflow handling.
+[[gnu::always_inline]] inline bool try_parse_i64_interior(const char *&cur, i64 &out) noexcept {
     const char *q = cur;
     const bool neg = (*q == '-');
-    q += neg; // end - q >= 23
-    const u8 d0 = static_cast<u8>(*q - '0');
-    if (d0 >= 10u) [[unlikely]]
+    q += neg; // end - q >= 20 >= 16
+    u64 mag = 0;
+    if (scan_1_to_15_digits_interior<true>(q, mag) == 0u) [[unlikely]]
         return false;
+    cur = q;
+    out = neg ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
+    return true;
+}
 
-    u64 mantissa = 0;
-    i32 total_digits = 0;
+// Precondition: end - cur >= 21 (hoisted uint64 interior window). Max byte read: cur[15] (cur[0..15]).
+[[gnu::always_inline]] inline bool try_parse_u64_interior(const char *&cur, u64 &out) noexcept {
+    const char *q = cur;
+    u64 mag = 0;
+    if (scan_1_to_15_digits_interior<true>(q, mag) == 0u) [[unlikely]]
+        return false;
+    cur = q;
+    out = mag;
+    return true;
+}
+
+// Precondition: end - q >= 4 (so after consuming '.', end - q >= 3 -> q[0..1] are in-bounds), total_digits <= 19.
+// Parses optional fractional part (1-digit fast exit, 2..15-digit SSE2 / 2x8B SWAR, bounded scalar tail) and
+// optional exponent (requiring end - q >= 5), verifies delimiter when q < end, and converts via pure-integer
+// rounding-mode-independent eisel_lemire_f64. Advances q on success; returns false on any fallback case.
+[[gnu::always_inline]] inline bool parse_frac_and_exp_interior(const char *&q, const char *end, u64 mantissa, i32 total_digits, bool neg,
+                                                               f64 &out) noexcept {
     i64 exp10 = 0;
-
-    if (d0 == 0) {
-        ++q; // end - q >= 22
-        if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
-            return false;
-    } else {
-        mantissa = d0;
-        ++q; // end - q >= 22
-        total_digits = 1;
-        u8 d = static_cast<u8>(*q - '0');
-        if (d < 10u) {
-            mantissa = mantissa * 10ULL + d;
-            ++q;
-            total_digits = 2;
-            d = static_cast<u8>(*q - '0');
-            if (d < 10u) {
-                mantissa = mantissa * 10ULL + d;
-                ++q;
-                total_digits = 3;
-                d = static_cast<u8>(*q - '0');
-                if (d < 10u) {
-                    mantissa = mantissa * 10ULL + d;
-                    ++q;
-                    total_digits = 4;
-                    // Up to 15 more integer digits (total <= 19); reads at most cur[neg+19] <= cur[20] < end.
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-                    while (total_digits < 19 && (d = static_cast<u8>(*q - '0')) < 10u) {
-                        mantissa = mantissa * 10ULL + d;
-                        ++q;
-                        ++total_digits;
-                    }
-                    if (total_digits == 19 && static_cast<u8>(*q - '0') < 10u) [[unlikely]]
-                        return false;
-                }
-            }
-        }
-    }
-
-    // Invariant: q <= cur + neg + 19 <= cur + 20, so end - q >= 4.
     if (*q == '.') {
         ++q; // end - q >= 3
         const u8 f0 = static_cast<u8>(*q - '0');
@@ -2237,7 +2158,65 @@ after_frac:
             return false;
     }
 
-    if (!eisel_lemire_f64(mantissa, exp10, neg, out)) [[unlikely]]
+    return eisel_lemire_f64(mantissa, exp10, neg, out);
+}
+
+// Precondition: end - cur >= 24.
+// Dedicated pointer-based f64 parser with SSE2/SWAR fractional parsing and pure-integer Eisel-Lemire conversion.
+// Every sub-step past the initial integer scan explicitly checks remaining slack (end - q >= 16 / >= 8 / >= 5 / q < end).
+// Returns false leaving cur untouched on any fallback case (near EOF, >19 digits, >=4 exp digits, subnormal/ambiguous, or syntax error).
+[[gnu::always_inline]] inline bool try_parse_f64_interior(const char *&cur, const char *end, f64 &out) noexcept {
+    const char *q = cur;
+    const bool neg = (*q == '-');
+    q += neg; // end - q >= 23
+    const u8 d0 = static_cast<u8>(*q - '0');
+    if (d0 >= 10u) [[unlikely]]
+        return false;
+
+    u64 mantissa = 0;
+    i32 total_digits = 0;
+
+    if (d0 == 0) {
+        ++q; // end - q >= 22
+        if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+            return false;
+    } else {
+        mantissa = d0;
+        ++q; // end - q >= 22
+        total_digits = 1;
+        u8 d = static_cast<u8>(*q - '0');
+        if (d < 10u) {
+            mantissa = mantissa * 10ULL + d;
+            ++q;
+            total_digits = 2;
+            d = static_cast<u8>(*q - '0');
+            if (d < 10u) {
+                mantissa = mantissa * 10ULL + d;
+                ++q;
+                total_digits = 3;
+                d = static_cast<u8>(*q - '0');
+                if (d < 10u) {
+                    mantissa = mantissa * 10ULL + d;
+                    ++q;
+                    total_digits = 4;
+                    // Up to 15 more integer digits (total <= 19); reads at most cur[neg+19] <= cur[20] < end.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+                    while (total_digits < 19 && (d = static_cast<u8>(*q - '0')) < 10u) {
+                        mantissa = mantissa * 10ULL + d;
+                        ++q;
+                        ++total_digits;
+                    }
+                    if (total_digits == 19 && static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+                        return false;
+                }
+            }
+        }
+    }
+
+    // Invariant: q <= cur + neg + 19 <= cur + 20, so end - q >= 4.
+    if (!parse_frac_and_exp_interior(q, end, mantissa, total_digits, neg, out)) [[unlikely]]
         return false;
     cur = q;
     return true;
@@ -2260,202 +2239,55 @@ struct FastDomNumber {
     FastDomNumber res{};
     const char *q = cur;
     const bool neg = (*q == '-');
-    q += neg; // end - q >= 23
+    q += neg; // end - q >= 23 >= 16
     u64 mantissa = 0;
-    i32 total_digits = 0;
+    const u32 nd = scan_1_to_15_digits_interior<false>(q, mantissa);
+    if (nd == 0u) [[unlikely]]
+        return res;
 
-#if defined(__SSE2__)
-    {
-        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[neg..neg+15]
-        const __m128i is_nondig =
-            _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
-        const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
-        if (non_dig == 0u) [[unlikely]]
-            return res;                                          // >= 16 integer digits -> fallback
-        const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
-        if (nd == 0u) [[unlikely]]
-            return res;
-        if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0')) {
-            if (nd > 1u) [[unlikely]]
-                return res;
-            q += 1;
-        } else {
-            const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
-            if (nd <= 8u) {
-                const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
-                mantissa = parse_8_digits_sse2(lo);
-            } else {
-                mantissa = parse_9_to_15_digits_sse2(dvec, nd - 8u);
-            }
-            total_digits = static_cast<i32>(nd);
-            q += nd;
-        }
-    }
-#else
-    const u64 dw0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg..neg+7]
-    const u64 m0 = swar_nondigit_mask_from_d(dw0);
-    if (m0 != 0) {
-        const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
-        if (nd0 == 0) [[unlikely]]
-            return res;
-        if (static_cast<u8>(dw0) == 0u) {
-            if (nd0 > 1u) [[unlikely]]
-                return res;
-            q += 1;
-        } else {
-            mantissa = parse_n_digits_from_d(dw0, nd0);
-            total_digits = static_cast<i32>(nd0);
-            q += nd0;
-        }
-    } else {
-        if (static_cast<u8>(dw0) == 0u) [[unlikely]]
-            return res;
-        mantissa = parse_n_digits_from_d(dw0, 8u);
-        total_digits = 8;
-        q += 8;                                                // end - q >= 15
-        const u64 dw1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg+8..neg+15]
-        const u64 m1 = swar_nondigit_mask_from_d(dw1);
-        if (m1 == 0) [[unlikely]]
-            return res;                                             // >= 16 integer digits -> fallback
-        const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
-        if (nd1 != 0) {
-            mantissa = mantissa * kPow10U64[nd1] + parse_n_digits_from_d(dw1, nd1);
-            total_digits += static_cast<i32>(nd1);
-            q += nd1;
-        }
-    }
-#endif
-
-    // Invariant: q <= cur + neg + 15 <= cur + 16, so end - q >= 8.
+    // Invariant: q <= cur + neg + 15 <= cur + 16, so end - q >= 8 >= 4.
     const char next_ch = *q;
     if (kNumFastDelim[static_cast<u8>(next_ch)]) {
-        // total_digits <= 15 => mantissa <= 999,999,999,999,999 < INT64_MAX; always fits in Int.
+        // nd <= 15 => mantissa <= 999,999,999,999,999 < INT64_MAX; always fits in Int.
         cur = q;
         res.kind = FastDomNumber::Kind::Int;
         res.val.i = neg ? static_cast<i64>(0ULL - mantissa) : static_cast<i64>(mantissa);
         return res;
     }
-
-    i64 exp10 = 0;
-    if (next_ch == '.') {
-        ++q; // end - q >= 7
-        const u8 f0 = static_cast<u8>(*q - '0');
-        if (f0 >= 10u) [[unlikely]]
-            return res;
-        if (static_cast<u8>(q[1] - '0') >= 10u) {
-            mantissa = mantissa * 10ULL + f0;
-            exp10 = -1;
-            ++q;
-            goto dom_after_frac;
-        }
-#if defined(__SSE2__)
-        if (total_digits <= 4 && end - q >= 16) [[likely]] {
-            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads q[0..15] < end
-            const __m128i is_nondig =
-                _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
-            const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
-            if (non_dig != 0u) [[likely]] {
-                const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 2..15
-                const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
-                u64 frac;
-                if (nd <= 8u) {
-                    const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
-                    frac = parse_8_digits_sse2(lo);
-                } else {
-                    frac = parse_9_to_15_digits_sse2(dvec, nd - 8u);
-                }
-                mantissa = mantissa * kPow10U64[nd] + frac;
-                exp10 = -static_cast<i64>(nd);
-                q += nd;
-                goto dom_after_frac;
-            }
-        }
-#else
-        if (total_digits <= 11 && end - q >= 8) [[likely]] {
-            const u64 fw0 = swar_digit_xor(load_u64_unaligned(q));
-            const u64 fm0 = swar_nondigit_mask_from_d(fw0);
-            if (fm0 != 0) {
-                const u32 nd0 = static_cast<u32>(__builtin_ctzll(fm0)) >> 3; // 2..7
-                mantissa = mantissa * kPow10U64[nd0] + parse_n_digits_from_d(fw0, nd0);
-                exp10 = -static_cast<i64>(nd0);
-                q += nd0;
-                goto dom_after_frac;
-            }
-            mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(fw0, 8u);
-            total_digits += 8;
-            exp10 = -8;
-            q += 8;
-            if (total_digits <= 11 && end - q >= 8) {
-                const u64 fw1 = swar_digit_xor(load_u64_unaligned(q));
-                const u64 fm1 = swar_nondigit_mask_from_d(fw1);
-                if (fm1 != 0) {
-                    const u32 nd1 = static_cast<u32>(__builtin_ctzll(fm1)) >> 3; // 0..7
-                    if (nd1 != 0) {
-                        mantissa = mantissa * kPow10U64[nd1] + parse_n_digits_from_d(fw1, nd1);
-                        exp10 -= static_cast<i64>(nd1);
-                        q += nd1;
-                    }
-                    goto dom_after_frac;
-                }
-                mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(fw1, 8u);
-                total_digits += 8;
-                exp10 = -16;
-                q += 8;
-            }
-        }
-#endif
-        while (q < end) {
-            const u8 d = static_cast<u8>(*q - '0');
-            if (d >= 10u) break;
-            if (total_digits >= 19) [[unlikely]]
-                return res;
-            mantissa = mantissa * 10ULL + d;
-            ++total_digits;
-            --exp10;
-            ++q;
-        }
-    } else if (next_ch != 'e' && next_ch != 'E') {
+    if (next_ch != '.' && next_ch != 'e' && next_ch != 'E') [[unlikely]]
         return res;
-    }
 
-dom_after_frac:
-    if (q < end) {
-        if (*q == 'e' || *q == 'E') {
-            ++q;
-            if (end - q < 5) [[unlikely]]
-                return res;
-            const bool exp_neg = (*q == '-');
-            q += (exp_neg || (*q == '+')); // end - q >= 4
-            const u8 e0 = static_cast<u8>(*q - '0');
-            if (e0 >= 10u) [[unlikely]]
-                return res;
-            i64 exp_val = e0;
-            ++q; // end - q >= 3
-            u8 ed = static_cast<u8>(*q - '0');
-            if (ed < 10u) {
-                exp_val = exp_val * 10 + ed;
-                ++q; // end - q >= 2
-                ed = static_cast<u8>(*q - '0');
-                if (ed < 10u) {
-                    exp_val = exp_val * 10 + ed;
-                    ++q; // end - q >= 1
-                    if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
-                        return res;
-                }
-            }
-            exp10 += exp_neg ? -exp_val : exp_val;
-        }
-        if (q < end && !kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
-            return res;
-    }
-
+    // Leading '0' carries zero significant integer digits (no-leading-zero rule guarantees mantissa == 0 iff single '0').
+    const i32 total_digits = (mantissa == 0ULL) ? 0 : static_cast<i32>(nd);
     f64 dv = 0.0;
-    if (!eisel_lemire_f64(mantissa, exp10, neg, dv)) [[unlikely]]
+    if (!parse_frac_and_exp_interior(q, end, mantissa, total_digits, neg, dv)) [[unlikely]]
         return res;
     cur = q;
     res.kind = FastDomNumber::Kind::Double;
     res.val.d = dv;
     return res;
+}
+
+struct ArraySepResult {
+    const char *next;
+    const char *err_msg;
+    int status; // 1 = comma consumed (more elements), 0 = ']' consumed, -1 = error
+    JsonErrorCode err_code;
+};
+
+// Shared cold array-separator slow path for read_dom, decode_vec_text_fast, and decode_vec_nested_text.
+// Takes cur by value so hot array loops keep cur in a register without taking its address.
+[[gnu::noinline]] ArraySepResult advance_array_sep_slow(const char *cur, const char *end) noexcept {
+    skip_ws_ptr(cur, end);
+    if (cur >= end) return {cur, "unterminated array", -1, JsonErrorCode::UnexpectedEof};
+    if (*cur == ']') return {cur + 1, nullptr, 0, JsonErrorCode::None};
+    if (*cur != ',') return {cur, "expected ',' or ']' in array", -1, JsonErrorCode::UnexpectedChar};
+    ++cur;
+    skip_ws_ptr(cur, end);
+    if (cur >= end) return {cur, "unterminated array after ','", -1, JsonErrorCode::UnexpectedEof};
+    if (*cur == ']') return {cur, "trailing comma in array", -1, JsonErrorCode::UnexpectedChar};
+    if (*cur == ',') return {cur, "unexpected ',' in array", -1, JsonErrorCode::UnexpectedChar};
+    return {cur, nullptr, 1, JsonErrorCode::None};
 }
 
 } // namespace
@@ -3579,17 +3411,9 @@ bool JsonReader::skip_value() noexcept {
     const usize n = input_.size();
     const char *const end = p + n;
     auto ws = [&]() noexcept {
-        if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) {
-            const char *cur = p + pos_;
-            if (*cur == ' ') {
-                ++cur;
-                if (cur >= end || static_cast<u8>(*cur) > 0x20u) {
-                    pos_ = static_cast<usize>(cur - p);
-                    return;
-                }
-            }
-            pos_ = static_cast<usize>(skip_ws_ptr_slow(cur, end) - p);
-        }
+        const char *cur = p + pos_;
+        skip_ws_ptr(cur, end);
+        pos_ = static_cast<usize>(cur - p);
     };
     // Frame byte: bit 0 = Object(1)/Array(0), bit 1 = has_elements.
     SmallVec<u8, 64> stack;
@@ -3871,39 +3695,16 @@ bool JsonReader::read_dom(Json &out) {
                 ++cur;
                 continue;
             }
-            skip_ws_ptr(cur, end);
-            if (cur >= end) [[unlikely]] {
-                pos_ = static_cast<usize>(cur - p);
-                fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
-                return false;
-            }
-            if (*cur == ']') {
-                pos_ = static_cast<usize>(cur - p) + 1;
+            const ArraySepResult sep = advance_array_sep_slow(cur, end);
+            cur = sep.next;
+            if (sep.status > 0) continue;
+            pos_ = static_cast<usize>(cur - p);
+            if (sep.status == 0) {
                 if (depth_ > 0) --depth_;
                 break;
             }
-            if (*cur != ',') [[unlikely]] {
-                pos_ = static_cast<usize>(cur - p);
-                fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
-                return false;
-            }
-            ++cur;
-            skip_ws_ptr(cur, end);
-            if (cur >= end) [[unlikely]] {
-                pos_ = static_cast<usize>(cur - p);
-                fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
-                return false;
-            }
-            if (*cur == ']') [[unlikely]] {
-                pos_ = static_cast<usize>(cur - p);
-                fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
-                return false;
-            }
-            if (*cur == ',') [[unlikely]] {
-                pos_ = static_cast<usize>(cur - p);
-                fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
-                return false;
-            }
+            fail_here(sep.err_code, sep.err_msg);
+            return false;
         }
         out = Json(base::move(arr));
         return true;
@@ -5386,39 +5187,16 @@ bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecode
             ++cur;
             continue;
         }
-        skip_ws_ptr(cur, end);
-        if (cur >= end) [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
-            return false;
-        }
-        if (*cur == ']') {
-            r.pos_ = static_cast<usize>(cur - p) + 1;
+        const ArraySepResult sep = advance_array_sep_slow(cur, end);
+        cur = sep.next;
+        if (sep.status > 0) continue;
+        r.pos_ = static_cast<usize>(cur - p);
+        if (sep.status == 0) {
             if (r.depth_ > 0) --r.depth_;
             return true;
         }
-        if (*cur != ',') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
-            return false;
-        }
-        ++cur;
-        skip_ws_ptr(cur, end);
-        if (cur >= end) [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
-            return false;
-        }
-        if (*cur == ']') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
-            return false;
-        }
-        if (*cur == ',') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
-            return false;
-        }
+        r.fail_here(sep.err_code, sep.err_msg);
+        return false;
     }
 }
 
@@ -5482,40 +5260,17 @@ bool JsonFastAccess::decode_vec_nested_text(JsonReader &r, const char *&cur_io, 
             ++cur;
             continue;
         }
-        skip_ws_ptr(cur, end);
-        if (cur >= end) [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
-            return false;
-        }
-        if (*cur == ']') {
-            ++cur;
+        const ArraySepResult sep = advance_array_sep_slow(cur, end);
+        cur = sep.next;
+        if (sep.status > 0) continue;
+        if (sep.status == 0) {
             if (r.depth_ > 0) --r.depth_;
             cur_io = cur;
             return true;
         }
-        if (*cur != ',') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
-            return false;
-        }
-        ++cur;
-        skip_ws_ptr(cur, end);
-        if (cur >= end) [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
-            return false;
-        }
-        if (*cur == ']') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
-            return false;
-        }
-        if (*cur == ',') [[unlikely]] {
-            r.pos_ = static_cast<usize>(cur - p);
-            r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
-            return false;
-        }
+        r.pos_ = static_cast<usize>(cur - p);
+        r.fail_here(sep.err_code, sep.err_msg);
+        return false;
     }
 }
 
@@ -5724,9 +5479,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
         usize key_start = 0;
 
         if constexpr (!Wide) {
-            if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
-                cur = skip_ws_ptr_slow(cur, end);
-            }
+            skip_ws_ptr(cur, end);
             if (cur < end && *cur == '}') {
                 ++cur;
                 if (r.depth_ > 0) --r.depth_;
@@ -5749,7 +5502,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
                             cur += lit_len;
                             first = false;
                             found = probe;
-                            hint = probe + 1;
+                            hint = (probe + 1 < n) ? (probe + 1) : 0;
                             break;
                         }
                     }
@@ -5787,9 +5540,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
         }
 
         if constexpr (!Wide) {
-            if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
-                cur = skip_ws_ptr_slow(cur, end);
-            }
+            skip_ws_ptr(cur, end);
             unsigned char *const member = static_cast<unsigned char *>(obj) + f.offset;
             switch (f.kind) {
                 case JsonFieldKind::BaseString: {
