@@ -118,6 +118,33 @@ struct VecF64Doc {
     bool operator==(const VecF64Doc &) const = default;
 };
 
+struct VecStringDoc {
+    base::Vec<base::String> arr{};
+    bool operator==(const VecStringDoc &) const = default;
+};
+
+struct NestedChild {
+    base::i32 id = 0;
+    base::String tag{};
+    base::f64 score = 0.0;
+    bool active = false;
+
+    bool operator==(const NestedChild &) const = default;
+};
+
+struct NestedHolderDoc {
+    NestedChild child{};
+    base::Optional<NestedChild> opt_child{};
+    base::String label{};
+
+    bool operator==(const NestedHolderDoc &) const = default;
+};
+
+struct VecNestedDoc {
+    base::Vec<NestedChild> items{};
+    bool operator==(const VecNestedDoc &) const = default;
+};
+
 } // namespace
 
 namespace base {
@@ -606,6 +633,137 @@ TEST(JsonV052BoundaryTest, ExactHeapReflectedVecBoundaries) {
     EXPECT_FALSE(base::from_json<VecI32Doc>(HeapSlice(R"({"arr":[1.5]})").view()).has_value());
     EXPECT_FALSE(base::from_json<VecI64Doc>(HeapSlice(R"({"arr":[9223372036854775808]})").view()).has_value());
     EXPECT_FALSE(base::from_json<VecF64Doc>(HeapSlice(R"({"arr":[1e400]})").view()).has_value());
+
+    // Vec<base::String> (VecBaseString): lengths 0..40 crossing SSO 15/16/17B boundaries, escapes, UTF-8, and truncations.
+    for (base::usize len = 0; len <= 40; ++len) {
+        std::string ce;
+        std::string se;
+        std::vector<std::string> expected;
+        expected.reserve(len);
+        for (base::usize k = 0; k < len; ++k) {
+            if (k != 0) {
+                ce.push_back(',');
+                se += " , ";
+            }
+            std::string raw;
+            std::string json_esc;
+            if ((k % 7) == 5) {
+                raw = "esc\"\nA";
+                json_esc = "esc\\\"\\n\\u0041";
+            } else if ((k % 7) == 6) {
+                raw = "utf8_\xC3\xA9_end";
+                json_esc = raw;
+            } else {
+                const base::usize slen = (k * 3) % 21; // 0..20 bytes
+                raw.assign(slen, static_cast<char>('a' + (k % 26)));
+                json_esc = raw;
+            }
+            expected.push_back(raw);
+            ce += "\"" + json_esc + "\"";
+            se += "\"" + json_esc + "\"";
+        }
+
+        const std::string cjson = std::string("{\"arr\":[") + ce + "]}";
+        const std::string sjson = std::string(" { \"arr\" : [ ") + se + " ] }   ";
+        for (const std::string &doc_str : {cjson, sjson}) {
+            const HeapSlice buf(doc_str);
+            const auto res = base::from_json<VecStringDoc>(buf.view());
+            ASSERT_TRUE(res.has_value()) << "len=" << len;
+            ASSERT_EQ(res->arr.size(), len);
+            for (base::usize k = 0; k < len; ++k) {
+                EXPECT_EQ(res->arr[k].view(), base::StrView(expected[k].data(), expected[k].size()));
+            }
+        }
+        if (len == 0 || len == 1 || len == 2 || len == 4 || len == 8 || len == 16 || len == 24 || len == 32 || len == 40) {
+            expect_from_json_truncated_all_offsets<VecStringDoc>(cjson);
+        }
+    }
+    for (std::string_view bad : {
+             std::string_view(R"({"arr":["a",]})"),
+             std::string_view(R"({"arr":["a",1]})"),
+             std::string_view(R"({"arr":["unterminated]})"),
+             std::string_view(R"({"arr":["bad\x"]})"),
+         }) {
+        EXPECT_FALSE(base::from_json<VecStringDoc>(HeapSlice(bad).view()).has_value()) << bad;
+    }
+
+    // NestedObject & Optional<NestedObject> (NestedHolderDoc) across boundary string lengths and truncations.
+    for (base::usize slen : {base::usize{0}, base::usize{7}, base::usize{15}, base::usize{16}, base::usize{17}, base::usize{25}}) {
+        const std::string tag_str(slen, 't');
+        const std::string lbl_str(slen, 'L');
+        const std::string present_json = std::string(R"({"child":{"id":-7,"tag":")") + tag_str +
+                                         R"(","score":1.25,"active":true},"opt_child":{"id":9,"tag":")" + tag_str +
+                                         R"(","score":-0.5,"active":false},"label":")" + lbl_str + "\"}";
+        for (base::usize ws : {base::usize{0}, base::usize{1}, base::usize{16}, base::usize{33}}) {
+            const HeapSlice buf(present_json + std::string(ws, ' '));
+            const auto res = base::from_json<NestedHolderDoc>(buf.view());
+            ASSERT_TRUE(res.has_value()) << "slen=" << slen << " ws=" << ws;
+            EXPECT_EQ(res->child.id, -7);
+            EXPECT_EQ(res->child.tag.view(), base::StrView(tag_str.data(), tag_str.size()));
+            EXPECT_EQ(bits_of(res->child.score), bits_of(1.25));
+            EXPECT_TRUE(res->child.active);
+            ASSERT_TRUE(res->opt_child.has_value());
+            EXPECT_EQ(res->opt_child->id, 9);
+            EXPECT_EQ(res->opt_child->tag.view(), base::StrView(tag_str.data(), tag_str.size()));
+            EXPECT_FALSE(res->opt_child->active);
+            EXPECT_EQ(res->label.view(), base::StrView(lbl_str.data(), lbl_str.size()));
+        }
+        expect_from_json_truncated_all_offsets<NestedHolderDoc>(present_json);
+
+        const std::string null_opt_json =
+            std::string(R"({"child":{"id":1,"tag":")") + tag_str + R"(","score":0,"active":false},"opt_child":null,"label":"ok"})";
+        const auto null_res = base::from_json<NestedHolderDoc>(HeapSlice(null_opt_json).view());
+        ASSERT_TRUE(null_res.has_value());
+        EXPECT_FALSE(null_res->opt_child.has_value());
+        expect_from_json_truncated_all_offsets<NestedHolderDoc>(null_opt_json);
+
+        const std::string absent_opt_json =
+            std::string(R"({"child":{"id":2,"tag":")") + tag_str + R"(","score":2.5,"active":true},"label":"ok"})";
+        const auto absent_res = base::from_json<NestedHolderDoc>(HeapSlice(absent_opt_json).view());
+        ASSERT_TRUE(absent_res.has_value());
+        EXPECT_FALSE(absent_res->opt_child.has_value());
+        expect_from_json_truncated_all_offsets<NestedHolderDoc>(absent_opt_json);
+    }
+    EXPECT_FALSE(base::from_json<NestedHolderDoc>(HeapSlice(R"({"child":{"id":1},"label":"x"})").view()).has_value());
+    EXPECT_FALSE(base::from_json<NestedHolderDoc>(
+                     HeapSlice(R"({"child":{"id":1,"tag":"a","score":0,"active":true},"opt_child":{"id":1},"label":"x"})").view())
+                     .has_value());
+
+    // Vec<NestedObject> (VecNestedDoc) across sizes 0..20, 24, 32, 40, compact & spaced, and truncations.
+    for (base::usize len : {base::usize{0}, base::usize{1}, base::usize{2}, base::usize{3}, base::usize{4}, base::usize{5}, base::usize{6},
+                            base::usize{7}, base::usize{8}, base::usize{15}, base::usize{16}, base::usize{17}, base::usize{20},
+                            base::usize{24}, base::usize{32}, base::usize{40}}) {
+        std::string ce;
+        std::string se;
+        for (base::usize k = 0; k < len; ++k) {
+            if (k != 0) {
+                ce.push_back(',');
+                se += " , ";
+            }
+            const std::string tag_str((k * 5) % 21, static_cast<char>('a' + (k % 26)));
+            const std::string elem = std::string("{\"id\":") + std::to_string(static_cast<int>(k) - 5) + ",\"tag\":\"" + tag_str +
+                                     "\",\"score\":1.5,\"active\":" + ((k & 1) ? "true}" : "false}");
+            ce += elem;
+            se += elem;
+        }
+        const std::string cjson = std::string("{\"items\":[") + ce + "]}";
+        const std::string sjson = std::string(" { \"items\" : [ ") + se + " ] }  ";
+        for (const std::string &doc_str : {cjson, sjson}) {
+            const HeapSlice buf(doc_str);
+            const auto res = base::from_json<VecNestedDoc>(buf.view());
+            ASSERT_TRUE(res.has_value()) << "len=" << len;
+            ASSERT_EQ(res->items.size(), len);
+            for (base::usize k = 0; k < len; ++k) {
+                EXPECT_EQ(res->items[k].id, static_cast<base::i32>(k) - 5);
+                EXPECT_EQ(res->items[k].active, (k & 1) != 0);
+            }
+        }
+        if (len <= 4 || len == 8 || len == 16 || len == 24 || len == 40) {
+            expect_from_json_truncated_all_offsets<VecNestedDoc>(cjson);
+        }
+    }
+    EXPECT_FALSE(base::from_json<VecNestedDoc>(HeapSlice(R"({"items":[{"id":1,"tag":"a","score":0,"active":true},]})").view()).has_value());
+    EXPECT_FALSE(base::from_json<VecNestedDoc>(HeapSlice(R"({"items":[{"id":1,"tag":"a"}]})").view()).has_value());
 }
 
 TEST(JsonV052BoundaryTest, ExactHeapDomParseAllLengthsAndBoundaries) {
@@ -1180,6 +1338,70 @@ TEST(JsonV052WriterTest, DomPrettyWriteSortEscapesAndViewConst) {
 
         const base::String taken = w.take();
         EXPECT_EQ(taken.view(), t1_out.view());
+    }
+}
+
+TEST(JsonV052WriterTest, SkewedDomPreReserveBounded) {
+    constexpr base::usize kCapCeiling = base::usize{8} << 20;
+
+    // 1. [1 MiB ASCII string, null * 4095]: speculative pre-reserve must not extrapolate 1 MiB * 4096 to 4 GiB.
+    {
+        constexpr base::usize kOneMiB = 1024u * 1024u;
+        constexpr base::usize kNulls = 4095u;
+        base::JsonArray arr;
+        arr.reserve(1u + kNulls);
+        arr.push_back(base::Json(base::String(std::string(kOneMiB, 'A').data(), kOneMiB)));
+        for (base::usize i = 0; i < kNulls; ++i) {
+            arr.push_back(base::Json(nullptr));
+        }
+        const base::Json doc(base::move(arr));
+
+        const base::String compact = base::dump_json(doc);
+        EXPECT_LE(compact.capacity(), kCapCeiling);
+        const base::usize expected_compact_len = 1u + (kOneMiB + 2u) + kNulls * 5u + 1u;
+        EXPECT_EQ(compact.size(), expected_compact_len);
+        EXPECT_TRUE(compact.view().starts_with("[\"AAAA"));
+        EXPECT_TRUE(compact.view().ends_with(",null,null]"));
+
+        const base::String pretty = base::dump_json(doc, base::JsonWriteOptions{.indent = 2});
+        EXPECT_LE(pretty.capacity(), kCapCeiling);
+        EXPECT_TRUE(pretty.view().starts_with("[\n  \"AAAA"));
+        EXPECT_TRUE(pretty.view().ends_with(",\n  null\n]"));
+    }
+
+    // 2. [10k-elem subarray starting with 10 KiB string (+ 9999 nulls), [] * 4095].
+    {
+        constexpr base::usize kTenKiB = 10u * 1024u;
+        constexpr base::usize kSubNulls = 9999u;
+        constexpr base::usize kEmptyArrs = 4095u;
+
+        base::JsonArray sub;
+        sub.reserve(1u + kSubNulls);
+        sub.push_back(base::Json(base::String(std::string(kTenKiB, 'B').data(), kTenKiB)));
+        for (base::usize i = 0; i < kSubNulls; ++i) {
+            sub.push_back(base::Json(nullptr));
+        }
+
+        base::JsonArray outer;
+        outer.reserve(1u + kEmptyArrs);
+        outer.push_back(base::Json(base::move(sub)));
+        for (base::usize i = 0; i < kEmptyArrs; ++i) {
+            outer.push_back(base::Json(base::JsonArray{}));
+        }
+        const base::Json doc(base::move(outer));
+
+        const base::String compact = base::dump_json(doc);
+        EXPECT_LE(compact.capacity(), kCapCeiling);
+        const base::usize expected_sub_len = 1u + (kTenKiB + 2u) + kSubNulls * 5u + 1u;
+        const base::usize expected_compact_len = 1u + expected_sub_len + kEmptyArrs * 3u + 1u;
+        EXPECT_EQ(compact.size(), expected_compact_len);
+        EXPECT_TRUE(compact.view().starts_with("[[\"BBBB"));
+        EXPECT_TRUE(compact.view().ends_with(",[],[]]"));
+
+        const base::String pretty = base::dump_json(doc, base::JsonWriteOptions{.indent = 2});
+        EXPECT_LE(pretty.capacity(), kCapCeiling);
+        EXPECT_TRUE(pretty.view().starts_with("[\n  [\n    \"BBBB"));
+        EXPECT_TRUE(pretty.view().ends_with(",\n  []\n]"));
     }
 }
 
