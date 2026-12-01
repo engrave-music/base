@@ -42,16 +42,12 @@ struct Box {
     [[nodiscard]] constexpr T *get() const noexcept { return ptr_; }
 
     [[nodiscard]] constexpr T &operator*() const noexcept {
-#ifndef NDEBUG
-        if (ptr_ == nullptr) __builtin_trap();
-#endif
+        detail::debug_assert(ptr_ != nullptr);
         return *ptr_;
     }
 
     [[nodiscard]] constexpr T *operator->() const noexcept {
-#ifndef NDEBUG
-        if (ptr_ == nullptr) __builtin_trap();
-#endif
+        detail::debug_assert(ptr_ != nullptr);
         return ptr_;
     }
 

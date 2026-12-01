@@ -150,12 +150,12 @@ public:
         blk->prev = head_;
         head_ = blk;
         void *ptr = try_bump(*blk, bytes, align);
-        debug_assert(ptr != nullptr);
+        detail::debug_assert(ptr != nullptr);
         return ptr;
     }
 
     [[nodiscard]] void *alloc(usize bytes, usize align = default_align) noexcept {
-        debug_assert(is_power_of_two(align));
+        detail::debug_assert(is_power_of_two(align));
         if (bytes == 0) return nullptr;
         void *ptr = try_alloc(bytes, align);
         if (ptr == nullptr) base::oom_abort();
@@ -326,7 +326,7 @@ public:
         run_dtors_to(m.dtor_head);
 
         while (head_ != m.block) {
-            debug_assert(head_ != nullptr);
+            detail::debug_assert(head_ != nullptr);
             Block *blk = head_;
             head_ = blk->prev;
             if (blk->is_dedicated) {
@@ -344,7 +344,7 @@ public:
         }
 
         if (head_ != nullptr) {
-            debug_assert(m.offset <= head_->offset);
+            detail::debug_assert(m.offset <= head_->offset);
             if (head_->offset > m.offset) {
                 // Round poison end up to ASan's 8-byte granule so partial-granule tail bytes are re-poisoned.
                 usize poison_end = (head_->offset + 7) & ~usize(7);
@@ -353,7 +353,7 @@ public:
                 head_->offset = m.offset;
             }
         } else {
-            debug_assert(m.offset == 0);
+            detail::debug_assert(m.offset == 0);
         }
 
         bytes_used_ = m.bytes_used;
@@ -386,12 +386,6 @@ public:
 
 private:
     static constexpr bool is_power_of_two(usize x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
-
-    static void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-        if (!cond) __builtin_trap();
-#endif
-    }
 
     static u8 *block_payload(Block *blk) noexcept { return reinterpret_cast<u8 *>(blk) + k_header_size; }
 

@@ -223,7 +223,7 @@ int main() {
     jw.end_object();
     if (jw.view() != "{\"n\":42,\"arr\":[true,\"hi\"]}") return 33;
 
-    auto parsed = base::parse_json(jw.view(), {}, true);
+    auto parsed = base::parse_json(jw.view(), {.sort_keys = true});
     if (!parsed || !parsed->is_sorted_object() || (*parsed)["n"].as_i64() != 42) return 34;
     if ((*parsed)["arr"][1].as_str() != "hi") return 35;
 

@@ -615,22 +615,30 @@ struct SmallVec {
             return;
         }
         if (!a_heap && !b_heap) {
-            alignas(T) unsigned char tmp_buf[sizeof(T) * N];
-            T *tmp_raw = reinterpret_cast<T *>(tmp_buf);
-            if (size_ > 0) base::relocate_n(inline_data(), size_, tmp_raw);
-            if (other.size_ > 0) base::relocate_n(other.inline_data(), other.size_, inline_data_raw());
-            if (size_ > 0) base::relocate_n(__builtin_launder(tmp_raw), size_, other.inline_data_raw());
-            base::swap(size_, other.size_);
+            if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+                alignas(T) unsigned char tmp_buf[sizeof(T) * N];
+                T *tmp_raw = reinterpret_cast<T *>(tmp_buf);
+                if (size_ > 0) base::relocate_n(inline_data(), size_, tmp_raw);
+                if (other.size_ > 0) base::relocate_n(other.inline_data(), other.size_, inline_data_raw());
+                if (size_ > 0) base::relocate_n(__builtin_launder(tmp_raw), size_, other.inline_data_raw());
+                base::swap(size_, other.size_);
+            } else {
+                SmallVec tmp(base::move(*this));
+                *this = base::move(other);
+                other = base::move(tmp);
+            }
             return;
         }
         if (a_heap) {
             T *hp = storage_.heap_ptr;
             const usize hc = cap_;
             const usize hs = size_;
+            auto restore = base::make_defer([this, hp]() noexcept { storage_.heap_ptr = hp; });
             activate_inline_storage();
             if (other.size_ > 0) {
                 relocate_from_live(other.inline_data(), other.size_, inline_data_raw());
             }
+            restore.dismiss();
             size_ = other.size_;
             cap_ = N;
             other.storage_.heap_ptr = hp;

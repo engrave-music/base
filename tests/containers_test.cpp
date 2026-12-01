@@ -1266,6 +1266,22 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         EXPECT_TRUE(sv.is_heap());
         EXPECT_EQ(sv.size(), 3u);
         for (const auto &item : sv) EXPECT_TRUE(item.valid());
+
+        // Throw on heap <-> inline swap restores heap pointer and leaves both vectors valid.
+        ThrowMove::move_countdown = -1;
+        base::SmallVec<ThrowMove, 3> inline_b;
+        inline_b.emplace_back(300);
+        inline_b.emplace_back(400);
+        ASSERT_TRUE(sv.is_heap());
+        ASSERT_FALSE(inline_b.is_heap());
+        ThrowMove::move_countdown = 1;
+        EXPECT_THROW(base::swap(sv, inline_b), ThrowErr);
+        EXPECT_TRUE(sv.is_heap());
+        EXPECT_EQ(sv.size(), 3u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+        EXPECT_FALSE(inline_b.is_heap());
+        EXPECT_EQ(inline_b.size(), 2u);
+        for (const auto &item : inline_b) EXPECT_TRUE(item.valid());
     }
     EXPECT_EQ(ThrowMove::live, 0);
 }

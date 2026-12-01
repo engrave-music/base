@@ -9,7 +9,6 @@
 #include "base/string.h"
 #include "base/traits.h"
 #include "base/utility.h"
-#include "base/vec.h"
 
 namespace base {
 
@@ -49,6 +48,7 @@ enum class JsonErrorCode : u8 {
 struct JsonError {
     JsonErrorCode code = JsonErrorCode::None;
     usize offset = 0;
+    // Non-owning diagnostic view; backing storage (typically a static literal) must outlive any consumer of this error.
     StrView detail{};
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return code != JsonErrorCode::None; }
@@ -75,14 +75,222 @@ struct JsonObject;
 
 [[nodiscard]] bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects = false) noexcept;
 
-struct Json {
-    static_assert(sizeof(usize) == 8, "base::Json 32-byte layout requires a 64-bit platform");
+static_assert(sizeof(usize) == 8, "base::Json 32-byte layout requires a 64-bit platform");
 
+struct JsonArray {
+    using value_type = Json;
+    using size_type = usize;
+    using difference_type = isize;
+    using reference = Json &;
+    using const_reference = const Json &;
+    using pointer = Json *;
+    using const_pointer = const Json *;
+    using iterator = Json *;
+    using const_iterator = const Json *;
+
+    JsonArray() noexcept = default;
+    JsonArray(const JsonArray &other);
+
+    JsonArray(JsonArray &&other) noexcept
+        : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_(base::exchange(other.cap_, 0)) {}
+
+    JsonArray &operator=(JsonArray other) noexcept;
+    ~JsonArray() noexcept;
+
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+    [[nodiscard]] usize size() const noexcept { return size_; }
+
+    [[nodiscard]] usize capacity() const noexcept { return cap_; }
+
+    void clear() noexcept;
+    void reserve(usize n);
+
+    [[nodiscard]] pointer data() noexcept { return data_; }
+
+    [[nodiscard]] const_pointer data() const noexcept { return data_; }
+
+    [[nodiscard]] iterator begin() noexcept { return data_; }
+
+    [[nodiscard]] iterator end() noexcept;
+
+    [[nodiscard]] const_iterator begin() const noexcept { return data_; }
+
+    [[nodiscard]] const_iterator end() const noexcept;
+
+    [[nodiscard]] const_iterator cbegin() const noexcept { return data_; }
+
+    [[nodiscard]] const_iterator cend() const noexcept;
+
+    [[nodiscard]] reference front() noexcept;
+    [[nodiscard]] const_reference front() const noexcept;
+
+    [[nodiscard]] reference back() noexcept;
+    [[nodiscard]] const_reference back() const noexcept;
+
+    [[nodiscard]] reference operator[](usize index) noexcept;
+    [[nodiscard]] const_reference operator[](usize index) const noexcept;
+
+    [[nodiscard]] pointer get(usize index) noexcept;
+    [[nodiscard]] const_pointer get(usize index) const noexcept;
+
+    void push_back(const Json &value);
+    void push_back(Json &&value);
+
+    template <class... Args>
+        requires(is_constructible_v<Json, Args &&...>)
+    reference emplace_back(Args &&...args);
+
+    void pop_back() noexcept;
+
+    void swap(JsonArray &other) noexcept {
+        base::swap(data_, other.data_);
+        base::swap(size_, other.size_);
+        base::swap(cap_, other.cap_);
+    }
+
+    friend bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept;
+
+    friend bool operator!=(const JsonArray &lhs, const JsonArray &rhs) noexcept { return !(lhs == rhs); }
+
+private:
+    [[nodiscard]] static constexpr usize max_size() noexcept;
+    [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
+    void reallocate_to(usize new_cap);
+
+    Json *data_ = nullptr;
+    usize size_ = 0;
+    usize cap_ = 0;
+};
+
+inline void swap(JsonArray &a, JsonArray &b) noexcept { a.swap(b); }
+
+static_assert(sizeof(JsonArray) == 24 && alignof(JsonArray) == 8, "base::JsonArray must be 24 bytes and 8-byte aligned");
+
+template <>
+struct IsTriviallyRelocatable<JsonArray> : true_type {};
+
+// Sorted mode maintains strictly ascending, unique keys (binary search on lookup).
+struct JsonObject {
+    using value_type = Pair<String, Json>;
+    using size_type = usize;
+    using difference_type = isize;
+    using reference = value_type &;
+    using const_reference = const value_type &;
+    using pointer = value_type *;
+    using const_pointer = const value_type *;
+    using iterator = value_type *;
+    using const_iterator = const value_type *;
+
+    JsonObject() noexcept = default;
+
+    [[nodiscard]] static JsonObject unsorted() noexcept { return JsonObject(); }
+
+    [[nodiscard]] static JsonObject sorted() noexcept {
+        JsonObject obj;
+        obj.cap_and_flags_ = kSortedFlag;
+        return obj;
+    }
+
+    JsonObject(const JsonObject &other);
+
+    JsonObject(JsonObject &&other) noexcept
+        : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
+        other.cap_and_flags_ &= kSortedFlag;
+    }
+
+    JsonObject &operator=(JsonObject other) noexcept;
+    ~JsonObject() noexcept;
+
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+    [[nodiscard]] usize size() const noexcept { return size_; }
+
+    [[nodiscard]] usize capacity() const noexcept { return cap_and_flags_ & kCapMask; }
+
+    [[nodiscard]] bool is_sorted() const noexcept { return (cap_and_flags_ & kSortedFlag) != 0; }
+
+    void clear() noexcept;
+    void reserve(usize n);
+
+    [[nodiscard]] pointer data() noexcept { return data_; }
+
+    [[nodiscard]] const_pointer data() const noexcept { return data_; }
+
+    [[nodiscard]] iterator begin() noexcept { return data_; }
+
+    [[nodiscard]] iterator end() noexcept;
+
+    [[nodiscard]] const_iterator begin() const noexcept { return data_; }
+
+    [[nodiscard]] const_iterator end() const noexcept;
+
+    [[nodiscard]] const_iterator cbegin() const noexcept { return data_; }
+
+    [[nodiscard]] const_iterator cend() const noexcept;
+
+    [[nodiscard]] iterator find(StrView key) noexcept;
+    [[nodiscard]] const_iterator find(StrView key) const noexcept;
+
+    [[nodiscard]] Json *find_value(StrView key) noexcept;
+    [[nodiscard]] const Json *find_value(StrView key) const noexcept;
+
+    [[nodiscard]] bool contains(StrView key) const noexcept;
+
+    Json &operator[](StrView key);
+    Json &insert_or_assign(StrView key, Json value);
+    Json &set(StrView key, Json value);
+
+    bool erase(StrView key) noexcept;
+
+    // Appends without checking for duplicates and clears sorted state; call deduplicate() or sort_keys() to restore uniqueness.
+    void push_back(String key, Json value);
+    // Sorts keys in ascending order, resolving duplicates last-wins, and marks the object sorted (unique keys).
+    void sort_keys();
+    // Collapses duplicate keys in place (last value kept at the key's first-seen position).
+    void deduplicate();
+
+    void swap(JsonObject &other) noexcept {
+        base::swap(data_, other.data_);
+        base::swap(size_, other.size_);
+        base::swap(cap_and_flags_, other.cap_and_flags_);
+    }
+
+    friend bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept;
+
+    friend bool operator!=(const JsonObject &lhs, const JsonObject &rhs) noexcept { return !(lhs == rhs); }
+
+private:
+    static constexpr usize kSortedFlag = static_cast<usize>(1) << 63;
+    static constexpr usize kCapMask = ~kSortedFlag;
+
+    [[nodiscard]] static constexpr usize max_size() noexcept;
+    [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
+    void reallocate_to(usize new_cap);
+    value_type *insert_at(usize idx, String key, Json value);
+
+    value_type *data_ = nullptr;
+    usize size_ = 0;
+    usize cap_and_flags_ = 0;
+};
+
+inline void swap(JsonObject &a, JsonObject &b) noexcept { a.swap(b); }
+
+static_assert(sizeof(JsonObject) == 24 && alignof(JsonObject) == 8, "base::JsonObject must be 24 bytes and 8-byte aligned");
+
+template <>
+struct IsTriviallyRelocatable<JsonObject> : true_type {};
+
+struct Json {
     Json() noexcept = default;
 
     Json(nullptr_t) noexcept : kind_(JsonKind::Null) {}
 
     Json(char) = delete;
+    Json(wchar_t) = delete;
+    Json(char8_t) = delete;
+    Json(char16_t) = delete;
+    Json(char32_t) = delete;
 
     template <class T>
         requires SameAs<T, bool>
@@ -91,13 +299,12 @@ struct Json {
     }
 
     template <SignedIntegral T>
-        requires(!SameAs<remove_cv_t<T>, bool> && !SameAs<remove_cv_t<T>, char>)
     Json(T v) noexcept : kind_(JsonKind::Int) {
         storage_.i = static_cast<i64>(v);
     }
 
     template <UnsignedIntegral T>
-        requires(!SameAs<remove_cv_t<T>, bool> && !SameAs<remove_cv_t<T>, char>)
+        requires(!SameAs<T, bool>)
     Json(T v) noexcept : kind_(JsonKind::Uint) {
         storage_.u = static_cast<u64>(v);
     }
@@ -127,18 +334,40 @@ struct Json {
         base::construct_at(&storage_.s, StrView(s));
     }
 
-    Json(JsonArray arr) noexcept;
-    Json(JsonObject obj) noexcept;
+    Json(JsonArray arr) noexcept : kind_(JsonKind::Array) { base::construct_at(&storage_.arr, base::move(arr)); }
+
+    Json(JsonObject obj) noexcept : kind_(JsonKind::Object) { base::construct_at(&storage_.obj, base::move(obj)); }
 
     Json(const Json &other);
     Json(Json &&other) noexcept;
-    Json &operator=(const Json &other);
-    Json &operator=(Json &&other) noexcept;
+
+    Json &operator=(Json other) noexcept {
+        swap(other);
+        return *this;
+    }
+
     ~Json() noexcept;
 
-    [[nodiscard]] static Json array() noexcept;
-    [[nodiscard]] static Json object() noexcept;
-    [[nodiscard]] static Json sorted_object() noexcept;
+    [[nodiscard]] static Json array() noexcept {
+        Json j;
+        j.kind_ = JsonKind::Array;
+        base::construct_at(&j.storage_.arr);
+        return j;
+    }
+
+    [[nodiscard]] static Json object() noexcept {
+        Json j;
+        j.kind_ = JsonKind::Object;
+        base::construct_at(&j.storage_.obj);
+        return j;
+    }
+
+    [[nodiscard]] static Json sorted_object() noexcept {
+        Json j;
+        j.kind_ = JsonKind::Object;
+        base::construct_at(&j.storage_.obj, JsonObject::sorted());
+        return j;
+    }
 
     [[nodiscard]] JsonKind kind() const noexcept { return kind_; }
 
@@ -160,7 +389,7 @@ struct Json {
 
     [[nodiscard]] bool is_object() const noexcept { return kind_ == JsonKind::Object; }
 
-    [[nodiscard]] bool is_sorted_object() const noexcept;
+    [[nodiscard]] bool is_sorted_object() const noexcept { return kind_ == JsonKind::Object && storage_.obj.is_sorted(); }
 
     [[nodiscard]] Optional<bool> try_bool() const noexcept { return kind_ == JsonKind::Bool ? Optional<bool>(storage_.b) : nullopt; }
 
@@ -208,30 +437,64 @@ struct Json {
 
     [[nodiscard]] const String *try_string() const noexcept { return kind_ == JsonKind::String ? &storage_.s : nullptr; }
 
-    [[nodiscard]] JsonArray *try_array() noexcept;
-    [[nodiscard]] const JsonArray *try_array() const noexcept;
+    [[nodiscard]] JsonArray *try_array() noexcept { return kind_ == JsonKind::Array ? &storage_.arr : nullptr; }
 
-    [[nodiscard]] JsonObject *try_object() noexcept;
-    [[nodiscard]] const JsonObject *try_object() const noexcept;
+    [[nodiscard]] const JsonArray *try_array() const noexcept { return kind_ == JsonKind::Array ? &storage_.arr : nullptr; }
 
-    [[nodiscard]] bool as_bool(bool fallback = false) const noexcept { return kind_ == JsonKind::Bool ? storage_.b : fallback; }
+    [[nodiscard]] JsonObject *try_object() noexcept { return kind_ == JsonKind::Object ? &storage_.obj : nullptr; }
 
-    [[nodiscard]] i64 as_i64(i64 fallback = 0) const noexcept {
+    [[nodiscard]] const JsonObject *try_object() const noexcept { return kind_ == JsonKind::Object ? &storage_.obj : nullptr; }
+
+    [[nodiscard]] bool bool_or(bool fallback = false) const noexcept { return kind_ == JsonKind::Bool ? storage_.b : fallback; }
+
+    [[nodiscard]] i64 i64_or(i64 fallback = 0) const noexcept {
         if (const Optional<i64> v = try_i64()) return *v;
         return fallback;
     }
 
-    [[nodiscard]] u64 as_u64(u64 fallback = 0) const noexcept {
+    [[nodiscard]] u64 u64_or(u64 fallback = 0) const noexcept {
         if (const Optional<u64> v = try_u64()) return *v;
         return fallback;
     }
 
-    [[nodiscard]] f64 as_f64(f64 fallback = 0.0) const noexcept {
+    [[nodiscard]] f64 f64_or(f64 fallback = 0.0) const noexcept {
         if (const Optional<f64> v = try_f64()) return *v;
         return fallback;
     }
 
-    [[nodiscard]] StrView as_str(StrView fallback = {}) const noexcept { return kind_ == JsonKind::String ? storage_.s.view() : fallback; }
+    [[nodiscard]] StrView str_or(StrView fallback = {}) const noexcept { return kind_ == JsonKind::String ? storage_.s.view() : fallback; }
+
+    // Precondition: matching kind (or exact integer representability for as_i64/as_u64); asserts in debug builds.
+    [[nodiscard]] bool as_bool() const noexcept {
+        detail::debug_assert(kind_ == JsonKind::Bool);
+        return storage_.b;
+    }
+
+    [[nodiscard]] i64 as_i64() const noexcept {
+        detail::debug_assert(try_i64().has_value());
+        if (kind_ == JsonKind::Int) return storage_.i;
+        if (kind_ == JsonKind::Uint) return static_cast<i64>(storage_.u);
+        return static_cast<i64>(storage_.d);
+    }
+
+    [[nodiscard]] u64 as_u64() const noexcept {
+        detail::debug_assert(try_u64().has_value());
+        if (kind_ == JsonKind::Uint) return storage_.u;
+        if (kind_ == JsonKind::Int) return static_cast<u64>(storage_.i);
+        return static_cast<u64>(storage_.d);
+    }
+
+    [[nodiscard]] f64 as_f64() const noexcept {
+        detail::debug_assert(is_number());
+        if (kind_ == JsonKind::Double) return storage_.d;
+        if (kind_ == JsonKind::Int) return static_cast<f64>(storage_.i);
+        return static_cast<f64>(storage_.u);
+    }
+
+    [[nodiscard]] StrView as_str() const noexcept {
+        detail::debug_assert(kind_ == JsonKind::String);
+        return storage_.s.view();
+    }
 
     [[nodiscard]] String &as_string() noexcept {
         detail::debug_assert(kind_ == JsonKind::String);
@@ -243,23 +506,39 @@ struct Json {
         return storage_.s;
     }
 
-    [[nodiscard]] JsonArray &as_array() noexcept;
-    [[nodiscard]] const JsonArray &as_array() const noexcept;
+    [[nodiscard]] JsonArray &as_array() noexcept {
+        detail::debug_assert(kind_ == JsonKind::Array);
+        return storage_.arr;
+    }
 
-    [[nodiscard]] JsonObject &as_object() noexcept;
-    [[nodiscard]] const JsonObject &as_object() const noexcept;
+    [[nodiscard]] const JsonArray &as_array() const noexcept {
+        detail::debug_assert(kind_ == JsonKind::Array);
+        return storage_.arr;
+    }
+
+    [[nodiscard]] JsonObject &as_object() noexcept {
+        detail::debug_assert(kind_ == JsonKind::Object);
+        return storage_.obj;
+    }
+
+    [[nodiscard]] const JsonObject &as_object() const noexcept {
+        detail::debug_assert(kind_ == JsonKind::Object);
+        return storage_.obj;
+    }
 
     [[nodiscard]] Json *find(StrView key) noexcept;
     [[nodiscard]] const Json *find(StrView key) const noexcept;
 
     [[nodiscard]] bool contains(StrView key) const noexcept { return find(key) != nullptr; }
 
+    // Requires is_object() (no Null auto-vivification); inserts key with Null value if absent.
     Json &operator[](StrView key);
     Json &set(StrView key, Json value);
 
     [[nodiscard]] Json &operator[](usize index) noexcept;
     [[nodiscard]] const Json &operator[](usize index) const noexcept;
 
+    // Requires is_array() (no Null auto-vivification).
     void push_back(Json value);
 
     [[nodiscard]] usize size() const noexcept;
@@ -273,26 +552,18 @@ struct Json {
 
 private:
     union Storage {
-        struct alignas(usize) RawInline {
-            unsigned char bytes[24];
-        };
-
         bool b;
         i64 i;
         u64 u;
         f64 d;
         String s;
-        RawInline raw;
+        JsonArray arr;
+        JsonObject obj;
 
         Storage() noexcept : u(0) {}
 
         ~Storage() noexcept {}
     };
-
-    [[nodiscard]] JsonArray *array_ptr() noexcept;
-    [[nodiscard]] const JsonArray *array_ptr() const noexcept;
-    [[nodiscard]] JsonObject *object_ptr() noexcept;
-    [[nodiscard]] const JsonObject *object_ptr() const noexcept;
 
     void destroy() noexcept;
     void move_init_from(Json &&other) noexcept;
@@ -303,290 +574,123 @@ private:
 
 inline void swap(Json &a, Json &b) noexcept { a.swap(b); }
 
-static_assert(sizeof(Json) == 32, "base::Json must be exactly 32 bytes on 64-bit platforms");
+static_assert(sizeof(Json) == 32 && alignof(Json) == 8, "base::Json must be 32 bytes and 8-byte aligned on 64-bit platforms");
 
 template <>
 struct IsTriviallyRelocatable<Json> : true_type {};
 
-struct JsonArray {
-    using value_type = Json;
-    using size_type = usize;
-    using difference_type = isize;
-    using reference = Json &;
-    using const_reference = const Json &;
-    using pointer = Json *;
-    using const_pointer = const Json *;
-    using iterator = Json *;
-    using const_iterator = const Json *;
+inline JsonArray &JsonArray::operator=(JsonArray other) noexcept {
+    swap(other);
+    return *this;
+}
 
-    JsonArray() noexcept = default;
+inline JsonArray::iterator JsonArray::end() noexcept { return data_ + size_; }
 
-    JsonArray(const JsonArray &other) : elems_(other.elems_) {}
+inline JsonArray::const_iterator JsonArray::end() const noexcept { return data_ + size_; }
 
-    JsonArray(JsonArray &&other) noexcept : elems_(base::move(other.elems_)) {}
+inline JsonArray::const_iterator JsonArray::cend() const noexcept { return data_ + size_; }
 
-    JsonArray &operator=(const JsonArray &other);
-    JsonArray &operator=(JsonArray &&other) noexcept;
-    ~JsonArray() noexcept = default;
+inline JsonArray::reference JsonArray::front() noexcept {
+    detail::debug_assert(size_ > 0);
+    return data_[0];
+}
 
-    [[nodiscard]] bool empty() const noexcept { return elems_.empty(); }
+inline JsonArray::const_reference JsonArray::front() const noexcept {
+    detail::debug_assert(size_ > 0);
+    return data_[0];
+}
 
-    [[nodiscard]] usize size() const noexcept { return elems_.size(); }
+inline JsonArray::reference JsonArray::back() noexcept {
+    detail::debug_assert(size_ > 0);
+    return data_[size_ - 1];
+}
 
-    [[nodiscard]] usize capacity() const noexcept { return elems_.capacity(); }
+inline JsonArray::const_reference JsonArray::back() const noexcept {
+    detail::debug_assert(size_ > 0);
+    return data_[size_ - 1];
+}
 
-    void clear() noexcept { elems_.clear(); }
+inline JsonArray::reference JsonArray::operator[](usize index) noexcept {
+    detail::debug_assert(index < size_);
+    return data_[index];
+}
 
-    void reserve(usize n) { elems_.reserve(n); }
+inline JsonArray::const_reference JsonArray::operator[](usize index) const noexcept {
+    detail::debug_assert(index < size_);
+    return data_[index];
+}
 
-    [[nodiscard]] pointer data() noexcept { return elems_.data(); }
+inline JsonArray::pointer JsonArray::get(usize index) noexcept { return index < size_ ? data_ + index : nullptr; }
 
-    [[nodiscard]] const_pointer data() const noexcept { return elems_.data(); }
+inline JsonArray::const_pointer JsonArray::get(usize index) const noexcept { return index < size_ ? data_ + index : nullptr; }
 
-    [[nodiscard]] iterator begin() noexcept { return elems_.begin(); }
-
-    [[nodiscard]] iterator end() noexcept { return elems_.end(); }
-
-    [[nodiscard]] const_iterator begin() const noexcept { return elems_.begin(); }
-
-    [[nodiscard]] const_iterator end() const noexcept { return elems_.end(); }
-
-    [[nodiscard]] const_iterator cbegin() const noexcept { return elems_.cbegin(); }
-
-    [[nodiscard]] const_iterator cend() const noexcept { return elems_.cend(); }
-
-    [[nodiscard]] reference front() noexcept { return elems_.front(); }
-
-    [[nodiscard]] const_reference front() const noexcept { return elems_.front(); }
-
-    [[nodiscard]] reference back() noexcept { return elems_.back(); }
-
-    [[nodiscard]] const_reference back() const noexcept { return elems_.back(); }
-
-    [[nodiscard]] reference operator[](usize index) noexcept { return elems_[index]; }
-
-    [[nodiscard]] const_reference operator[](usize index) const noexcept { return elems_[index]; }
-
-    [[nodiscard]] pointer get(usize index) noexcept { return elems_.get(index); }
-
-    [[nodiscard]] const_pointer get(usize index) const noexcept { return elems_.get(index); }
-
-    void push_back(const Json &value) { elems_.push_back(value); }
-
-    void push_back(Json &&value) { elems_.push_back(base::move(value)); }
-
-    template <class... Args>
-        requires(is_constructible_v<Json, Args &&...>)
-    reference emplace_back(Args &&...args) {
-        return elems_.emplace_back(base::forward<Args>(args)...);
+template <class... Args>
+    requires(is_constructible_v<Json, Args &&...>)
+inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
+    if (size_ < cap_) {
+        Json *slot = base::construct_at(data_ + size_, base::forward<Args>(args)...);
+        ++size_;
+        return *slot;
     }
-
-    void pop_back() noexcept { elems_.pop_back(); }
-
-    void swap(JsonArray &other) noexcept { elems_.swap(other.elems_); }
-
-    friend bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept;
-
-    friend bool operator!=(const JsonArray &lhs, const JsonArray &rhs) noexcept { return !(lhs == rhs); }
-
-private:
-    Vec<Json> elems_{};
-};
-
-inline void swap(JsonArray &a, JsonArray &b) noexcept { a.swap(b); }
-
-static_assert(sizeof(JsonArray) == 24 && alignof(JsonArray) == 8, "base::JsonArray must be 24 bytes and 8-byte aligned");
-
-template <>
-struct IsTriviallyRelocatable<JsonArray> : true_type {};
-
-struct JsonObject {
-    using value_type = Pair<String, Json>;
-    using size_type = usize;
-    using difference_type = isize;
-    using reference = value_type &;
-    using const_reference = const value_type &;
-    using pointer = value_type *;
-    using const_pointer = const value_type *;
-    using iterator = value_type *;
-    using const_iterator = const value_type *;
-
-    JsonObject() noexcept = default;
-
-    explicit JsonObject(bool sorted) noexcept : cap_and_flags_(sorted ? kSortedFlag : 0) {}
-
-    JsonObject(const JsonObject &other);
-    JsonObject(JsonObject &&other) noexcept;
-    JsonObject &operator=(const JsonObject &other);
-    JsonObject &operator=(JsonObject &&other) noexcept;
-    ~JsonObject() noexcept;
-
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-
-    [[nodiscard]] usize size() const noexcept { return size_; }
-
-    [[nodiscard]] usize capacity() const noexcept { return cap_and_flags_ & kCapMask; }
-
-    [[nodiscard]] bool is_sorted() const noexcept { return (cap_and_flags_ & kSortedFlag) != 0; }
-
-    void clear() noexcept;
-    void reserve(usize n);
-
-    [[nodiscard]] pointer data() noexcept { return data_; }
-
-    [[nodiscard]] const_pointer data() const noexcept { return data_; }
-
-    [[nodiscard]] iterator begin() noexcept { return data_; }
-
-    [[nodiscard]] iterator end() noexcept { return data_ + size_; }
-
-    [[nodiscard]] const_iterator begin() const noexcept { return data_; }
-
-    [[nodiscard]] const_iterator end() const noexcept { return data_ + size_; }
-
-    [[nodiscard]] const_iterator cbegin() const noexcept { return data_; }
-
-    [[nodiscard]] const_iterator cend() const noexcept { return data_ + size_; }
-
-    [[nodiscard]] iterator find(StrView key) noexcept;
-    [[nodiscard]] const_iterator find(StrView key) const noexcept;
-
-    [[nodiscard]] Json *find_value(StrView key) noexcept {
-        iterator it = find(key);
-        return it != end() ? &it->second : nullptr;
+    const usize new_cap = grow_capacity(size_ + 1);
+    if (new_cap == 0) base::oom_abort();
+    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
+    if (!mem) base::oom_abort();
+    Json *new_data = static_cast<Json *>(mem);
+    auto guard = base::make_defer([new_data, new_cap]() noexcept { base::free_bytes(new_data, new_cap * sizeof(Json), alignof(Json)); });
+    Json *slot = base::construct_at(new_data + size_, base::forward<Args>(args)...);
+    guard.dismiss();
+    for (usize i = 0; i < size_; ++i) {
+        base::construct_at(new_data + i, base::move(data_[i]));
+        base::destroy_at(data_ + i);
     }
-
-    [[nodiscard]] const Json *find_value(StrView key) const noexcept {
-        const_iterator it = find(key);
-        return it != end() ? &it->second : nullptr;
+    if (data_) {
+        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
     }
-
-    [[nodiscard]] bool contains(StrView key) const noexcept { return find(key) != end(); }
-
-    Json &operator[](StrView key);
-    Json &insert_or_assign(StrView key, Json value);
-
-    Json &set(StrView key, Json value) { return insert_or_assign(key, base::move(value)); }
-
-    bool erase(StrView key) noexcept;
-
-    void push_back(String key, Json value);
-    void sort_keys();
-    void deduplicate();
-
-    void swap(JsonObject &other) noexcept {
-        base::swap(data_, other.data_);
-        base::swap(size_, other.size_);
-        base::swap(cap_and_flags_, other.cap_and_flags_);
-    }
-
-    friend bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept;
-
-    friend bool operator!=(const JsonObject &lhs, const JsonObject &rhs) noexcept { return !(lhs == rhs); }
-
-private:
-    static constexpr usize kSortedFlag = static_cast<usize>(1) << 63;
-    static constexpr usize kCapMask = ~kSortedFlag;
-
-    [[nodiscard]] static constexpr usize max_size() noexcept {
-        constexpr usize by_bytes = static_cast<usize>(-1) / sizeof(value_type);
-        return by_bytes < kCapMask ? by_bytes : kCapMask;
-    }
-
-    [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
-    void reallocate_to(usize new_cap);
-    value_type *insert_at(usize idx, String key, Json value);
-
-    value_type *data_ = nullptr;
-    usize size_ = 0;
-    usize cap_and_flags_ = 0;
-};
-
-inline void swap(JsonObject &a, JsonObject &b) noexcept { a.swap(b); }
-
-static_assert(sizeof(JsonObject) == 24 && alignof(JsonObject) == 8, "base::JsonObject must be 24 bytes and 8-byte aligned");
-
-template <>
-struct IsTriviallyRelocatable<JsonObject> : true_type {};
-
-inline JsonArray *Json::array_ptr() noexcept {
-    static_assert(sizeof(JsonArray) == sizeof(Storage::RawInline) && alignof(JsonArray) == alignof(Storage::RawInline));
-    return __builtin_launder(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)));
+    data_ = new_data;
+    cap_ = new_cap;
+    ++size_;
+    return *slot;
 }
 
-inline const JsonArray *Json::array_ptr() const noexcept {
-    static_assert(sizeof(JsonArray) == sizeof(Storage::RawInline) && alignof(JsonArray) == alignof(Storage::RawInline));
-    return __builtin_launder(static_cast<const JsonArray *>(static_cast<const void *>(storage_.raw.bytes)));
+constexpr usize JsonArray::max_size() noexcept { return static_cast<usize>(-1) / sizeof(Json); }
+
+inline JsonObject &JsonObject::operator=(JsonObject other) noexcept {
+    swap(other);
+    return *this;
 }
 
-inline JsonObject *Json::object_ptr() noexcept {
-    static_assert(sizeof(JsonObject) == sizeof(Storage::RawInline) && alignof(JsonObject) == alignof(Storage::RawInline));
-    return __builtin_launder(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)));
+inline JsonObject::iterator JsonObject::end() noexcept { return data_ + size_; }
+
+inline JsonObject::const_iterator JsonObject::end() const noexcept { return data_ + size_; }
+
+inline JsonObject::const_iterator JsonObject::cend() const noexcept { return data_ + size_; }
+
+inline Json *JsonObject::find_value(StrView key) noexcept {
+    iterator it = find(key);
+    return it != end() ? &it->second : nullptr;
 }
 
-inline const JsonObject *Json::object_ptr() const noexcept {
-    static_assert(sizeof(JsonObject) == sizeof(Storage::RawInline) && alignof(JsonObject) == alignof(Storage::RawInline));
-    return __builtin_launder(static_cast<const JsonObject *>(static_cast<const void *>(storage_.raw.bytes)));
+inline const Json *JsonObject::find_value(StrView key) const noexcept {
+    const_iterator it = find(key);
+    return it != end() ? &it->second : nullptr;
 }
 
-inline Json Json::array() noexcept {
-    Json j;
-    j.kind_ = JsonKind::Array;
-    base::construct_at(&j.storage_.raw);
-    base::construct_at(static_cast<JsonArray *>(static_cast<void *>(j.storage_.raw.bytes)));
-    return j;
-}
+inline bool JsonObject::contains(StrView key) const noexcept { return find(key) != end(); }
 
-inline Json Json::object() noexcept {
-    Json j;
-    j.kind_ = JsonKind::Object;
-    base::construct_at(&j.storage_.raw);
-    base::construct_at(static_cast<JsonObject *>(static_cast<void *>(j.storage_.raw.bytes)), false);
-    return j;
-}
+inline Json &JsonObject::set(StrView key, Json value) { return insert_or_assign(key, base::move(value)); }
 
-inline Json Json::sorted_object() noexcept {
-    Json j;
-    j.kind_ = JsonKind::Object;
-    base::construct_at(&j.storage_.raw);
-    base::construct_at(static_cast<JsonObject *>(static_cast<void *>(j.storage_.raw.bytes)), true);
-    return j;
-}
-
-inline bool Json::is_sorted_object() const noexcept { return kind_ == JsonKind::Object && object_ptr()->is_sorted(); }
-
-inline JsonArray *Json::try_array() noexcept { return kind_ == JsonKind::Array ? array_ptr() : nullptr; }
-
-inline const JsonArray *Json::try_array() const noexcept { return kind_ == JsonKind::Array ? array_ptr() : nullptr; }
-
-inline JsonObject *Json::try_object() noexcept { return kind_ == JsonKind::Object ? object_ptr() : nullptr; }
-
-inline const JsonObject *Json::try_object() const noexcept { return kind_ == JsonKind::Object ? object_ptr() : nullptr; }
-
-inline JsonArray &Json::as_array() noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array);
-    return *array_ptr();
-}
-
-inline const JsonArray &Json::as_array() const noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array);
-    return *array_ptr();
-}
-
-inline JsonObject &Json::as_object() noexcept {
-    detail::debug_assert(kind_ == JsonKind::Object);
-    return *object_ptr();
-}
-
-inline const JsonObject &Json::as_object() const noexcept {
-    detail::debug_assert(kind_ == JsonKind::Object);
-    return *object_ptr();
+constexpr usize JsonObject::max_size() noexcept {
+    constexpr usize by_bytes = static_cast<usize>(-1) / sizeof(value_type);
+    return by_bytes < kCapMask ? by_bytes : kCapMask;
 }
 
 struct JsonReadOptions {
     bool allow_bom = true;
     u32 max_depth = 256;
     bool validate_utf8 = true;
+    // Duplicate object keys resolve last-wins at first-seen position (or ascending key order when sort_keys is true).
+    bool sort_keys = false;
 };
 
 enum class JsonToken : u8 {
@@ -635,6 +739,7 @@ struct JsonReader {
     [[nodiscard]] bool read_f64(f64 &out) noexcept;
     [[nodiscard]] bool read_string(String &out);
 
+    // Pass first = true on entry. next_* returns false on closing ']'/'}' OR parse error; check has_error() after the loop.
     [[nodiscard]] bool begin_array() noexcept;
     [[nodiscard]] bool next_array_elem(bool &first) noexcept;
 
@@ -643,7 +748,7 @@ struct JsonReader {
 
     [[nodiscard]] bool skip_value() noexcept;
     [[nodiscard]] bool read_raw_value(StrView &out) noexcept;
-    [[nodiscard]] bool read_dom(Json &out, bool sorted_objects = false);
+    [[nodiscard]] bool read_dom(Json &out);
 
 private:
     struct NumberSpan {
@@ -770,7 +875,7 @@ struct JsonWriter {
     [[nodiscard]] StrView view() const noexcept { return out_->view(); }
 
     [[nodiscard]] String take() noexcept {
-        detail::debug_assert(out_ == &owned_);
+        detail::debug_assert(out_ == &owned_ && stack_.empty());
         stack_.clear();
         after_key_ = false;
         return out_->take();
@@ -797,7 +902,7 @@ private:
 template <>
 struct IsTriviallyRelocatable<JsonWriter> : false_type {};
 
-[[nodiscard]] Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts = {}, bool sorted_objects = false);
+[[nodiscard]] Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts = {});
 [[nodiscard]] String dump_json(const Json &value, JsonWriteOptions opts = {});
 
 } // namespace base

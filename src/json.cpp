@@ -292,7 +292,8 @@ void sort_keys_indexed_impl(Pair<String, Json> *&data, usize &size, usize &cap_a
         if (i + 1 < size && data[src_i].first.view() == data[order[i + 1]].first.view()) {
             base::destroy_at(data + src_i);
         } else {
-            base::relocate_at(data + src_i, new_data + out_i);
+            base::construct_at(new_data + out_i, base::move(data[src_i]));
+            base::destroy_at(data + src_i);
             ++out_i;
         }
     }
@@ -369,15 +370,28 @@ bool objects_equal(const JsonObject &oa, const JsonObject &ob, bool order_sensit
         }
     }
 
-    for (const auto &[key, val] : oa) {
-        const auto it = ob.find(key.view());
-        if (it == ob.end() || !json_equal(val, it->second, false)) return false;
-    }
-    if (!oa.is_sorted()) {
-        for (const auto &[key, val] : ob) {
-            base::ignore = val;
-            if (!oa.contains(key.view())) return false;
+    SmallVec<u8, 64> matched(n, 0);
+    if (ob.is_sorted()) {
+        for (usize i = 0; i < n; ++i) {
+            const auto it = ob.find(oa_data[i].first.view());
+            if (it == ob.end()) return false;
+            const usize j = static_cast<usize>(it - ob_data);
+            if (matched[j] || !json_equal(oa_data[i].second, it->second, false)) return false;
+            matched[j] = 1;
         }
+        return true;
+    }
+    for (usize i = 0; i < n; ++i) {
+        const StrView k = oa_data[i].first.view();
+        bool found = false;
+        for (usize j = 0; j < n; ++j) {
+            if (!matched[j] && ob_data[j].first.view() == k && json_equal(oa_data[i].second, ob_data[j].second, false)) {
+                matched[j] = 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
     }
     return true;
 }
@@ -521,16 +535,6 @@ String format_json_error(const JsonError &err, StrView input) {
 
 // --- Json DOM ---
 
-Json::Json(JsonArray arr) noexcept : kind_(JsonKind::Array) {
-    base::construct_at(&storage_.raw);
-    base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), base::move(arr));
-}
-
-Json::Json(JsonObject obj) noexcept : kind_(JsonKind::Object) {
-    base::construct_at(&storage_.raw);
-    base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), base::move(obj));
-}
-
 Json::Json(const Json &other) : kind_(other.kind_) {
     switch (other.kind_) {
         case JsonKind::Null: break;
@@ -539,14 +543,8 @@ Json::Json(const Json &other) : kind_(other.kind_) {
         case JsonKind::Uint: storage_.u = other.storage_.u; break;
         case JsonKind::Double: storage_.d = other.storage_.d; break;
         case JsonKind::String: base::construct_at(&storage_.s, other.storage_.s); break;
-        case JsonKind::Array:
-            base::construct_at(&storage_.raw);
-            base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), *other.array_ptr());
-            break;
-        case JsonKind::Object:
-            base::construct_at(&storage_.raw);
-            base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), *other.object_ptr());
-            break;
+        case JsonKind::Array: base::construct_at(&storage_.arr, other.storage_.arr); break;
+        case JsonKind::Object: base::construct_at(&storage_.obj, other.storage_.obj); break;
     }
 }
 
@@ -562,20 +560,14 @@ void Json::move_init_from(Json &&other) noexcept {
             base::construct_at(&storage_.s, base::move(other.storage_.s));
             base::destroy_at(&other.storage_.s);
             break;
-        case JsonKind::Array: {
-            JsonArray *src = other.array_ptr();
-            base::construct_at(&storage_.raw);
-            base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), base::move(*src));
-            base::destroy_at(src);
+        case JsonKind::Array:
+            base::construct_at(&storage_.arr, base::move(other.storage_.arr));
+            base::destroy_at(&other.storage_.arr);
             break;
-        }
-        case JsonKind::Object: {
-            JsonObject *src = other.object_ptr();
-            base::construct_at(&storage_.raw);
-            base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), base::move(*src));
-            base::destroy_at(src);
+        case JsonKind::Object:
+            base::construct_at(&storage_.obj, base::move(other.storage_.obj));
+            base::destroy_at(&other.storage_.obj);
             break;
-        }
     }
     other.kind_ = JsonKind::Null;
 }
@@ -585,8 +577,8 @@ Json::Json(Json &&other) noexcept { move_init_from(base::move(other)); }
 void Json::destroy() noexcept {
     switch (kind_) {
         case JsonKind::String: base::destroy_at(&storage_.s); break;
-        case JsonKind::Array: base::destroy_at(array_ptr()); break;
-        case JsonKind::Object: base::destroy_at(object_ptr()); break;
+        case JsonKind::Array: base::destroy_at(&storage_.arr); break;
+        case JsonKind::Object: base::destroy_at(&storage_.obj); break;
         case JsonKind::Null:
         case JsonKind::Bool:
         case JsonKind::Int:
@@ -605,62 +597,46 @@ void Json::swap(Json &other) noexcept {
     other.move_init_from(base::move(tmp));
 }
 
-Json &Json::operator=(const Json &other) {
-    if (this == &other) return *this;
-    // Clone before swapping so assigning a child back into its parent cannot UAF.
-    Json copy(other);
-    swap(copy);
-    return *this;
-}
-
-Json &Json::operator=(Json &&other) noexcept {
-    if (this == &other) return *this;
-    // Detach incoming value before destroying old storage: other may live inside *this.
-    Json detached(base::move(other));
-    swap(detached);
-    return *this;
-}
-
 Json *Json::find(StrView key) noexcept {
     if (kind_ != JsonKind::Object) return nullptr;
-    return object_ptr()->find_value(key);
+    return storage_.obj.find_value(key);
 }
 
 const Json *Json::find(StrView key) const noexcept {
     if (kind_ != JsonKind::Object) return nullptr;
-    return object_ptr()->find_value(key);
+    return storage_.obj.find_value(key);
 }
 
 Json &Json::operator[](StrView key) {
     detail::debug_assert(kind_ == JsonKind::Object);
-    return (*object_ptr())[key];
+    return storage_.obj[key];
 }
 
 Json &Json::set(StrView key, Json value) {
     detail::debug_assert(kind_ == JsonKind::Object);
-    return object_ptr()->insert_or_assign(key, base::move(value));
+    return storage_.obj.insert_or_assign(key, base::move(value));
 }
 
 Json &Json::operator[](usize index) noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array && index < array_ptr()->size());
-    return (*array_ptr())[index];
+    detail::debug_assert(kind_ == JsonKind::Array && index < storage_.arr.size());
+    return storage_.arr[index];
 }
 
 const Json &Json::operator[](usize index) const noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array && index < array_ptr()->size());
-    return (*array_ptr())[index];
+    detail::debug_assert(kind_ == JsonKind::Array && index < storage_.arr.size());
+    return storage_.arr[index];
 }
 
 void Json::push_back(Json value) {
     detail::debug_assert(kind_ == JsonKind::Array);
-    array_ptr()->push_back(base::move(value));
+    storage_.arr.push_back(base::move(value));
 }
 
 usize Json::size() const noexcept {
     switch (kind_) {
         case JsonKind::String: return storage_.s.size();
-        case JsonKind::Array: return array_ptr()->size();
-        case JsonKind::Object: return object_ptr()->size();
+        case JsonKind::Array: return storage_.arr.size();
+        case JsonKind::Object: return storage_.obj.size();
         case JsonKind::Null:
         case JsonKind::Bool:
         case JsonKind::Int:
@@ -674,8 +650,8 @@ bool Json::empty() const noexcept {
     switch (kind_) {
         case JsonKind::Null: return true;
         case JsonKind::String: return storage_.s.empty();
-        case JsonKind::Array: return array_ptr()->empty();
-        case JsonKind::Object: return object_ptr()->empty();
+        case JsonKind::Array: return storage_.arr.empty();
+        case JsonKind::Object: return storage_.obj.empty();
         case JsonKind::Bool:
         case JsonKind::Int:
         case JsonKind::Uint:
@@ -686,20 +662,83 @@ bool Json::empty() const noexcept {
 
 // --- JsonArray ---
 
-JsonArray &JsonArray::operator=(const JsonArray &other) {
-    if (this == &other) return *this;
-    // Clone before replacing so assigning a child array back into its parent cannot UAF.
-    JsonArray copy(other);
-    elems_ = base::move(copy.elems_);
-    return *this;
+JsonArray::JsonArray(const JsonArray &other) {
+    const usize n = other.size_;
+    if (n == 0) return;
+    void *mem = base::alloc_bytes(n * sizeof(Json), alignof(Json));
+    if (!mem) base::oom_abort();
+    Json *dst = static_cast<Json *>(mem);
+    usize constructed = 0;
+    auto guard = base::make_defer([dst, n, &constructed]() noexcept {
+        base::destroy_n(dst, constructed);
+        base::free_bytes(dst, n * sizeof(Json), alignof(Json));
+    });
+    for (; constructed < n; ++constructed) {
+        base::construct_at(dst + constructed, other.data_[constructed]);
+    }
+    guard.dismiss();
+    data_ = dst;
+    size_ = n;
+    cap_ = n;
 }
 
-JsonArray &JsonArray::operator=(JsonArray &&other) noexcept {
-    if (this == &other) return *this;
-    // Detach incoming storage before destroying old elements: other may live inside *this.
-    Vec<Json> incoming = base::move(other.elems_);
-    elems_ = base::move(incoming);
-    return *this;
+JsonArray::~JsonArray() noexcept {
+    if (data_) {
+        base::destroy_n(data_, size_);
+        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+    }
+}
+
+void JsonArray::clear() noexcept {
+    if (size_ > 0) {
+        base::destroy_n(data_, size_);
+        size_ = 0;
+    }
+}
+
+usize JsonArray::grow_capacity(usize min_cap) const noexcept {
+    constexpr usize kMax = max_size();
+    if (min_cap > kMax) return 0;
+    if (cap_ == 0) {
+        constexpr usize kInit = 4;
+        const usize c = min_cap > kInit ? min_cap : kInit;
+        return c > kMax ? kMax : c;
+    }
+    const usize half = cap_ >> 1;
+    usize grown = (half > kMax - cap_) ? kMax : (cap_ + half);
+    if (grown < min_cap) grown = min_cap;
+    return grown;
+}
+
+void JsonArray::reallocate_to(usize new_cap) {
+    if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
+    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
+    if (!mem) base::oom_abort();
+    Json *new_data = static_cast<Json *>(mem);
+    for (usize i = 0; i < size_; ++i) {
+        base::construct_at(new_data + i, base::move(data_[i]));
+        base::destroy_at(data_ + i);
+    }
+    if (data_) {
+        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+    }
+    data_ = new_data;
+    cap_ = new_cap;
+}
+
+void JsonArray::reserve(usize n) {
+    if (n <= cap_) return;
+    reallocate_to(grow_capacity(n));
+}
+
+void JsonArray::push_back(const Json &value) { base::ignore = emplace_back(value); }
+
+void JsonArray::push_back(Json &&value) { base::ignore = emplace_back(base::move(value)); }
+
+void JsonArray::pop_back() noexcept {
+    detail::debug_assert(size_ > 0);
+    --size_;
+    base::destroy_at(data_ + size_);
 }
 
 bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept {
@@ -730,41 +769,6 @@ JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_f
     data_ = dst;
     size_ = n;
     cap_and_flags_ = n | (other.cap_and_flags_ & kSortedFlag);
-}
-
-JsonObject::JsonObject(JsonObject &&other) noexcept
-    : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
-    other.cap_and_flags_ &= kSortedFlag;
-}
-
-JsonObject &JsonObject::operator=(const JsonObject &other) {
-    if (this == &other) return *this;
-    JsonObject copy(other);
-    *this = base::move(copy);
-    return *this;
-}
-
-JsonObject &JsonObject::operator=(JsonObject &&other) noexcept {
-    if (this == &other) return *this;
-    // Detach incoming storage before destroying old entries: other may live inside *this.
-    value_type *new_data = base::exchange(other.data_, nullptr);
-    const usize new_size = base::exchange(other.size_, 0);
-    const usize new_cf = other.cap_and_flags_;
-    other.cap_and_flags_ = new_cf & kSortedFlag;
-
-    value_type *old_data = data_;
-    const usize old_size = size_;
-    const usize old_cap = capacity();
-
-    data_ = new_data;
-    size_ = new_size;
-    cap_and_flags_ = new_cf;
-
-    if (old_data) {
-        base::destroy_n(old_data, old_size);
-        base::free_bytes(old_data, old_cap * sizeof(value_type), alignof(value_type));
-    }
-    return *this;
 }
 
 JsonObject::~JsonObject() noexcept {
@@ -799,9 +803,17 @@ usize JsonObject::grow_capacity(usize min_cap) const noexcept {
 void JsonObject::reallocate_to(usize new_cap) {
     if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
     const usize cur_cap = capacity();
-    void *p = base::realloc_bytes(data_, cur_cap * sizeof(value_type), new_cap * sizeof(value_type), alignof(value_type));
-    if (!p) base::oom_abort();
-    data_ = static_cast<value_type *>(p);
+    void *mem = base::alloc_bytes(new_cap * sizeof(value_type), alignof(value_type));
+    if (!mem) base::oom_abort();
+    value_type *new_data = static_cast<value_type *>(mem);
+    for (usize i = 0; i < size_; ++i) {
+        base::construct_at(new_data + i, base::move(data_[i]));
+        base::destroy_at(data_ + i);
+    }
+    if (data_) {
+        base::free_bytes(data_, cur_cap * sizeof(value_type), alignof(value_type));
+    }
+    data_ = new_data;
     cap_and_flags_ = (cap_and_flags_ & kSortedFlag) | new_cap;
 }
 
@@ -814,8 +826,9 @@ JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value)
     if (size_ == capacity()) {
         reallocate_to(grow_capacity(size_ + 1));
     }
-    if (idx < size_) {
-        base::relocate_backward_n(data_ + idx, size_ - idx, data_ + idx + 1);
+    for (usize i = size_; i > idx; --i) {
+        base::construct_at(data_ + i, base::move(data_[i - 1]));
+        base::destroy_at(data_ + i - 1);
     }
     value_type *slot = base::construct_at(data_ + idx, value_type{base::move(key), base::move(value)});
     ++size_;
@@ -892,9 +905,9 @@ bool JsonObject::erase(StrView key) noexcept {
     if (it == end()) return false;
     const usize idx = static_cast<usize>(it - data_);
     base::destroy_at(data_ + idx);
-    const usize tail = size_ - idx - 1;
-    if (tail > 0) {
-        base::relocate_n(data_ + idx + 1, tail, data_ + idx);
+    for (usize i = idx + 1; i < size_; ++i) {
+        base::construct_at(data_ + i - 1, base::move(data_[i]));
+        base::destroy_at(data_ + i);
     }
     --size_;
     return true;
@@ -1824,7 +1837,7 @@ bool JsonReader::read_raw_value(StrView &out) noexcept {
     return true;
 }
 
-bool JsonReader::read_dom(Json &out, bool sorted_objects) {
+bool JsonReader::read_dom(Json &out) {
     if (has_error()) return false;
     skip_ws();
     if (pos_ >= input_.size()) {
@@ -1880,7 +1893,7 @@ bool JsonReader::read_dom(Json &out, bool sorted_objects) {
         bool first = true;
         while (next_array_elem(first)) {
             Json elem;
-            if (!read_dom(elem, sorted_objects)) return false;
+            if (!read_dom(elem)) return false;
             arr.push_back(base::move(elem));
         }
         if (has_error()) return false;
@@ -1889,16 +1902,16 @@ bool JsonReader::read_dom(Json &out, bool sorted_objects) {
     }
     if (c == '{') {
         if (!begin_object()) return false;
-        JsonObject obj(sorted_objects);
+        JsonObject obj;
         String key;
         bool first = true;
         while (next_object_key(first, key)) {
             Json val;
-            if (!read_dom(val, sorted_objects)) return false;
+            if (!read_dom(val)) return false;
             obj.push_back(base::move(key), base::move(val));
         }
         if (has_error()) return false;
-        if (sorted_objects) {
+        if (opts_.sort_keys) {
             obj.sort_keys();
         } else {
             obj.deduplicate();
@@ -1924,6 +1937,9 @@ void JsonWriter::write_indent(usize depth) {
 
 void JsonWriter::before_value() {
     if (stack_.empty()) return;
+    if ((stack_.back() & 0x01u) != 0) {
+        detail::debug_assert(after_key_);
+    }
     if (after_key_) {
         after_key_ = false;
         return;
@@ -1945,12 +1961,6 @@ void JsonWriter::before_value() {
 }
 
 void JsonWriter::write_escaped_string(StrView s) {
-    String copy;
-    if (view_aliases_string(s, out_->str())) {
-        copy = String(s);
-        s = copy.view();
-    }
-
     const char *const p = s.data();
     const usize n = s.size();
     const bool esc_slash = opts_.escape_slash;
@@ -2094,6 +2104,7 @@ void JsonWriter::begin_array() {
 }
 
 void JsonWriter::end_array() {
+    detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) == 0);
     if (!stack_.empty()) {
         const u8 top = stack_.back();
         stack_.pop_back();
@@ -2112,6 +2123,7 @@ void JsonWriter::begin_object() {
 }
 
 void JsonWriter::key(StrView k) {
+    detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
     String copy;
     if (view_aliases_string(k, out_->str())) {
         copy = String(k);
@@ -2142,6 +2154,7 @@ void JsonWriter::key(StrView k) {
 }
 
 void JsonWriter::end_object() {
+    detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
     after_key_ = false;
     if (!stack_.empty()) {
         const u8 top = stack_.back();
@@ -2202,10 +2215,10 @@ void JsonWriter::write_dom(const Json &value) {
 
 // --- Free helpers ---
 
-Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts, bool sorted_objects) {
+Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts) {
     JsonReader reader(input, opts);
     Json value;
-    if (!reader.read_dom(value, sorted_objects) || !reader.expect_eof()) {
+    if (!reader.read_dom(value) || !reader.expect_eof()) {
         return Unexpected(reader.error());
     }
     return value;
