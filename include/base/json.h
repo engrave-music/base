@@ -931,7 +931,7 @@ private:
         NumberSpan span{};
         u64 mag = 0;
         u64 f_mantissa = 0;
-        i32 f_exp10 = 0;
+        i64 f_exp10 = 0;
         bool mag_overflow = false;
         bool f_truncated = false;
     };
@@ -1003,18 +1003,16 @@ struct JsonWriter {
     JsonWriter &operator=(const JsonWriter &) = delete;
 
     JsonWriter(JsonWriter &&other) noexcept
-        : opts_(other.opts_), owned_(move_sync(other)), out_(other.out_ == &other.owned_ ? &owned_ : other.out_),
+        : opts_(other.opts_), owned_(detach_for_move(other)), out_(other.out_ == &other.owned_ ? &owned_ : other.out_),
           stack_(base::move(other.stack_)), after_key_(base::exchange(other.after_key_, false)) {
         other.out_ = &other.owned_;
     }
 
     JsonWriter &operator=(JsonWriter &&other) noexcept {
         if (this == &other) return *this;
-        if (cur_pos_) sync_cursor();
-        cur_base_ = cur_pos_ = cur_end_ = nullptr;
+        cur_ = {};
         fast_depth_ = 0;
-        if (other.cur_pos_) other.sync_cursor();
-        other.cur_base_ = other.cur_pos_ = other.cur_end_ = nullptr;
+        other.cur_ = {};
         other.fast_depth_ = 0;
         opts_ = other.opts_;
         owned_ = base::move(other.owned_);
@@ -1025,9 +1023,7 @@ struct JsonWriter {
         return *this;
     }
 
-    ~JsonWriter() noexcept {
-        if (cur_pos_) sync_cursor();
-    }
+    ~JsonWriter() noexcept = default;
 
     void write_null();
     void write_bool(bool v);
@@ -1053,14 +1049,10 @@ struct JsonWriter {
 
     [[nodiscard]] JsonWriteOptions options() const noexcept { return opts_; }
 
-    [[nodiscard]] StrView view() const noexcept {
-        if (cur_pos_) sync_cursor();
-        return out_->view();
-    }
+    [[nodiscard]] StrView view() const noexcept { return out_->view(); }
 
     [[nodiscard]] String take() noexcept {
-        if (cur_pos_) sync_cursor();
-        cur_base_ = cur_pos_ = cur_end_ = nullptr;
+        cur_ = {};
         fast_depth_ = 0;
         detail::debug_assert(out_ == &owned_ && stack_.empty());
         stack_.clear();
@@ -1069,7 +1061,7 @@ struct JsonWriter {
     }
 
     void clear() noexcept {
-        cur_base_ = cur_pos_ = cur_end_ = nullptr;
+        cur_ = {};
         fast_depth_ = 0;
         out_->clear();
         stack_.clear();
@@ -1079,18 +1071,13 @@ struct JsonWriter {
 private:
     friend struct detail::JsonFastAccess;
 
-    static StrBuf &&move_sync(JsonWriter &other) noexcept {
-        if (other.cur_pos_) other.sync_cursor();
-        other.cur_base_ = other.cur_pos_ = other.cur_end_ = nullptr;
+    static StrBuf &&detach_for_move(JsonWriter &other) noexcept {
+        other.cur_ = {};
         other.fast_depth_ = 0;
         return base::move(other.owned_);
     }
 
-    void write_indent(usize depth);
-    void before_value();
-    void write_escaped_string(StrView s);
     void attach_cursor() noexcept;
-    void sync_cursor() const noexcept;
     void grow_cursor(usize need);
 
     JsonWriteOptions opts_{};
@@ -1098,9 +1085,7 @@ private:
     StrBuf *out_ = nullptr;
     SmallVec<u8, 32> stack_{};
     bool after_key_ = false;
-    mutable char *cur_base_ = nullptr;
-    mutable char *cur_pos_ = nullptr;
-    mutable char *cur_end_ = nullptr;
+    detail::StringBufAccess::Cursor cur_{};
     u32 fast_depth_ = 0;
 };
 
@@ -1163,13 +1148,16 @@ struct JsonFieldDesc {
     bool (*is_present)(const void *obj) = nullptr; // for Optional/Nullable omit-on-write check
     // Direct-dispatch metadata (optional; defaults to Custom fallback when omitted).
     StrView wire_key{}; // when kFieldSimpleKey: ",\"<name>\":" (substr(1) is "\"<name>\":")
-    const JsonObjectDesc *sub_desc = nullptr;
-    const JsonObjectDesc *(*sub_desc_fn)() noexcept = nullptr; // lazy cycle-safe descriptor for VecNestedObject
-    void *(*mutate_fn)(void *member, bool reset) = nullptr;    // VecNestedObject: clear/emplace_back; OptNestedObject: reset/emplace
+
+    union SubDesc {
+        const JsonObjectDesc *ptr = nullptr;    // NestedObject / OptNestedObject
+        const JsonObjectDesc *(*fn)() noexcept; // lazy cycle-safe descriptor for VecNestedObject
+    } sub{};
+
+    void *(*mutate_fn)(void *member, bool reset) = nullptr; // VecNestedObject: clear/emplace_back; OptNestedObject: reset/emplace
     u32 offset = 0;
     u32 aux = 0; // OptNestedObject: engaged_ offset; VecNestedObject: element stride
     JsonFieldKind kind = JsonFieldKind::Custom;
-    bool direct_decode = false;
 };
 
 struct JsonObjectDesc {

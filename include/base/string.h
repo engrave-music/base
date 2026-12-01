@@ -7,6 +7,10 @@
 
 namespace base {
 
+namespace detail {
+struct StringBufAccess;
+} // namespace detail
+
 struct String {
     static_assert(sizeof(usize) == 8, "base::String 23-byte SSO requires a 64-bit platform");
     static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "base::String SSO layout requires little-endian byte order");
@@ -600,10 +604,69 @@ private:
 
     [[nodiscard]] static String concat_char_front(char a, StrView b) { return concat(StrView(&a, 1), b); }
 
-    friend struct JsonReader;
-    friend struct JsonWriter;
+    friend struct detail::StringBufAccess;
     Rep rep_{};
 };
+
+namespace detail {
+
+struct StringBufAccess {
+    struct Cursor {
+        char *base = nullptr;
+        char *pos = nullptr;
+        char *end = nullptr;
+    };
+
+    static inline Cursor attach(String &s) noexcept {
+        if (s.is_long()) {
+            char *const base_p = s.rep_.lng.ptr;
+            return Cursor{base_p, base_p + s.rep_.lng.size, base_p + s.long_cap()};
+        }
+        char *const base_p = s.rep_.shrt.buf;
+        return Cursor{base_p, base_p + s.short_len(), base_p + String::sso_capacity};
+    }
+
+    static inline void sync(String &s, const Cursor &c) noexcept {
+        if (c.pos) {
+            s.set_len(static_cast<usize>(c.pos - c.base));
+        }
+    }
+
+    static inline void grow(String &s, Cursor &c, usize need) {
+        const usize cur_len = static_cast<usize>(c.pos - c.base);
+        s.set_len(cur_len);
+        if (need > String::max_size() - cur_len) base::oom_abort();
+        const usize min_cap = cur_len + need;
+        const usize cur_cap = static_cast<usize>(c.end - c.base);
+        usize new_cap = cur_cap < 128 ? 256 : (cur_cap > String::max_size() / 2 ? String::max_size() : cur_cap * 2);
+        if (new_cap < min_cap) new_cap = min_cap;
+        if (new_cap <= String::sso_capacity) new_cap = String::kMinHeapCap;
+        if (!s.reallocate_to(new_cap)) base::oom_abort();
+        c.base = s.rep_.lng.ptr;
+        c.pos = c.base + cur_len;
+        c.end = c.base + s.long_cap();
+    }
+
+    static inline bool is_short(const String &s) noexcept { return !s.is_long(); }
+
+    static inline void assign_sso_u64(String &s, u64 w0, usize len) noexcept {
+        __builtin_memcpy(s.rep_.shrt.buf, &w0, 8);
+        s.set_short_len(len);
+    }
+
+    static inline void assign_sso_u64x2(String &s, u64 w0, u64 w1, usize len) noexcept {
+        __builtin_memcpy(s.rep_.shrt.buf, &w0, 8);
+        __builtin_memcpy(s.rep_.shrt.buf + 8, &w1, 8);
+        s.set_short_len(len);
+    }
+
+    static inline void assign_sso_memmove(String &s, const char *src, usize len) noexcept {
+        if (len > 0) __builtin_memmove(s.rep_.shrt.buf, src, len);
+        s.set_short_len(len);
+    }
+};
+
+} // namespace detail
 
 inline void swap(String &lhs, String &rhs) noexcept { lhs.swap(rhs); }
 

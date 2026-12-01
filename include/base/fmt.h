@@ -8,6 +8,10 @@
 
 namespace base {
 
+namespace detail {
+struct StrBufAccess;
+} // namespace detail
+
 struct StrBuf {
     StrBuf() noexcept = default;
 
@@ -38,9 +42,17 @@ struct StrBuf {
     [[nodiscard]] bool empty() const noexcept { return buf_.empty(); }
 
 private:
-    friend struct JsonWriter;
+    friend struct detail::StrBufAccess;
     String buf_{};
 };
+
+namespace detail {
+
+struct StrBufAccess {
+    static inline String &buffer(StrBuf &b) noexcept { return b.buf_; }
+};
+
+} // namespace detail
 
 template <>
 struct IsTriviallyRelocatable<StrBuf> : true_type {};

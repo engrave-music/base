@@ -7,7 +7,7 @@
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -64,15 +64,14 @@ constexpr u8 kEscapeSuffix[128] = {
     0, 0, 0,   0, 0, 0, 0, 0, 0,   0,   0,   0, 0,   0,   0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    0, 0, 0,
 };
 
-constexpr f64 kExactPow10[23] = {
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-};
-
 struct Pow5Entry {
     u64 hi;
     u64 lo;
 };
 
+// Shared 128-bit MSB-normalized powers of 5: entry[q - kPow5MinQ] stores floor(5^q * 2^s) with bit 127 set
+// (q in [-342, +324]). Exact in 128 bits iff 0 <= q <= 55 (5^55 < 2^128 < 5^56); Eisel-Lemire uses floor
+// directly while Schubfach obtains ceil by adding +1 whenever q < 0 || q > 55.
 constexpr i32 kPow5MinQ = -342;
 constexpr i32 kPow5MaxQ = 324;
 constexpr Pow5Entry kPow5Table[667] = {
@@ -412,19 +411,15 @@ constexpr Pow5Entry kPow5Table[667] = {
     {0x9E19DB92B4E31BA9ULL, 0x6C07A2C26A8346D1ULL},
 };
 
-// Exact Eisel-Lemire float conversion from (mantissa, exp10, has_minus); returns false to fall back to std::from_chars.
-inline bool eisel_lemire_f64(u64 mantissa, i32 exp10, bool has_minus, f64 &out) noexcept {
+// Exact rounding-mode-independent Eisel-Lemire float conversion from (mantissa, exp10, has_minus).
+// Returns false on ambiguous/subnormal/extreme cases so the caller falls back to std::from_chars.
+inline bool eisel_lemire_f64(u64 mantissa, i64 exp10, bool has_minus, f64 &out) noexcept {
     if (mantissa == 0) {
         out = has_minus ? -0.0 : 0.0;
         return true;
     }
-    if (mantissa <= 9007199254740991ULL && exp10 >= -22 && exp10 <= 22) {
-        f64 d = static_cast<f64>(mantissa);
-        if (exp10 < 0) {
-            d /= kExactPow10[-exp10];
-        } else if (exp10 > 0) {
-            d *= kExactPow10[exp10];
-        }
+    if (exp10 == 0 && mantissa <= 9007199254740991ULL) {
+        const f64 d = static_cast<f64>(mantissa);
         out = has_minus ? -d : d;
         return true;
     }
@@ -432,11 +427,11 @@ inline bool eisel_lemire_f64(u64 mantissa, i32 exp10, bool has_minus, f64 &out) 
 
     const i32 lz = __builtin_clzll(mantissa);
     const u64 wn = mantissa << lz;
-    const Pow5Entry pe = kPow5Table[exp10 - kPow5MinQ];
+    const Pow5Entry pe = kPow5Table[static_cast<usize>(exp10 - kPow5MinQ)];
     const u128 full = static_cast<u128>(wn) * pe.hi + ((static_cast<u128>(wn) * pe.lo) >> 64);
     const u32 upperbit = static_cast<u32>(full >> 127);
-    const i32 e5 = static_cast<i32>((152170LL * static_cast<i64>(exp10)) >> 16);
-    i32 ieee_exp = e5 + exp10 + 1086 + static_cast<i32>(upperbit) - lz;
+    const i32 e5 = static_cast<i32>((152170LL * exp10) >> 16);
+    i32 ieee_exp = e5 + static_cast<i32>(exp10) + 1086 + static_cast<i32>(upperbit) - lz;
     if (ieee_exp <= 0 || ieee_exp >= 2047) return false;
 
     const u32 shift = 74u + upperbit;
@@ -519,6 +514,7 @@ inline char *write_f64_to(char *p, f64 v) noexcept {
 
     detail::debug_assert(neg_k >= kPow5MinQ && neg_k <= kPow5MaxQ);
     Pow5Entry pe = kPow5Table[neg_k - kPow5MinQ];
+    // kPow5Table stores floor; outside [0, 55] 5^neg_k is not exact in 128 bits, so +1 yields ceil for Schubfach.
     if (neg_k < 0 || neg_k > 55) {
         if (++pe.lo == 0) ++pe.hi;
     }
@@ -1786,7 +1782,7 @@ void JsonReader::skip_ws() noexcept {
             i += 16;
         }
     }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__aarch64__)
     if (i + 16 <= n && static_cast<u8>(p[i]) <= 0x20u) {
         const uint8x16_t v_sp = vdupq_n_u8(' ');
         const uint8x16_t v_tb = vdupq_n_u8('\t');
@@ -1934,8 +1930,9 @@ bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) 
     bool mag_overflow = false;
     u64 f_mantissa = 0;
     i32 f_sig = 0;
-    i32 f_exp10 = 0;
+    i64 f_exp10 = 0;
     bool f_truncated = false;
+    constexpr i64 kExpClamp = 1000000000LL;
 
     if (p[i] == '0') {
         ++i;
@@ -1970,7 +1967,11 @@ bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) 
                         mag = mag * 10ULL + d;
                     }
                 }
-                if (f_exp10 < 1000000) ++f_exp10;
+                if (f_exp10 < kExpClamp) {
+                    ++f_exp10;
+                } else {
+                    f_truncated = true;
+                }
                 if (d != 0) f_truncated = true;
             }
             ++i;
@@ -1994,7 +1995,11 @@ bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) 
         while (i < n && is_digit(p[i])) {
             const u64 d = static_cast<u64>(p[i] - '0');
             if (f_sig == 0) {
-                if (f_exp10 > -1000000) --f_exp10;
+                if (f_exp10 > -kExpClamp) {
+                    --f_exp10;
+                } else {
+                    f_truncated = true;
+                }
                 if (d != 0) {
                     f_mantissa = d;
                     f_sig = 1;
@@ -2002,7 +2007,11 @@ bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) 
             } else if (f_sig < 19) {
                 f_mantissa = f_mantissa * 10ULL + d;
                 ++f_sig;
-                if (f_exp10 > -1000000) --f_exp10;
+                if (f_exp10 > -kExpClamp) {
+                    --f_exp10;
+                } else {
+                    f_truncated = true;
+                }
             } else if (d != 0) {
                 f_truncated = true;
             }
@@ -2024,10 +2033,12 @@ bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) 
             fail(JsonErrorCode::InvalidNumber, start, "expected digit in exponent");
             return false;
         }
-        i32 exp_val = 0;
+        i64 exp_val = 0;
         while (i < n && is_digit(p[i])) {
-            if (exp_val < 1000000) {
-                exp_val = exp_val * 10 + static_cast<i32>(p[i] - '0');
+            if (exp_val < kExpClamp) {
+                exp_val = exp_val * 10LL + static_cast<i64>(p[i] - '0');
+            } else {
+                f_truncated = true;
             }
             ++i;
         }
@@ -2359,12 +2370,12 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
                 const int mask = _mm_movemask_epi8(m);
                 if (mask != 0) {
                     i += static_cast<usize>(__builtin_ctz(static_cast<unsigned>(mask)));
-                    break;
+                    goto check_scalar;
                 }
                 i += 16;
             }
         }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__aarch64__)
         if (i + 16 <= n) {
             const int8x16_t v20 = vdupq_n_s8(0x20);
             const uint8x16_t vq = vdupq_n_u8('"');
@@ -2385,6 +2396,7 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
             }
             i += 8;
         }
+    check_scalar:
         while (i < n) {
             const u8 c = static_cast<u8>(p[i]);
             if (c == '"' || c == '\\') {
@@ -2447,14 +2459,13 @@ bool JsonReader::read_string(String &out) {
     const usize content_start = pos_;
 
     // Register-SWAR fast path for short (<= 15-byte) unescaped ASCII strings directly into SSO.
-    if (!out.is_long() && content_start + 8 <= n) [[likely]] {
+    if (detail::StringBufAccess::is_short(out) && content_start + 8 <= n) [[likely]] {
         const u64 w0 = load_u64_unaligned(p + content_start);
         const u64 s0 = swar_string_stop(w0);
         if (s0 != 0) {
             const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
             if (p[content_start + len] == '"') [[likely]] {
-                __builtin_memcpy(out.rep_.shrt.buf, &w0, 8);
-                out.set_short_len(len);
+                detail::StringBufAccess::assign_sso_u64(out, w0, len);
                 pos_ = content_start + len + 1;
                 return true;
             }
@@ -2464,9 +2475,7 @@ bool JsonReader::read_string(String &out) {
             if (s1 != 0) {
                 const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
                 if (p[content_start + 8 + len1] == '"') [[likely]] {
-                    __builtin_memcpy(out.rep_.shrt.buf, &w0, 8);
-                    __builtin_memcpy(out.rep_.shrt.buf + 8, &w1, 8);
-                    out.set_short_len(8 + len1);
+                    detail::StringBufAccess::assign_sso_u64x2(out, w0, w1, 8 + len1);
                     pos_ = content_start + 8 + len1 + 1;
                     return true;
                 }
@@ -2479,9 +2488,8 @@ bool JsonReader::read_string(String &out) {
     if (p[pos_] == '"') [[likely]] {
         const usize len = pos_ - content_start;
         ++pos_;
-        if (!out.is_long() && len <= String::sso_capacity) [[likely]] {
-            if (len > 0) __builtin_memmove(out.rep_.shrt.buf, p + content_start, len);
-            out.set_short_len(len);
+        if (detail::StringBufAccess::is_short(out) && len <= String::sso_capacity) [[likely]] {
+            detail::StringBufAccess::assign_sso_memmove(out, p + content_start, len);
         } else {
             out.assign(p + content_start, len);
         }
@@ -2520,9 +2528,8 @@ bool JsonReader::read_string(String &out) {
             ++pos_;
             if (out.empty()) {
                 const usize len = static_cast<usize>(dst - stage);
-                if (!out.is_long() && len <= String::sso_capacity) {
-                    if (len > 0) __builtin_memcpy(out.rep_.shrt.buf, stage, len);
-                    out.set_short_len(len);
+                if (detail::StringBufAccess::is_short(out) && len <= String::sso_capacity) {
+                    detail::StringBufAccess::assign_sso_memmove(out, stage, len);
                 } else {
                     out.assign(stage, len);
                 }
@@ -3011,57 +3018,79 @@ struct JsonFastAccess {
         JsonWriter &w;
 
         explicit WriterSession(JsonWriter &writer) noexcept : w(writer) {
-            if (!w.cur_pos_) w.attach_cursor();
+            if (!w.cur_.pos) w.attach_cursor();
             ++w.fast_depth_;
         }
 
         ~WriterSession() noexcept {
             --w.fast_depth_;
-            if (w.fast_depth_ == 0 && w.out_ != &w.owned_) {
-                detach(w);
+            if (w.fast_depth_ == 0 && w.cur_.pos) {
+                // Keep owned_ synced between calls so view() const is purely read-only; detach external StrBuf.
+                StringBufAccess::sync(StrBufAccess::buffer(*w.out_), w.cur_);
+                if (w.out_ != &w.owned_) {
+                    w.cur_ = {};
+                }
+            }
+        }
+    };
+
+    // Suspends an active cursor session around user callbacks (JsonCodec::write) so nested writes
+    // and direct external StrBuf observations/mutations cannot leave a dangling cursor.
+    struct SuspendSession {
+        JsonWriter &w;
+        u32 saved_depth = 0;
+
+        explicit SuspendSession(JsonWriter &writer) noexcept : w(writer) {
+            detach(w);
+            saved_depth = base::exchange(w.fast_depth_, 0);
+        }
+
+        ~SuspendSession() noexcept {
+            detach(w);
+            w.fast_depth_ = saved_depth;
+            if (saved_depth > 0) {
+                w.attach_cursor();
             }
         }
     };
 
     static inline void detach(JsonWriter &w) noexcept {
-        if (w.cur_pos_) {
-            w.sync_cursor();
-            w.cur_base_ = nullptr;
-            w.cur_pos_ = nullptr;
-            w.cur_end_ = nullptr;
+        if (w.cur_.pos) {
+            StringBufAccess::sync(StrBufAccess::buffer(*w.out_), w.cur_);
+            w.cur_ = {};
         }
     }
 
     static inline void ensure_space(JsonWriter &w, usize need) {
-        if (static_cast<usize>(w.cur_end_ - w.cur_pos_) < need) [[unlikely]] {
+        if (static_cast<usize>(w.cur_.end - w.cur_.pos) < need) [[unlikely]] {
             w.grow_cursor(need);
         }
     }
 
     static inline void put_char(JsonWriter &w, char ch) {
         ensure_space(w, 1);
-        *w.cur_pos_++ = ch;
+        *w.cur_.pos++ = ch;
     }
 
     static inline void put_bytes(JsonWriter &w, const char *s, usize n) {
         if (n == 0) return;
         ensure_space(w, n);
-        __builtin_memcpy(w.cur_pos_, s, n);
-        w.cur_pos_ += n;
+        __builtin_memcpy(w.cur_.pos, s, n);
+        w.cur_.pos += n;
     }
 
     static inline void put_repeat(JsonWriter &w, usize count, char ch) {
         if (count == 0) return;
         ensure_space(w, count);
-        base::mem_set(w.cur_pos_, static_cast<unsigned char>(ch), count);
-        w.cur_pos_ += count;
+        base::mem_set(w.cur_.pos, static_cast<unsigned char>(ch), count);
+        w.cur_.pos += count;
     }
 
     static inline bool aliases_output(const JsonWriter &w, StrView sv) noexcept {
         if (!sv.data() || sv.empty()) return false;
-        if (w.cur_pos_) {
-            const uptr lo = reinterpret_cast<uptr>(w.cur_base_);
-            const uptr hi = reinterpret_cast<uptr>(w.cur_pos_) + 1;
+        if (w.cur_.pos) {
+            const uptr lo = reinterpret_cast<uptr>(w.cur_.base);
+            const uptr hi = reinterpret_cast<uptr>(w.cur_.pos) + 1;
             const uptr p_lo = reinterpret_cast<uptr>(sv.data());
             const uptr p_hi = p_lo + sv.size();
             return p_lo < hi && p_hi > lo;
@@ -3108,8 +3137,8 @@ struct JsonFastAccess {
         const bool repair = w.opts_.repair_invalid_utf8;
 
         ensure_space(w, n + 2);
-        char *dst = w.cur_pos_;
-        char *cur_end = w.cur_end_;
+        char *dst = w.cur_.pos;
+        char *cur_end = w.cur_.end;
         *dst++ = '"';
 
         usize i = 0;
@@ -3119,7 +3148,7 @@ struct JsonFastAccess {
             const __m128i v20 = _mm_set1_epi8(0x20);
             const __m128i vq = _mm_set1_epi8('"');
             const __m128i vb = _mm_set1_epi8('\\');
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__aarch64__)
             const int8x16_t v20 = vdupq_n_s8(0x20);
             const uint8x16_t vq = vdupq_n_u8('"');
             const uint8x16_t vb = vdupq_n_u8('\\');
@@ -3166,7 +3195,7 @@ struct JsonFastAccess {
                     dst += adv;
                     goto handle_special_default;
                 }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__aarch64__)
                 while (i + 16 <= n) {
                     const uint8x16_t v = vld1q_u8(reinterpret_cast<const u8 *>(p + i));
                     vst1q_u8(reinterpret_cast<u8 *>(dst), v);
@@ -3234,10 +3263,10 @@ struct JsonFastAccess {
                             i += step;
                         } else {
                             if (static_cast<usize>(cur_end - dst) < (n - i - step) + 4) {
-                                w.cur_pos_ = dst;
+                                w.cur_.pos = dst;
                                 ensure_space(w, (n - i - step) + 64);
-                                dst = w.cur_pos_;
-                                cur_end = w.cur_end_;
+                                dst = w.cur_.pos;
+                                cur_end = w.cur_.end;
                             }
                             dst[0] = '\xEF';
                             dst[1] = '\xBF';
@@ -3249,10 +3278,10 @@ struct JsonFastAccess {
                     continue;
                 }
                 if (static_cast<usize>(cur_end - dst) < (n - i) + 7) [[unlikely]] {
-                    w.cur_pos_ = dst;
+                    w.cur_.pos = dst;
                     ensure_space(w, (n - i) + 64);
-                    dst = w.cur_pos_;
-                    cur_end = w.cur_end_;
+                    dst = w.cur_.pos;
+                    cur_end = w.cur_.end;
                 }
                 const u8 esc = kEscapeSuffix[c];
                 if (esc != 0) [[likely]] {
@@ -3271,7 +3300,7 @@ struct JsonFastAccess {
                 ++i;
             }
             *dst++ = '"';
-            w.cur_pos_ = dst;
+            w.cur_.pos = dst;
             return;
         }
 
@@ -3297,10 +3326,10 @@ struct JsonFastAccess {
                     i += step;
                 } else {
                     if (static_cast<usize>(cur_end - dst) < (n - i - step) + 4) {
-                        w.cur_pos_ = dst;
+                        w.cur_.pos = dst;
                         ensure_space(w, (n - i - step) + 64);
-                        dst = w.cur_pos_;
-                        cur_end = w.cur_end_;
+                        dst = w.cur_.pos;
+                        cur_end = w.cur_.end;
                     }
                     dst[0] = '\xEF';
                     dst[1] = '\xBF';
@@ -3311,10 +3340,10 @@ struct JsonFastAccess {
                 continue;
             }
             if (static_cast<usize>(cur_end - dst) < (n - i) + 7) {
-                w.cur_pos_ = dst;
+                w.cur_.pos = dst;
                 ensure_space(w, (n - i) + 64);
-                dst = w.cur_pos_;
-                cur_end = w.cur_end_;
+                dst = w.cur_.pos;
+                cur_end = w.cur_.end;
             }
             const u8 esc = kEscapeSuffix[c];
             if (esc != 0) {
@@ -3333,47 +3362,47 @@ struct JsonFastAccess {
             ++i;
         }
         *dst++ = '"';
-        w.cur_pos_ = dst;
+        w.cur_.pos = dst;
     }
 
     static inline void write_f64_cur(JsonWriter &w, f64 v) {
         if (!std::isfinite(v)) [[unlikely]] {
             ensure_space(w, 4);
-            __builtin_memcpy(w.cur_pos_, "null", 4);
-            w.cur_pos_ += 4;
+            __builtin_memcpy(w.cur_.pos, "null", 4);
+            w.cur_.pos += 4;
             return;
         }
         ensure_space(w, 32);
-        w.cur_pos_ = write_f64_to(w.cur_pos_, v);
+        w.cur_.pos = write_f64_to(w.cur_.pos, v);
     }
 
     static inline void write_bool_cur(JsonWriter &w, bool v) {
         ensure_space(w, 5);
         if (v) {
-            __builtin_memcpy(w.cur_pos_, "true", 4);
-            w.cur_pos_ += 4;
+            __builtin_memcpy(w.cur_.pos, "true", 4);
+            w.cur_.pos += 4;
         } else {
-            __builtin_memcpy(w.cur_pos_, "false", 5);
-            w.cur_pos_ += 5;
+            __builtin_memcpy(w.cur_.pos, "false", 5);
+            w.cur_.pos += 5;
         }
     }
 
     static inline void write_i64_cur(JsonWriter &w, i64 v) {
         ensure_space(w, 24);
-        w.cur_pos_ = write_i64_to(w.cur_pos_, v);
+        w.cur_.pos = write_i64_to(w.cur_.pos, v);
     }
 
     static inline void write_u64_cur(JsonWriter &w, u64 v) {
         ensure_space(w, 24);
-        w.cur_pos_ = write_u64_to(w.cur_pos_, v);
+        w.cur_.pos = write_u64_to(w.cur_.pos, v);
     }
 
     static void write_dom_compact(JsonWriter &w, const Json &value) {
         switch (value.kind()) {
             case JsonKind::Null:
                 ensure_space(w, 4);
-                __builtin_memcpy(w.cur_pos_, "null", 4);
-                w.cur_pos_ += 4;
+                __builtin_memcpy(w.cur_.pos, "null", 4);
+                w.cur_.pos += 4;
                 return;
             case JsonKind::Bool: write_bool_cur(w, value.bool_or()); return;
             case JsonKind::Int: write_i64_cur(w, value.i64_or()); return;
@@ -3515,11 +3544,12 @@ struct JsonFastAccess {
         return true;
     }
 
-    static bool decode_object_text_wide(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start);
+    template <bool Wide>
+    static bool decode_object_text_body(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start);
     static bool decode_object_text_impl(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
     static bool decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
-    static void encode_object_compact(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
-    static void encode_object_general(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
+    template <bool Compact>
+    static void encode_object_impl(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
     static void encode_object_entry(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
 };
 
@@ -3527,54 +3557,9 @@ struct JsonFastAccess {
 
 // --- JsonWriter ---
 
-void JsonWriter::attach_cursor() noexcept {
-    String &s = out_->buf_;
-    if (s.is_long()) {
-        cur_base_ = s.rep_.lng.ptr;
-        cur_pos_ = cur_base_ + s.rep_.lng.size;
-        cur_end_ = cur_base_ + s.long_cap();
-    } else {
-        cur_base_ = s.rep_.shrt.buf;
-        cur_pos_ = cur_base_ + s.short_len();
-        cur_end_ = cur_base_ + String::sso_capacity;
-    }
-}
+void JsonWriter::attach_cursor() noexcept { cur_ = detail::StringBufAccess::attach(detail::StrBufAccess::buffer(*out_)); }
 
-void JsonWriter::sync_cursor() const noexcept {
-    if (!cur_pos_) return;
-    String &s = out_->buf_;
-    s.set_len(static_cast<usize>(cur_pos_ - cur_base_));
-}
-
-void JsonWriter::grow_cursor(usize need) {
-    String &s = out_->buf_;
-    const usize cur_len = static_cast<usize>(cur_pos_ - cur_base_);
-    s.set_len(cur_len);
-    if (need > String::max_size() - cur_len) base::oom_abort();
-    const usize min_cap = cur_len + need;
-    const usize cur_cap = static_cast<usize>(cur_end_ - cur_base_);
-    usize new_cap = cur_cap < 128 ? 256 : (cur_cap > String::max_size() / 2 ? String::max_size() : cur_cap * 2);
-    if (new_cap < min_cap) new_cap = min_cap;
-    if (!s.reallocate_to(new_cap)) base::oom_abort();
-    cur_base_ = s.rep_.lng.ptr;
-    cur_pos_ = cur_base_ + cur_len;
-    cur_end_ = cur_base_ + s.long_cap();
-}
-
-void JsonWriter::write_indent(usize depth) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::write_indent_cur(*this, depth);
-}
-
-void JsonWriter::before_value() {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-}
-
-void JsonWriter::write_escaped_string(StrView s) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::write_escaped_string_cur(*this, s);
-}
+void JsonWriter::grow_cursor(usize need) { detail::StringBufAccess::grow(detail::StrBufAccess::buffer(*out_), cur_, need); }
 
 void JsonWriter::write_null() {
     detail::JsonFastAccess::WriterSession sess(*this);
@@ -3818,186 +3803,121 @@ usize find_field_with_hint(Span<const JsonFieldDesc> fields, StrView key, usize 
 
 namespace {
 
+inline bool decode_text_u32(JsonReader &r, u32 &out, JsonDecodeError &err) noexcept {
+    JsonFastAccess::skip_ws_fast(r);
+    const usize start = r.offset();
+    u64 v = 0;
+    if (!r.read_u64(v)) return false;
+    if (v > 0xFFFFFFFFULL) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = start;
+        err.detail.assign("unsigned integer out of range");
+        return false;
+    }
+    out = static_cast<u32>(v);
+    return true;
+}
+
+inline bool decode_text_f32(JsonReader &r, f32 &out, JsonDecodeError &err) noexcept {
+    JsonFastAccess::skip_ws_fast(r);
+    const usize start = r.offset();
+    f64 v = 0.0;
+    if (!r.read_f64(v)) return false;
+    if (!std::isfinite(v)) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = start;
+        err.detail.assign("non-finite floating-point value");
+        return false;
+    }
+    const f32 narrowed = static_cast<f32>(v);
+    if (!std::isfinite(narrowed)) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = start;
+        err.detail.assign("floating-point value out of range");
+        return false;
+    }
+    out = narrowed;
+    return true;
+}
+
+inline bool decode_text_f64(JsonReader &r, f64 &out, JsonDecodeError &err) noexcept {
+    JsonFastAccess::skip_ws_fast(r);
+    const usize start = r.offset();
+    f64 v = 0.0;
+    if (!r.read_f64(v)) return false;
+    if (!std::isfinite(v)) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = start;
+        err.detail.assign("non-finite floating-point value");
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+template <class T, class ReadFn>
+inline bool decode_text_opt(JsonReader &r, Optional<T> &opt, ReadFn &&read_elem) {
+    JsonFastAccess::skip_ws_fast(r);
+    const StrView in = r.input();
+    if (r.offset() < in.size() && in[r.offset()] == 'n') {
+        if (!r.read_null()) return false;
+        opt.reset();
+        return true;
+    }
+    T v{};
+    if (!read_elem(v)) return false;
+    opt.emplace(base::move(v));
+    return true;
+}
+
+template <class T, class ReadFn>
+inline bool decode_text_vec(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, ReadFn &&read_elem) {
+    vec.clear();
+    if (!r.begin_array()) return false;
+    bool afirst = true;
+    usize idx = 0;
+    while (r.next_array_elem(afirst)) {
+        T &elem = vec.emplace_back();
+        if (!read_elem(elem)) {
+            if (!err) populate_from_reader(r, err);
+            err.prepend_index(idx);
+            return false;
+        }
+        ++idx;
+    }
+    return !r.has_error();
+}
+
 bool decode_direct_text_field(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
     unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
-    const char *const p = r.input().data();
-    const usize input_n = r.input().size();
-
-    auto is_null_token = [&]() noexcept -> bool {
-        JsonFastAccess::skip_ws_fast(r);
-        return r.offset() < input_n && p[r.offset()] == 'n';
-    };
-
     switch (f.kind) {
         case JsonFieldKind::Bool: return r.read_bool(*reinterpret_cast<bool *>(member));
         case JsonFieldKind::I32: return r.read_int(*reinterpret_cast<i32 *>(member));
         case JsonFieldKind::I64: return r.read_i64(*reinterpret_cast<i64 *>(member));
-        case JsonFieldKind::U32: {
-            JsonFastAccess::skip_ws_fast(r);
-            const usize start = r.offset();
-            u64 v = 0;
-            if (!r.read_u64(v)) return false;
-            if (v > 0xFFFFFFFFULL) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("unsigned integer out of range");
-                return false;
-            }
-            *reinterpret_cast<u32 *>(member) = static_cast<u32>(v);
-            return true;
-        }
+        case JsonFieldKind::U32: return decode_text_u32(r, *reinterpret_cast<u32 *>(member), err);
         case JsonFieldKind::U64: return r.read_u64(*reinterpret_cast<u64 *>(member));
-        case JsonFieldKind::F32: {
-            JsonFastAccess::skip_ws_fast(r);
-            const usize start = r.offset();
-            f64 v = 0.0;
-            if (!r.read_f64(v)) return false;
-            if (!std::isfinite(v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            const f32 narrowed = static_cast<f32>(v);
-            if (!std::isfinite(narrowed)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("floating-point value out of range");
-                return false;
-            }
-            *reinterpret_cast<f32 *>(member) = narrowed;
-            return true;
-        }
-        case JsonFieldKind::F64: {
-            JsonFastAccess::skip_ws_fast(r);
-            const usize start = r.offset();
-            f64 v = 0.0;
-            if (!r.read_f64(v)) return false;
-            if (!std::isfinite(v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            *reinterpret_cast<f64 *>(member) = v;
-            return true;
-        }
+        case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
+        case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
         case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
-        case JsonFieldKind::OptBool: {
-            auto &opt = *reinterpret_cast<Optional<bool> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            bool v = false;
-            if (!r.read_bool(v)) return false;
-            opt.emplace(v);
-            return true;
-        }
-        case JsonFieldKind::OptI32: {
-            auto &opt = *reinterpret_cast<Optional<i32> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            i32 v = 0;
-            if (!r.read_int(v)) return false;
-            opt.emplace(v);
-            return true;
-        }
-        case JsonFieldKind::OptI64: {
-            auto &opt = *reinterpret_cast<Optional<i64> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            i64 v = 0;
-            if (!r.read_i64(v)) return false;
-            opt.emplace(v);
-            return true;
-        }
-        case JsonFieldKind::OptU32: {
-            auto &opt = *reinterpret_cast<Optional<u32> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            const usize start = r.offset();
-            u64 v = 0;
-            if (!r.read_u64(v)) return false;
-            if (v > 0xFFFFFFFFULL) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("unsigned integer out of range");
-                return false;
-            }
-            opt.emplace(static_cast<u32>(v));
-            return true;
-        }
-        case JsonFieldKind::OptU64: {
-            auto &opt = *reinterpret_cast<Optional<u64> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            u64 v = 0;
-            if (!r.read_u64(v)) return false;
-            opt.emplace(v);
-            return true;
-        }
-        case JsonFieldKind::OptF32: {
-            auto &opt = *reinterpret_cast<Optional<f32> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            const usize start = r.offset();
-            f64 v = 0.0;
-            if (!r.read_f64(v)) return false;
-            if (!std::isfinite(v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            const f32 narrowed = static_cast<f32>(v);
-            if (!std::isfinite(narrowed)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("floating-point value out of range");
-                return false;
-            }
-            opt.emplace(narrowed);
-            return true;
-        }
-        case JsonFieldKind::OptF64: {
-            auto &opt = *reinterpret_cast<Optional<f64> *>(member);
-            if (is_null_token()) {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            const usize start = r.offset();
-            f64 v = 0.0;
-            if (!r.read_f64(v)) return false;
-            if (!std::isfinite(v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = start;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            opt.emplace(v);
-            return true;
-        }
+        case JsonFieldKind::OptBool:
+            return decode_text_opt(r, *reinterpret_cast<Optional<bool> *>(member), [&](bool &v) { return r.read_bool(v); });
+        case JsonFieldKind::OptI32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<i32> *>(member), [&](i32 &v) { return r.read_int(v); });
+        case JsonFieldKind::OptI64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<i64> *>(member), [&](i64 &v) { return r.read_i64(v); });
+        case JsonFieldKind::OptU32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<u32> *>(member), [&](u32 &v) { return decode_text_u32(r, v, err); });
+        case JsonFieldKind::OptU64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<u64> *>(member), [&](u64 &v) { return r.read_u64(v); });
+        case JsonFieldKind::OptF32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<f32> *>(member), [&](f32 &v) { return decode_text_f32(r, v, err); });
+        case JsonFieldKind::OptF64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<f64> *>(member), [&](f64 &v) { return decode_text_f64(r, v, err); });
         case JsonFieldKind::OptBaseString: {
             auto &opt = *reinterpret_cast<Optional<String> *>(member);
-            if (is_null_token()) {
+            JsonFastAccess::skip_ws_fast(r);
+            const StrView in = r.input();
+            if (r.offset() < in.size() && in[r.offset()] == 'n') {
                 if (!r.read_null()) return false;
                 opt.reset();
                 return true;
@@ -4009,95 +3929,25 @@ bool decode_direct_text_field(JsonReader &r, const JsonFieldDesc &f, void *obj, 
             }
             return true;
         }
-        case JsonFieldKind::VecI32: {
-            auto &vec = *reinterpret_cast<Vec<i32> *>(member);
-            vec.clear();
-            if (!r.begin_array()) return false;
-            bool afirst = true;
-            usize idx = 0;
-            while (r.next_array_elem(afirst)) {
-                i32 v = 0;
-                if (!r.read_int(v)) {
-                    populate_from_reader(r, err);
-                    err.prepend_index(idx);
-                    return false;
-                }
-                vec.push_back(v);
-                ++idx;
-            }
-            return !r.has_error();
-        }
-        case JsonFieldKind::VecI64: {
-            auto &vec = *reinterpret_cast<Vec<i64> *>(member);
-            vec.clear();
-            if (!r.begin_array()) return false;
-            bool afirst = true;
-            usize idx = 0;
-            while (r.next_array_elem(afirst)) {
-                i64 v = 0;
-                if (!r.read_i64(v)) {
-                    populate_from_reader(r, err);
-                    err.prepend_index(idx);
-                    return false;
-                }
-                vec.push_back(v);
-                ++idx;
-            }
-            return !r.has_error();
-        }
-        case JsonFieldKind::VecF64: {
-            auto &vec = *reinterpret_cast<Vec<f64> *>(member);
-            vec.clear();
-            if (!r.begin_array()) return false;
-            bool afirst = true;
-            usize idx = 0;
-            while (r.next_array_elem(afirst)) {
-                JsonFastAccess::skip_ws_fast(r);
-                const usize start = r.offset();
-                f64 v = 0.0;
-                if (!r.read_f64(v)) {
-                    populate_from_reader(r, err);
-                    err.prepend_index(idx);
-                    return false;
-                }
-                if (!std::isfinite(v)) {
-                    err.code = JsonErrorCode::NumberOutOfRange;
-                    err.offset = start;
-                    err.detail.assign("non-finite floating-point value");
-                    err.prepend_index(idx);
-                    return false;
-                }
-                vec.push_back(v);
-                ++idx;
-            }
-            return !r.has_error();
-        }
-        case JsonFieldKind::VecBaseString: {
-            auto &vec = *reinterpret_cast<Vec<String> *>(member);
-            vec.clear();
-            if (!r.begin_array()) return false;
-            bool afirst = true;
-            usize idx = 0;
-            while (r.next_array_elem(afirst)) {
-                String &s = vec.emplace_back();
-                if (!r.read_string(s)) {
-                    populate_from_reader(r, err);
-                    err.prepend_index(idx);
-                    return false;
-                }
-                ++idx;
-            }
-            return !r.has_error();
-        }
-        case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_text_impl(r, *f.sub_desc, member, err);
+        case JsonFieldKind::VecI32:
+            return decode_text_vec(r, *reinterpret_cast<Vec<i32> *>(member), err, [&](i32 &v) { return r.read_int(v); });
+        case JsonFieldKind::VecI64:
+            return decode_text_vec(r, *reinterpret_cast<Vec<i64> *>(member), err, [&](i64 &v) { return r.read_i64(v); });
+        case JsonFieldKind::VecF64:
+            return decode_text_vec(r, *reinterpret_cast<Vec<f64> *>(member), err, [&](f64 &v) { return decode_text_f64(r, v, err); });
+        case JsonFieldKind::VecBaseString:
+            return decode_text_vec(r, *reinterpret_cast<Vec<String> *>(member), err, [&](String &v) { return r.read_string(v); });
+        case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_text_impl(r, *f.sub.ptr, member, err);
         case JsonFieldKind::OptNestedObject: {
-            if (is_null_token()) {
+            JsonFastAccess::skip_ws_fast(r);
+            const StrView in = r.input();
+            if (r.offset() < in.size() && in[r.offset()] == 'n') {
                 if (!r.read_null()) return false;
                 f.mutate_fn(member, true);
                 return true;
             }
             void *inner = f.mutate_fn(member, false);
-            if (!JsonFastAccess::decode_object_text_impl(r, *f.sub_desc, inner, err)) {
+            if (!JsonFastAccess::decode_object_text_impl(r, *f.sub.ptr, inner, err)) {
                 f.mutate_fn(member, true);
                 return false;
             }
@@ -4106,7 +3956,7 @@ bool decode_direct_text_field(JsonReader &r, const JsonFieldDesc &f, void *obj, 
         case JsonFieldKind::VecNestedObject: {
             f.mutate_fn(member, true);
             if (!r.begin_array()) return false;
-            const JsonObjectDesc &elem_desc = *f.sub_desc_fn();
+            const JsonObjectDesc &elem_desc = *f.sub.fn();
             bool afirst = true;
             usize idx = 0;
             while (r.next_array_elem(afirst)) {
@@ -4124,353 +3974,158 @@ bool decode_direct_text_field(JsonReader &r, const JsonFieldDesc &f, void *obj, 
     return false;
 }
 
+inline bool decode_dom_bool(JsonRef ref, bool &out, JsonDecodeError &err) {
+    if (const Optional<bool> v = ref.try_bool()) {
+        out = *v;
+        return true;
+    }
+    err.code = JsonErrorCode::ExpectedBool;
+    err.offset = 0;
+    err.detail.assign("expected boolean");
+    return false;
+}
+
+template <class IntT>
+inline bool decode_dom_int(JsonRef ref, IntT &out, JsonDecodeError &err) {
+    if (const Optional<IntT> v = ref.try_int<IntT>()) {
+        out = *v;
+        return true;
+    }
+    err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
+    err.offset = 0;
+    err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
+    return false;
+}
+
+inline bool decode_dom_f32(JsonRef ref, f32 &out, JsonDecodeError &err) {
+    const Optional<f64> v = ref.try_f64();
+    if (!v) {
+        err.code = JsonErrorCode::ExpectedNumber;
+        err.offset = 0;
+        err.detail.assign("expected number");
+        return false;
+    }
+    if (!std::isfinite(*v) || !std::isfinite(static_cast<f32>(*v))) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = 0;
+        err.detail.assign("floating-point value out of range");
+        return false;
+    }
+    out = static_cast<f32>(*v);
+    return true;
+}
+
+inline bool decode_dom_f64(JsonRef ref, f64 &out, JsonDecodeError &err) {
+    const Optional<f64> v = ref.try_f64();
+    if (!v) {
+        err.code = JsonErrorCode::ExpectedNumber;
+        err.offset = 0;
+        err.detail.assign("expected number");
+        return false;
+    }
+    if (!std::isfinite(*v)) {
+        err.code = JsonErrorCode::NumberOutOfRange;
+        err.offset = 0;
+        err.detail.assign("non-finite floating-point value");
+        return false;
+    }
+    out = *v;
+    return true;
+}
+
+inline bool decode_dom_string(JsonRef ref, String &out, JsonDecodeError &err) {
+    const Optional<StrView> v = ref.try_str();
+    if (!v) {
+        err.code = JsonErrorCode::ExpectedString;
+        err.offset = 0;
+        err.detail.assign("expected string");
+        return false;
+    }
+    out.assign(*v);
+    return true;
+}
+
+template <class T, class ReadFn>
+inline bool decode_dom_opt(JsonRef ref, Optional<T> &opt, ReadFn &&read_elem) {
+    if (ref.is_missing() || ref.is_null()) {
+        opt.reset();
+        return true;
+    }
+    T v{};
+    if (!read_elem(v)) return false;
+    opt.emplace(base::move(v));
+    return true;
+}
+
+template <class T, class ReadFn>
+inline bool decode_dom_vec(JsonRef ref, Vec<T> &vec, JsonDecodeError &err, ReadFn &&read_elem) {
+    if (!ref.is_array()) {
+        err.code = JsonErrorCode::ExpectedArray;
+        err.offset = 0;
+        err.detail.assign("expected array");
+        return false;
+    }
+    vec.clear();
+    const Span<const Json> elems = ref.elements();
+    vec.reserve(elems.size());
+    for (usize i = 0; i < elems.size(); ++i) {
+        T &elem = vec.emplace_back();
+        if (!read_elem(JsonRef(elems[i]), elem)) {
+            err.prepend_index(i);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
     unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
     switch (f.kind) {
-        case JsonFieldKind::Bool: {
-            if (const Optional<bool> v = ref.try_bool()) {
-                *reinterpret_cast<bool *>(member) = *v;
-                return true;
-            }
-            err.code = JsonErrorCode::ExpectedBool;
-            err.offset = 0;
-            err.detail.assign("expected boolean");
-            return false;
-        }
-        case JsonFieldKind::I32: {
-            if (const Optional<i32> v = ref.try_int<i32>()) {
-                *reinterpret_cast<i32 *>(member) = *v;
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::I64: {
-            if (const Optional<i64> v = ref.try_int<i64>()) {
-                *reinterpret_cast<i64 *>(member) = *v;
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::U32: {
-            if (const Optional<u32> v = ref.try_int<u32>()) {
-                *reinterpret_cast<u32 *>(member) = *v;
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::U64: {
-            if (const Optional<u64> v = ref.try_int<u64>()) {
-                *reinterpret_cast<u64 *>(member) = *v;
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::F32: {
-            const Optional<f64> v = ref.try_f64();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedNumber;
-                err.offset = 0;
-                err.detail.assign("expected number");
-                return false;
-            }
-            if (!std::isfinite(*v) || !std::isfinite(static_cast<f32>(*v))) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = 0;
-                err.detail.assign("floating-point value out of range");
-                return false;
-            }
-            *reinterpret_cast<f32 *>(member) = static_cast<f32>(*v);
-            return true;
-        }
-        case JsonFieldKind::F64: {
-            const Optional<f64> v = ref.try_f64();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedNumber;
-                err.offset = 0;
-                err.detail.assign("expected number");
-                return false;
-            }
-            if (!std::isfinite(*v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = 0;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            *reinterpret_cast<f64 *>(member) = *v;
-            return true;
-        }
-        case JsonFieldKind::BaseString: {
-            const Optional<StrView> v = ref.try_str();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedString;
-                err.offset = 0;
-                err.detail.assign("expected string");
-                return false;
-            }
-            reinterpret_cast<String *>(member)->assign(*v);
-            return true;
-        }
-        case JsonFieldKind::OptBool: {
-            auto &opt = *reinterpret_cast<Optional<bool> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            if (const Optional<bool> v = ref.try_bool()) {
-                opt.emplace(*v);
-                return true;
-            }
-            err.code = JsonErrorCode::ExpectedBool;
-            err.offset = 0;
-            err.detail.assign("expected boolean");
-            return false;
-        }
-        case JsonFieldKind::OptI32: {
-            auto &opt = *reinterpret_cast<Optional<i32> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            if (const Optional<i32> v = ref.try_int<i32>()) {
-                opt.emplace(*v);
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::OptI64: {
-            auto &opt = *reinterpret_cast<Optional<i64> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            if (const Optional<i64> v = ref.try_int<i64>()) {
-                opt.emplace(*v);
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::OptU32: {
-            auto &opt = *reinterpret_cast<Optional<u32> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            if (const Optional<u32> v = ref.try_int<u32>()) {
-                opt.emplace(*v);
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::OptU64: {
-            auto &opt = *reinterpret_cast<Optional<u64> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            if (const Optional<u64> v = ref.try_int<u64>()) {
-                opt.emplace(*v);
-                return true;
-            }
-            err.code = (ref.is_int() || ref.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-            err.offset = 0;
-            err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-            return false;
-        }
-        case JsonFieldKind::OptF32: {
-            auto &opt = *reinterpret_cast<Optional<f32> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            const Optional<f64> v = ref.try_f64();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedNumber;
-                err.offset = 0;
-                err.detail.assign("expected number");
-                return false;
-            }
-            if (!std::isfinite(*v) || !std::isfinite(static_cast<f32>(*v))) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = 0;
-                err.detail.assign("floating-point value out of range");
-                return false;
-            }
-            opt.emplace(static_cast<f32>(*v));
-            return true;
-        }
-        case JsonFieldKind::OptF64: {
-            auto &opt = *reinterpret_cast<Optional<f64> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            const Optional<f64> v = ref.try_f64();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedNumber;
-                err.offset = 0;
-                err.detail.assign("expected number");
-                return false;
-            }
-            if (!std::isfinite(*v)) {
-                err.code = JsonErrorCode::NumberOutOfRange;
-                err.offset = 0;
-                err.detail.assign("non-finite floating-point value");
-                return false;
-            }
-            opt.emplace(*v);
-            return true;
-        }
-        case JsonFieldKind::OptBaseString: {
-            auto &opt = *reinterpret_cast<Optional<String> *>(member);
-            if (ref.is_missing() || ref.is_null()) {
-                opt.reset();
-                return true;
-            }
-            const Optional<StrView> v = ref.try_str();
-            if (!v) {
-                err.code = JsonErrorCode::ExpectedString;
-                err.offset = 0;
-                err.detail.assign("expected string");
-                return false;
-            }
-            opt.emplace(*v);
-            return true;
-        }
-        case JsonFieldKind::VecI32: {
-            if (!ref.is_array()) {
-                err.code = JsonErrorCode::ExpectedArray;
-                err.offset = 0;
-                err.detail.assign("expected array");
-                return false;
-            }
-            auto &vec = *reinterpret_cast<Vec<i32> *>(member);
-            vec.clear();
-            const Span<const Json> elems = ref.elements();
-            vec.reserve(elems.size());
-            for (usize i = 0; i < elems.size(); ++i) {
-                const JsonRef er(elems[i]);
-                if (const Optional<i32> v = er.try_int<i32>()) {
-                    vec.push_back(*v);
-                } else {
-                    err.code = (er.is_int() || er.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-                    err.offset = 0;
-                    err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-                    err.prepend_index(i);
-                    return false;
-                }
-            }
-            return true;
-        }
-        case JsonFieldKind::VecI64: {
-            if (!ref.is_array()) {
-                err.code = JsonErrorCode::ExpectedArray;
-                err.offset = 0;
-                err.detail.assign("expected array");
-                return false;
-            }
-            auto &vec = *reinterpret_cast<Vec<i64> *>(member);
-            vec.clear();
-            const Span<const Json> elems = ref.elements();
-            vec.reserve(elems.size());
-            for (usize i = 0; i < elems.size(); ++i) {
-                const JsonRef er(elems[i]);
-                if (const Optional<i64> v = er.try_int<i64>()) {
-                    vec.push_back(*v);
-                } else {
-                    err.code = (er.is_int() || er.is_uint()) ? JsonErrorCode::NumberOutOfRange : JsonErrorCode::ExpectedInt;
-                    err.offset = 0;
-                    err.detail.assign(err.code == JsonErrorCode::NumberOutOfRange ? "integer out of range" : "expected integer");
-                    err.prepend_index(i);
-                    return false;
-                }
-            }
-            return true;
-        }
-        case JsonFieldKind::VecF64: {
-            if (!ref.is_array()) {
-                err.code = JsonErrorCode::ExpectedArray;
-                err.offset = 0;
-                err.detail.assign("expected array");
-                return false;
-            }
-            auto &vec = *reinterpret_cast<Vec<f64> *>(member);
-            vec.clear();
-            const Span<const Json> elems = ref.elements();
-            vec.reserve(elems.size());
-            for (usize i = 0; i < elems.size(); ++i) {
-                const JsonRef er(elems[i]);
-                const Optional<f64> v = er.try_f64();
-                if (!v) {
-                    err.code = JsonErrorCode::ExpectedNumber;
-                    err.offset = 0;
-                    err.detail.assign("expected number");
-                    err.prepend_index(i);
-                    return false;
-                }
-                if (!std::isfinite(*v)) {
-                    err.code = JsonErrorCode::NumberOutOfRange;
-                    err.offset = 0;
-                    err.detail.assign("non-finite floating-point value");
-                    err.prepend_index(i);
-                    return false;
-                }
-                vec.push_back(*v);
-            }
-            return true;
-        }
-        case JsonFieldKind::VecBaseString: {
-            if (!ref.is_array()) {
-                err.code = JsonErrorCode::ExpectedArray;
-                err.offset = 0;
-                err.detail.assign("expected array");
-                return false;
-            }
-            auto &vec = *reinterpret_cast<Vec<String> *>(member);
-            vec.clear();
-            const Span<const Json> elems = ref.elements();
-            vec.reserve(elems.size());
-            for (usize i = 0; i < elems.size(); ++i) {
-                const Optional<StrView> v = JsonRef(elems[i]).try_str();
-                if (!v) {
-                    err.code = JsonErrorCode::ExpectedString;
-                    err.offset = 0;
-                    err.detail.assign("expected string");
-                    err.prepend_index(i);
-                    return false;
-                }
-                vec.emplace_back(*v);
-            }
-            return true;
-        }
-        case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_dom_impl(ref, *f.sub_desc, member, err);
+        case JsonFieldKind::Bool: return decode_dom_bool(ref, *reinterpret_cast<bool *>(member), err);
+        case JsonFieldKind::I32: return decode_dom_int(ref, *reinterpret_cast<i32 *>(member), err);
+        case JsonFieldKind::I64: return decode_dom_int(ref, *reinterpret_cast<i64 *>(member), err);
+        case JsonFieldKind::U32: return decode_dom_int(ref, *reinterpret_cast<u32 *>(member), err);
+        case JsonFieldKind::U64: return decode_dom_int(ref, *reinterpret_cast<u64 *>(member), err);
+        case JsonFieldKind::F32: return decode_dom_f32(ref, *reinterpret_cast<f32 *>(member), err);
+        case JsonFieldKind::F64: return decode_dom_f64(ref, *reinterpret_cast<f64 *>(member), err);
+        case JsonFieldKind::BaseString: return decode_dom_string(ref, *reinterpret_cast<String *>(member), err);
+        case JsonFieldKind::OptBool:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<bool> *>(member), [&](bool &v) { return decode_dom_bool(ref, v, err); });
+        case JsonFieldKind::OptI32:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<i32> *>(member), [&](i32 &v) { return decode_dom_int(ref, v, err); });
+        case JsonFieldKind::OptI64:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<i64> *>(member), [&](i64 &v) { return decode_dom_int(ref, v, err); });
+        case JsonFieldKind::OptU32:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<u32> *>(member), [&](u32 &v) { return decode_dom_int(ref, v, err); });
+        case JsonFieldKind::OptU64:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<u64> *>(member), [&](u64 &v) { return decode_dom_int(ref, v, err); });
+        case JsonFieldKind::OptF32:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<f32> *>(member), [&](f32 &v) { return decode_dom_f32(ref, v, err); });
+        case JsonFieldKind::OptF64:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<f64> *>(member), [&](f64 &v) { return decode_dom_f64(ref, v, err); });
+        case JsonFieldKind::OptBaseString:
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<String> *>(member),
+                                  [&](String &v) { return decode_dom_string(ref, v, err); });
+        case JsonFieldKind::VecI32:
+            return decode_dom_vec(ref, *reinterpret_cast<Vec<i32> *>(member), err,
+                                  [&](JsonRef er, i32 &v) { return decode_dom_int(er, v, err); });
+        case JsonFieldKind::VecI64:
+            return decode_dom_vec(ref, *reinterpret_cast<Vec<i64> *>(member), err,
+                                  [&](JsonRef er, i64 &v) { return decode_dom_int(er, v, err); });
+        case JsonFieldKind::VecF64:
+            return decode_dom_vec(ref, *reinterpret_cast<Vec<f64> *>(member), err,
+                                  [&](JsonRef er, f64 &v) { return decode_dom_f64(er, v, err); });
+        case JsonFieldKind::VecBaseString:
+            return decode_dom_vec(ref, *reinterpret_cast<Vec<String> *>(member), err,
+                                  [&](JsonRef er, String &v) { return decode_dom_string(er, v, err); });
+        case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_dom_impl(ref, *f.sub.ptr, member, err);
         case JsonFieldKind::OptNestedObject: {
             if (ref.is_missing() || ref.is_null()) {
                 f.mutate_fn(member, true);
                 return true;
             }
             void *inner = f.mutate_fn(member, false);
-            if (!JsonFastAccess::decode_object_dom_impl(ref, *f.sub_desc, inner, err)) {
+            if (!JsonFastAccess::decode_object_dom_impl(ref, *f.sub.ptr, inner, err)) {
                 f.mutate_fn(member, true);
                 return false;
             }
@@ -4484,7 +4139,7 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
                 return false;
             }
             f.mutate_fn(member, true);
-            const JsonObjectDesc &elem_desc = *f.sub_desc_fn();
+            const JsonObjectDesc &elem_desc = *f.sub.fn();
             const Span<const Json> elems = ref.elements();
             for (usize i = 0; i < elems.size(); ++i) {
                 void *elem = f.mutate_fn(member, false);
@@ -4502,41 +4157,100 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
 
 } // namespace
 
-bool JsonFastAccess::decode_object_text_wide(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start) {
+template <bool Wide>
+bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start) {
+    const char *const p = r.input_.data();
+    const usize input_n = r.input_.size();
     const JsonFieldDesc *const fields = desc.fields.data();
     const usize n = desc.fields.size();
+
+    u64 seen_inline = 0;
     SmallVec<u64, 4> seen_words;
-    seen_words.resize((n + 63) / 64, 0);
-    auto is_seen = [&](usize idx) noexcept -> bool { return (seen_words[idx >> 6] & (u64{1} << (idx & 63))) != 0; };
-    auto mark_seen = [&](usize idx) noexcept { seen_words[idx >> 6] |= (u64{1} << (idx & 63)); };
+    if constexpr (Wide) {
+        seen_words.resize((n + 63) / 64, 0);
+    }
+    auto is_seen = [&](usize idx) noexcept -> bool {
+        if constexpr (!Wide) {
+            return (seen_inline & (u64{1} << idx)) != 0;
+        } else {
+            return (seen_words[idx >> 6] & (u64{1} << (idx & 63))) != 0;
+        }
+    };
+    auto mark_seen = [&](usize idx) noexcept {
+        if constexpr (!Wide) {
+            seen_inline |= (u64{1} << idx);
+        } else {
+            seen_words[idx >> 6] |= (u64{1} << (idx & 63));
+        }
+    };
 
     usize hint = 0;
-    String scratch_key;
     bool first = true;
-    usize key_start = 0;
-    StrView key_view{};
 
-    while (next_object_key_view(r, first, key_view, scratch_key, key_start)) {
-        const usize found = find_field_with_hint(desc.fields, key_view, hint);
-        if (found == n) {
-            if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, key_view)) {
-                if (!r.skip_value()) {
-                    populate_from_reader(r, err);
-                    err.prepend_field(key_view);
-                    return false;
-                }
-                continue;
+    for (;;) {
+        usize found = n;
+        usize key_start = 0;
+
+        if constexpr (!Wide) {
+            if (r.pos_ < input_n && static_cast<u8>(p[r.pos_]) <= 0x20u) [[unlikely]] {
+                r.skip_ws();
             }
-            err.code = JsonErrorCode::UnknownKey;
-            err.offset = key_start;
-            err.detail.assign("unknown key");
-            err.prepend_field(key_view);
-            return false;
+            if (r.pos_ < input_n && p[r.pos_] == '}') {
+                ++r.pos_;
+                if (r.depth_ > 0) --r.depth_;
+                break;
+            }
+            // Speculative in-order wire-key match (also peeks past up to 3 omitted optional/defaultable fields).
+            if (hint < n) {
+                usize probe = hint;
+                for (usize tries = 0; tries < 4 && probe < n; ++tries, ++probe) {
+                    const JsonFieldDesc &cand = fields[probe];
+                    if ((cand.flags & kFieldSkip) != 0) continue;
+                    if ((cand.flags & kFieldSimpleKey) != 0) {
+                        const usize skip_comma = first ? 1u : 0u;
+                        const char *const lit = cand.wire_key.data() + skip_comma;
+                        const usize lit_len = cand.wire_key.size() - skip_comma;
+                        const usize name_off = first ? 1u : 2u;
+                        if (r.pos_ + lit_len <= input_n && p[r.pos_ + name_off] == lit[name_off] &&
+                            __builtin_memcmp(p + r.pos_, lit, lit_len) == 0) {
+                            key_start = r.pos_ + name_off;
+                            r.pos_ += lit_len;
+                            first = false;
+                            found = probe;
+                            hint = probe + 1;
+                            break;
+                        }
+                    }
+                    if ((cand.flags & (kFieldOptional | kFieldNullable | kFieldDefaultable)) == 0) break;
+                }
+            }
+        }
+
+        if (found == n) [[unlikely]] {
+            String scratch_key;
+            StrView key_view{};
+            if (!next_object_key_view(r, first, key_view, scratch_key, key_start)) break;
+            found = find_field_with_hint(desc.fields, key_view, hint);
+            if (found == n) {
+                if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, key_view)) {
+                    if (!r.skip_value()) {
+                        populate_from_reader(r, err);
+                        err.prepend_field(key_view);
+                        return false;
+                    }
+                    continue;
+                }
+                err.code = JsonErrorCode::UnknownKey;
+                err.offset = key_start;
+                err.detail.assign("unknown key");
+                err.prepend_field(key_view);
+                return false;
+            }
         }
 
         const JsonFieldDesc &f = fields[found];
         const bool was_seen = is_seen(found);
-        if (was_seen && !desc.allow_duplicate) {
+        if (was_seen && !desc.allow_duplicate) [[unlikely]] {
             err.code = JsonErrorCode::DuplicateKey;
             err.offset = key_start;
             err.detail.assign("duplicate key");
@@ -4545,11 +4259,12 @@ bool JsonFastAccess::decode_object_text_wide(JsonReader &r, const JsonObjectDesc
         }
         mark_seen(found);
 
-        if ((f.flags & kFieldConstTag) != 0) {
+        if ((f.flags & kFieldConstTag) != 0) [[unlikely]] {
             skip_ws_fast(r);
             const usize val_start = r.pos_;
+            String scratch_val;
             StrView actual_view{};
-            if (!read_string_view(r, actual_view, scratch_key)) {
+            if (!read_string_view(r, actual_view, scratch_val)) {
                 populate_from_reader(r, err);
                 err.prepend_field(f.name);
                 return false;
@@ -4564,29 +4279,54 @@ bool JsonFastAccess::decode_object_text_wide(JsonReader &r, const JsonObjectDesc
             continue;
         }
 
-        const bool ok = (f.direct_decode && (f.kind != JsonFieldKind::NestedObject || !was_seen)) ?
+        const bool ok = (f.kind != JsonFieldKind::Custom && (f.kind != JsonFieldKind::NestedObject || !was_seen)) ?
                             decode_direct_text_field(r, f, obj, err) :
                             f.read_text(r, obj, err);
-        if (!ok) {
+        if (!ok) [[unlikely]] {
             if (!err) populate_from_reader(r, err);
             err.prepend_field(f.name);
             return false;
         }
     }
 
-    if (r.has_error()) {
+    if (r.has_error()) [[unlikely]] {
         populate_from_reader(r, err);
         return false;
     }
 
-    for (usize i = 0; i < n; ++i) {
-        const JsonFieldDesc &f = fields[i];
-        if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
-            err.code = JsonErrorCode::MissingKey;
-            err.offset = obj_start;
-            err.detail.assign("missing required key");
-            err.prepend_field(f.name);
-            return false;
+    if constexpr (!Wide) {
+        if (desc.has_required_mask) {
+            const u64 missing = desc.required_mask & ~seen_inline;
+            if (missing != 0) [[unlikely]] {
+                const usize idx = static_cast<usize>(__builtin_ctzll(missing));
+                err.code = JsonErrorCode::MissingKey;
+                err.offset = obj_start;
+                err.detail.assign("missing required key");
+                err.prepend_field(fields[idx].name);
+                return false;
+            }
+        } else {
+            for (usize i = 0; i < n; ++i) {
+                const JsonFieldDesc &f = fields[i];
+                if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+                    err.code = JsonErrorCode::MissingKey;
+                    err.offset = obj_start;
+                    err.detail.assign("missing required key");
+                    err.prepend_field(f.name);
+                    return false;
+                }
+            }
+        }
+    } else {
+        for (usize i = 0; i < n; ++i) {
+            const JsonFieldDesc &f = fields[i];
+            if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+                err.code = JsonErrorCode::MissingKey;
+                err.offset = obj_start;
+                err.detail.assign("missing required key");
+                err.prepend_field(f.name);
+                return false;
+            }
         }
     }
 
@@ -4623,158 +4363,10 @@ bool JsonFastAccess::decode_object_text_impl(JsonReader &r, const JsonObjectDesc
         ++r.pos_;
     }
 
-    const JsonFieldDesc *const fields = desc.fields.data();
-    const usize n = desc.fields.size();
-    if (n > 64) [[unlikely]] {
-        return decode_object_text_wide(r, desc, obj, err, obj_start);
+    if (desc.fields.size() > 64) [[unlikely]] {
+        return decode_object_text_body<true>(r, desc, obj, err, obj_start);
     }
-
-    u64 seen_inline = 0;
-    usize hint = 0;
-    bool first = true;
-
-    for (;;) {
-        if (r.pos_ < input_n && static_cast<u8>(p[r.pos_]) <= 0x20u) [[unlikely]] {
-            r.skip_ws();
-        }
-        if (r.pos_ < input_n && p[r.pos_] == '}') {
-            ++r.pos_;
-            if (r.depth_ > 0) --r.depth_;
-            break;
-        }
-
-        usize found = n;
-        usize key_start = 0;
-
-        // Speculative in-order wire-key match (also peeks past up to 3 omitted optional/defaultable fields).
-        if (hint < n) {
-            usize probe = hint;
-            for (usize tries = 0; tries < 4 && probe < n; ++tries, ++probe) {
-                const JsonFieldDesc &cand = fields[probe];
-                if ((cand.flags & kFieldSkip) != 0) continue;
-                if ((cand.flags & kFieldSimpleKey) != 0) {
-                    const usize skip_comma = first ? 1u : 0u;
-                    const char *const lit = cand.wire_key.data() + skip_comma;
-                    const usize lit_len = cand.wire_key.size() - skip_comma;
-                    const usize name_off = first ? 1u : 2u;
-                    if (r.pos_ + lit_len <= input_n && p[r.pos_ + name_off] == lit[name_off] &&
-                        __builtin_memcmp(p + r.pos_, lit, lit_len) == 0) {
-                        key_start = r.pos_ + name_off;
-                        r.pos_ += lit_len;
-                        first = false;
-                        found = probe;
-                        hint = probe + 1;
-                        break;
-                    }
-                }
-                if ((cand.flags & (kFieldOptional | kFieldNullable | kFieldDefaultable)) == 0) break;
-            }
-        }
-
-        if (found == n) [[unlikely]] {
-            String scratch_key;
-            StrView key_view{};
-            if (!next_object_key_view(r, first, key_view, scratch_key, key_start)) break;
-            found = find_field_with_hint(desc.fields, key_view, hint);
-            if (found == n) {
-                if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, key_view)) {
-                    if (!r.skip_value()) {
-                        populate_from_reader(r, err);
-                        err.prepend_field(key_view);
-                        return false;
-                    }
-                    continue;
-                }
-                err.code = JsonErrorCode::UnknownKey;
-                err.offset = key_start;
-                err.detail.assign("unknown key");
-                err.prepend_field(key_view);
-                return false;
-            }
-        }
-
-        const JsonFieldDesc &f = fields[found];
-        const u64 bit = u64{1} << found;
-        const bool was_seen = (seen_inline & bit) != 0;
-        if (was_seen && !desc.allow_duplicate) [[unlikely]] {
-            err.code = JsonErrorCode::DuplicateKey;
-            err.offset = key_start;
-            err.detail.assign("duplicate key");
-            err.prepend_field(f.name);
-            return false;
-        }
-        seen_inline |= bit;
-
-        if ((f.flags & kFieldConstTag) != 0) [[unlikely]] {
-            skip_ws_fast(r);
-            const usize val_start = r.pos_;
-            String scratch_val;
-            StrView actual_view{};
-            if (!read_string_view(r, actual_view, scratch_val)) {
-                populate_from_reader(r, err);
-                err.prepend_field(f.name);
-                return false;
-            }
-            if (actual_view != f.const_value) {
-                err.code = JsonErrorCode::ConstraintViolated;
-                err.offset = val_start;
-                err.detail.assign("constant tag mismatch");
-                err.prepend_field(f.name);
-                return false;
-            }
-            continue;
-        }
-
-        const bool ok = (f.direct_decode && (f.kind != JsonFieldKind::NestedObject || !was_seen)) ?
-                            decode_direct_text_field(r, f, obj, err) :
-                            f.read_text(r, obj, err);
-        if (!ok) [[unlikely]] {
-            if (!err) populate_from_reader(r, err);
-            err.prepend_field(f.name);
-            return false;
-        }
-    }
-
-    if (r.has_error()) [[unlikely]] {
-        populate_from_reader(r, err);
-        return false;
-    }
-
-    if (desc.has_required_mask) {
-        const u64 missing = desc.required_mask & ~seen_inline;
-        if (missing != 0) [[unlikely]] {
-            const usize idx = static_cast<usize>(__builtin_ctzll(missing));
-            err.code = JsonErrorCode::MissingKey;
-            err.offset = obj_start;
-            err.detail.assign("missing required key");
-            err.prepend_field(fields[idx].name);
-            return false;
-        }
-    } else {
-        for (usize i = 0; i < n; ++i) {
-            const JsonFieldDesc &f = fields[i];
-            if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && (seen_inline & (u64{1} << i)) == 0) {
-                err.code = JsonErrorCode::MissingKey;
-                err.offset = obj_start;
-                err.detail.assign("missing required key");
-                err.prepend_field(f.name);
-                return false;
-            }
-        }
-    }
-
-    if (desc.validate && !desc.validate(obj, err)) {
-        if (!err) {
-            err.code = JsonErrorCode::ConstraintViolated;
-            err.offset = obj_start;
-            err.detail.assign("validation failed");
-        } else if (err.offset == 0) {
-            err.offset = obj_start;
-        }
-        return false;
-    }
-
-    return true;
+    return decode_object_text_body<false>(r, desc, obj, err, obj_start);
 }
 
 bool JsonFastAccess::decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err) {
@@ -4849,7 +4441,7 @@ bool JsonFastAccess::decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &d
         }
 
         bool ok = false;
-        if (f.direct_decode && (f.kind != JsonFieldKind::NestedObject || !was_seen)) {
+        if (f.kind != JsonFieldKind::Custom && (f.kind != JsonFieldKind::NestedObject || !was_seen)) {
             ok = decode_direct_dom_field(JsonRef(v), f, obj, err);
         } else {
             ok = f.read_dom(JsonRef(v), obj, err);
@@ -4900,34 +4492,108 @@ bool JsonFastAccess::decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &d
     return true;
 }
 
-void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
-    put_char(w, '{');
+template <bool Compact>
+void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
+    if constexpr (Compact) {
+        put_char(w, '{');
+    } else {
+        w.begin_object();
+    }
     const JsonFieldDesc *const fields = desc.fields.data();
     const usize n = desc.fields.size();
     const unsigned char *const base_p = static_cast<const unsigned char *>(obj);
     bool has_any = false;
 
     auto emit_key = [&](const JsonFieldDesc &f) {
-        if ((f.flags & kFieldSimpleKey) != 0) [[likely]] {
-            const char *src = f.wire_key.data() + (has_any ? 0 : 1);
-            const usize len = f.wire_key.size() - (has_any ? 0 : 1);
-            ensure_space(w, len + 32);
-            __builtin_memcpy(w.cur_pos_, src, len);
-            w.cur_pos_ += len;
+        if constexpr (Compact) {
+            if ((f.flags & kFieldSimpleKey) != 0) [[likely]] {
+                const char *src = f.wire_key.data() + (has_any ? 0 : 1);
+                const usize len = f.wire_key.size() - (has_any ? 0 : 1);
+                ensure_space(w, len + 32);
+                __builtin_memcpy(w.cur_.pos, src, len);
+                w.cur_.pos += len;
+            } else {
+                if (has_any) put_char(w, ',');
+                write_escaped_string_cur(w, f.name);
+                put_char(w, ':');
+            }
+            has_any = true;
         } else {
-            if (has_any) put_char(w, ',');
-            write_escaped_string_cur(w, f.name);
-            put_char(w, ':');
+            w.key(f.name);
         }
-        has_any = true;
     };
 
     auto emit_null_if_configured = [&](const JsonFieldDesc &f) {
         if ((f.flags & kFieldOptional) != 0 && (f.flags & kFieldEmitNull) != 0) {
             emit_key(f);
-            ensure_space(w, 4);
-            __builtin_memcpy(w.cur_pos_, "null", 4);
-            w.cur_pos_ += 4;
+            if constexpr (Compact) {
+                ensure_space(w, 4);
+                __builtin_memcpy(w.cur_.pos, "null", 4);
+                w.cur_.pos += 4;
+            } else {
+                w.write_null();
+            }
+        }
+    };
+
+    auto emit_bool = [&](bool v) {
+        if constexpr (Compact) {
+            write_bool_cur(w, v);
+        } else {
+            w.write_bool(v);
+        }
+    };
+    auto emit_i64 = [&](i64 v) {
+        if constexpr (Compact) {
+            write_i64_cur(w, v);
+        } else {
+            w.write_i64(v);
+        }
+    };
+    auto emit_u64 = [&](u64 v) {
+        if constexpr (Compact) {
+            write_u64_cur(w, v);
+        } else {
+            w.write_u64(v);
+        }
+    };
+    auto emit_f64 = [&](f64 v) {
+        if constexpr (Compact) {
+            write_f64_cur(w, v);
+        } else {
+            w.write_f64(v);
+        }
+    };
+    auto emit_str = [&](StrView sv) {
+        if constexpr (Compact) {
+            write_escaped_string_cur(w, sv);
+        } else {
+            w.write_string(sv);
+        }
+    };
+
+    auto emit_opt = [&]<class T, class EmitVal>(const JsonFieldDesc &f, const Optional<T> &opt, EmitVal &&emit_val) {
+        if (!opt.has_value()) {
+            emit_null_if_configured(f);
+            return;
+        }
+        emit_key(f);
+        emit_val(*opt);
+    };
+
+    auto emit_vec = [&]<class T, class EmitElem>(const JsonFieldDesc &f, const Vec<T> &vec, EmitElem &&emit_elem) {
+        emit_key(f);
+        if constexpr (Compact) {
+            put_char(w, '[');
+            for (usize i = 0; i < vec.size(); ++i) {
+                if (i != 0) put_char(w, ',');
+                emit_elem(vec[i]);
+            }
+            put_char(w, ']');
+        } else {
+            w.begin_array();
+            for (const T &elem : vec) emit_elem(elem);
+            w.end_array();
         }
     };
 
@@ -4935,134 +4601,62 @@ void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &
         if ((f.flags & kFieldSkip) != 0) return;
         if ((f.flags & kFieldConstTag) != 0) {
             emit_key(f);
-            write_escaped_string_cur(w, f.const_value);
+            emit_str(f.const_value);
             return;
         }
         const unsigned char *member = base_p + f.offset;
         switch (f.kind) {
             case JsonFieldKind::Bool:
                 emit_key(f);
-                write_bool_cur(w, *reinterpret_cast<const bool *>(member));
+                emit_bool(*reinterpret_cast<const bool *>(member));
                 return;
             case JsonFieldKind::I32:
                 emit_key(f);
-                ensure_space(w, 16);
-                w.cur_pos_ = write_i64_to(w.cur_pos_, static_cast<i64>(*reinterpret_cast<const i32 *>(member)));
+                emit_i64(static_cast<i64>(*reinterpret_cast<const i32 *>(member)));
                 return;
             case JsonFieldKind::I64:
                 emit_key(f);
-                ensure_space(w, 24);
-                w.cur_pos_ = write_i64_to(w.cur_pos_, *reinterpret_cast<const i64 *>(member));
+                emit_i64(*reinterpret_cast<const i64 *>(member));
                 return;
             case JsonFieldKind::U32:
                 emit_key(f);
-                ensure_space(w, 16);
-                w.cur_pos_ = write_u64_to(w.cur_pos_, static_cast<u64>(*reinterpret_cast<const u32 *>(member)));
+                emit_u64(static_cast<u64>(*reinterpret_cast<const u32 *>(member)));
                 return;
             case JsonFieldKind::U64:
                 emit_key(f);
-                ensure_space(w, 24);
-                w.cur_pos_ = write_u64_to(w.cur_pos_, *reinterpret_cast<const u64 *>(member));
+                emit_u64(*reinterpret_cast<const u64 *>(member));
                 return;
             case JsonFieldKind::F32:
                 emit_key(f);
-                write_f64_cur(w, static_cast<f64>(*reinterpret_cast<const f32 *>(member)));
+                emit_f64(static_cast<f64>(*reinterpret_cast<const f32 *>(member)));
                 return;
             case JsonFieldKind::F64:
                 emit_key(f);
-                write_f64_cur(w, *reinterpret_cast<const f64 *>(member));
+                emit_f64(*reinterpret_cast<const f64 *>(member));
                 return;
             case JsonFieldKind::BaseString:
                 emit_key(f);
-                write_escaped_string_cur(w, reinterpret_cast<const String *>(member)->view());
+                emit_str(reinterpret_cast<const String *>(member)->view());
                 return;
-            case JsonFieldKind::OptBool: {
-                const auto &opt = *reinterpret_cast<const Optional<bool> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                write_bool_cur(w, *opt);
+            case JsonFieldKind::OptBool: emit_opt(f, *reinterpret_cast<const Optional<bool> *>(member), emit_bool); return;
+            case JsonFieldKind::OptI32:
+                emit_opt(f, *reinterpret_cast<const Optional<i32> *>(member), [&](i32 v) { emit_i64(static_cast<i64>(v)); });
                 return;
-            }
-            case JsonFieldKind::OptI32: {
-                const auto &opt = *reinterpret_cast<const Optional<i32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                ensure_space(w, 16);
-                w.cur_pos_ = write_i64_to(w.cur_pos_, static_cast<i64>(*opt));
+            case JsonFieldKind::OptI64: emit_opt(f, *reinterpret_cast<const Optional<i64> *>(member), emit_i64); return;
+            case JsonFieldKind::OptU32:
+                emit_opt(f, *reinterpret_cast<const Optional<u32> *>(member), [&](u32 v) { emit_u64(static_cast<u64>(v)); });
                 return;
-            }
-            case JsonFieldKind::OptI64: {
-                const auto &opt = *reinterpret_cast<const Optional<i64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                ensure_space(w, 24);
-                w.cur_pos_ = write_i64_to(w.cur_pos_, *opt);
+            case JsonFieldKind::OptU64: emit_opt(f, *reinterpret_cast<const Optional<u64> *>(member), emit_u64); return;
+            case JsonFieldKind::OptF32:
+                emit_opt(f, *reinterpret_cast<const Optional<f32> *>(member), [&](f32 v) { emit_f64(static_cast<f64>(v)); });
                 return;
-            }
-            case JsonFieldKind::OptU32: {
-                const auto &opt = *reinterpret_cast<const Optional<u32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                ensure_space(w, 16);
-                w.cur_pos_ = write_u64_to(w.cur_pos_, static_cast<u64>(*opt));
+            case JsonFieldKind::OptF64: emit_opt(f, *reinterpret_cast<const Optional<f64> *>(member), emit_f64); return;
+            case JsonFieldKind::OptBaseString:
+                emit_opt(f, *reinterpret_cast<const Optional<String> *>(member), [&](const String &s) { emit_str(s.view()); });
                 return;
-            }
-            case JsonFieldKind::OptU64: {
-                const auto &opt = *reinterpret_cast<const Optional<u64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                ensure_space(w, 24);
-                w.cur_pos_ = write_u64_to(w.cur_pos_, *opt);
-                return;
-            }
-            case JsonFieldKind::OptF32: {
-                const auto &opt = *reinterpret_cast<const Optional<f32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                write_f64_cur(w, static_cast<f64>(*opt));
-                return;
-            }
-            case JsonFieldKind::OptF64: {
-                const auto &opt = *reinterpret_cast<const Optional<f64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                write_f64_cur(w, *opt);
-                return;
-            }
-            case JsonFieldKind::OptBaseString: {
-                const auto &opt = *reinterpret_cast<const Optional<String> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                emit_key(f);
-                write_escaped_string_cur(w, opt->view());
-                return;
-            }
             case JsonFieldKind::NestedObject:
                 emit_key(f);
-                encode_object_compact(w, *f.sub_desc, member);
+                encode_object_impl<Compact>(w, *f.sub.ptr, member);
                 return;
             case JsonFieldKind::OptNestedObject: {
                 bool engaged = false;
@@ -5072,7 +4666,7 @@ void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &
                     return;
                 }
                 emit_key(f);
-                encode_object_compact(w, *f.sub_desc, member);
+                encode_object_impl<Compact>(w, *f.sub.ptr, member);
                 return;
             }
             case JsonFieldKind::VecNestedObject: {
@@ -5081,65 +4675,37 @@ void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &
                 __builtin_memcpy(&data_ptr, member, sizeof(const void *));
                 __builtin_memcpy(&count, member + sizeof(const void *), sizeof(usize));
                 emit_key(f);
-                put_char(w, '[');
+                if constexpr (Compact) {
+                    put_char(w, '[');
+                } else {
+                    w.begin_array();
+                }
                 if (count > 0) {
-                    const JsonObjectDesc &elem_desc = *f.sub_desc_fn();
+                    const JsonObjectDesc &elem_desc = *f.sub.fn();
                     const unsigned char *elem_p = static_cast<const unsigned char *>(data_ptr);
                     const usize stride = f.aux;
                     for (usize i = 0; i < count; ++i) {
-                        if (i != 0) put_char(w, ',');
-                        encode_object_compact(w, elem_desc, elem_p + i * stride);
+                        if constexpr (Compact) {
+                            if (i != 0) put_char(w, ',');
+                        }
+                        encode_object_impl<Compact>(w, elem_desc, elem_p + i * stride);
                     }
                 }
-                put_char(w, ']');
-                return;
-            }
-            case JsonFieldKind::VecI32: {
-                const auto &vec = *reinterpret_cast<const Vec<i32> *>(member);
-                emit_key(f);
-                put_char(w, '[');
-                for (usize i = 0; i < vec.size(); ++i) {
-                    ensure_space(w, 16);
-                    if (i != 0) *w.cur_pos_++ = ',';
-                    w.cur_pos_ = write_i64_to(w.cur_pos_, static_cast<i64>(vec[i]));
+                if constexpr (Compact) {
+                    put_char(w, ']');
+                } else {
+                    w.end_array();
                 }
-                put_char(w, ']');
                 return;
             }
-            case JsonFieldKind::VecI64: {
-                const auto &vec = *reinterpret_cast<const Vec<i64> *>(member);
-                emit_key(f);
-                put_char(w, '[');
-                for (usize i = 0; i < vec.size(); ++i) {
-                    ensure_space(w, 24);
-                    if (i != 0) *w.cur_pos_++ = ',';
-                    w.cur_pos_ = write_i64_to(w.cur_pos_, vec[i]);
-                }
-                put_char(w, ']');
+            case JsonFieldKind::VecI32:
+                emit_vec(f, *reinterpret_cast<const Vec<i32> *>(member), [&](i32 v) { emit_i64(static_cast<i64>(v)); });
                 return;
-            }
-            case JsonFieldKind::VecF64: {
-                const auto &vec = *reinterpret_cast<const Vec<f64> *>(member);
-                emit_key(f);
-                put_char(w, '[');
-                for (usize i = 0; i < vec.size(); ++i) {
-                    if (i != 0) put_char(w, ',');
-                    write_f64_cur(w, vec[i]);
-                }
-                put_char(w, ']');
+            case JsonFieldKind::VecI64: emit_vec(f, *reinterpret_cast<const Vec<i64> *>(member), emit_i64); return;
+            case JsonFieldKind::VecF64: emit_vec(f, *reinterpret_cast<const Vec<f64> *>(member), emit_f64); return;
+            case JsonFieldKind::VecBaseString:
+                emit_vec(f, *reinterpret_cast<const Vec<String> *>(member), [&](const String &s) { emit_str(s.view()); });
                 return;
-            }
-            case JsonFieldKind::VecBaseString: {
-                const auto &vec = *reinterpret_cast<const Vec<String> *>(member);
-                emit_key(f);
-                put_char(w, '[');
-                for (usize i = 0; i < vec.size(); ++i) {
-                    if (i != 0) put_char(w, ',');
-                    write_escaped_string_cur(w, vec[i].view());
-                }
-                put_char(w, ']');
-                return;
-            }
             case JsonFieldKind::Custom: {
                 if ((f.flags & (kFieldOptional | kFieldNullable)) != 0) {
                     if (f.is_present && !f.is_present(obj)) {
@@ -5148,14 +4714,19 @@ void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &
                     }
                 }
                 emit_key(f);
-                w.stack_.push_back(0x03u);
-                w.after_key_ = true;
-                const bool detach_for_custom = (w.out_ != &w.owned_);
-                if (detach_for_custom) detach(w);
-                f.write(w, obj);
-                if (detach_for_custom && !w.cur_pos_) w.attach_cursor();
-                w.after_key_ = false;
-                w.stack_.pop_back();
+                if constexpr (Compact) {
+                    w.stack_.push_back(0x03u);
+                    w.after_key_ = true;
+                    auto stack_guard = base::make_defer([&]() noexcept {
+                        w.after_key_ = false;
+                        w.stack_.pop_back();
+                    });
+                    SuspendSession susp(w);
+                    f.write(w, obj);
+                } else {
+                    SuspendSession susp(w);
+                    f.write(w, obj);
+                }
                 return;
             }
         }
@@ -5173,247 +4744,20 @@ void JsonFastAccess::encode_object_compact(JsonWriter &w, const JsonObjectDesc &
     } else {
         for (usize i = 0; i < n; ++i) emit_field(fields[i]);
     }
-    put_char(w, '}');
-}
-
-void JsonFastAccess::encode_object_general(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
-    w.begin_object();
-    const JsonFieldDesc *const fields = desc.fields.data();
-    const usize n = desc.fields.size();
-    const unsigned char *const base_p = static_cast<const unsigned char *>(obj);
-
-    auto emit_null_if_configured = [&](const JsonFieldDesc &f) {
-        if ((f.flags & kFieldOptional) != 0 && (f.flags & kFieldEmitNull) != 0) {
-            w.key(f.name);
-            w.write_null();
-        }
-    };
-
-    auto emit_field = [&](const JsonFieldDesc &f) {
-        if ((f.flags & kFieldSkip) != 0) return;
-        if ((f.flags & kFieldConstTag) != 0) {
-            w.key(f.name);
-            w.write_string(f.const_value);
-            return;
-        }
-        const unsigned char *member = base_p + f.offset;
-        switch (f.kind) {
-            case JsonFieldKind::Bool:
-                w.key(f.name);
-                w.write_bool(*reinterpret_cast<const bool *>(member));
-                return;
-            case JsonFieldKind::I32:
-                w.key(f.name);
-                w.write_i64(static_cast<i64>(*reinterpret_cast<const i32 *>(member)));
-                return;
-            case JsonFieldKind::I64:
-                w.key(f.name);
-                w.write_i64(*reinterpret_cast<const i64 *>(member));
-                return;
-            case JsonFieldKind::U32:
-                w.key(f.name);
-                w.write_u64(static_cast<u64>(*reinterpret_cast<const u32 *>(member)));
-                return;
-            case JsonFieldKind::U64:
-                w.key(f.name);
-                w.write_u64(*reinterpret_cast<const u64 *>(member));
-                return;
-            case JsonFieldKind::F32:
-                w.key(f.name);
-                w.write_f64(static_cast<f64>(*reinterpret_cast<const f32 *>(member)));
-                return;
-            case JsonFieldKind::F64:
-                w.key(f.name);
-                w.write_f64(*reinterpret_cast<const f64 *>(member));
-                return;
-            case JsonFieldKind::BaseString:
-                w.key(f.name);
-                w.write_string(reinterpret_cast<const String *>(member)->view());
-                return;
-            case JsonFieldKind::OptBool: {
-                const auto &opt = *reinterpret_cast<const Optional<bool> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_bool(*opt);
-                return;
-            }
-            case JsonFieldKind::OptI32: {
-                const auto &opt = *reinterpret_cast<const Optional<i32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_i64(static_cast<i64>(*opt));
-                return;
-            }
-            case JsonFieldKind::OptI64: {
-                const auto &opt = *reinterpret_cast<const Optional<i64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_i64(*opt);
-                return;
-            }
-            case JsonFieldKind::OptU32: {
-                const auto &opt = *reinterpret_cast<const Optional<u32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_u64(static_cast<u64>(*opt));
-                return;
-            }
-            case JsonFieldKind::OptU64: {
-                const auto &opt = *reinterpret_cast<const Optional<u64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_u64(*opt);
-                return;
-            }
-            case JsonFieldKind::OptF32: {
-                const auto &opt = *reinterpret_cast<const Optional<f32> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_f64(static_cast<f64>(*opt));
-                return;
-            }
-            case JsonFieldKind::OptF64: {
-                const auto &opt = *reinterpret_cast<const Optional<f64> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_f64(*opt);
-                return;
-            }
-            case JsonFieldKind::OptBaseString: {
-                const auto &opt = *reinterpret_cast<const Optional<String> *>(member);
-                if (!opt.has_value()) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                w.write_string(opt->view());
-                return;
-            }
-            case JsonFieldKind::NestedObject:
-                w.key(f.name);
-                encode_object_general(w, *f.sub_desc, member);
-                return;
-            case JsonFieldKind::OptNestedObject: {
-                bool engaged = false;
-                __builtin_memcpy(&engaged, member + f.aux, sizeof(bool));
-                if (!engaged) {
-                    emit_null_if_configured(f);
-                    return;
-                }
-                w.key(f.name);
-                encode_object_general(w, *f.sub_desc, member);
-                return;
-            }
-            case JsonFieldKind::VecNestedObject: {
-                const void *data_ptr = nullptr;
-                usize count = 0;
-                __builtin_memcpy(&data_ptr, member, sizeof(const void *));
-                __builtin_memcpy(&count, member + sizeof(const void *), sizeof(usize));
-                w.key(f.name);
-                w.begin_array();
-                if (count > 0) {
-                    const JsonObjectDesc &elem_desc = *f.sub_desc_fn();
-                    const unsigned char *elem_p = static_cast<const unsigned char *>(data_ptr);
-                    const usize stride = f.aux;
-                    for (usize i = 0; i < count; ++i) {
-                        encode_object_general(w, elem_desc, elem_p + i * stride);
-                    }
-                }
-                w.end_array();
-                return;
-            }
-            case JsonFieldKind::VecI32: {
-                const auto &vec = *reinterpret_cast<const Vec<i32> *>(member);
-                w.key(f.name);
-                w.begin_array();
-                for (i32 v : vec) w.write_i64(static_cast<i64>(v));
-                w.end_array();
-                return;
-            }
-            case JsonFieldKind::VecI64: {
-                const auto &vec = *reinterpret_cast<const Vec<i64> *>(member);
-                w.key(f.name);
-                w.begin_array();
-                for (i64 v : vec) w.write_i64(v);
-                w.end_array();
-                return;
-            }
-            case JsonFieldKind::VecF64: {
-                const auto &vec = *reinterpret_cast<const Vec<f64> *>(member);
-                w.key(f.name);
-                w.begin_array();
-                for (f64 v : vec) w.write_f64(v);
-                w.end_array();
-                return;
-            }
-            case JsonFieldKind::VecBaseString: {
-                const auto &vec = *reinterpret_cast<const Vec<String> *>(member);
-                w.key(f.name);
-                w.begin_array();
-                for (const String &s : vec) w.write_string(s.view());
-                w.end_array();
-                return;
-            }
-            case JsonFieldKind::Custom: {
-                if ((f.flags & (kFieldOptional | kFieldNullable)) != 0) {
-                    if (f.is_present && !f.is_present(obj)) {
-                        emit_null_if_configured(f);
-                        return;
-                    }
-                }
-                w.key(f.name);
-                const bool detach_for_custom = (w.out_ != &w.owned_);
-                if (detach_for_custom) detach(w);
-                f.write(w, obj);
-                if (detach_for_custom && !w.cur_pos_) w.attach_cursor();
-                return;
-            }
-        }
-    };
-
-    if ((desc.sort_output || w.opts_.sort_keys) && n > 1) {
-        SmallVec<usize, 32> order;
-        order.reserve(n);
-        for (usize i = 0; i < n; ++i) order.push_back(i);
-        base::sort(order.begin(), order.end(), [&](usize a, usize b) noexcept {
-            const int cmp = fields[a].name.compare(fields[b].name);
-            return cmp != 0 ? (cmp < 0) : (a < b);
-        });
-        for (usize idx : order) emit_field(fields[idx]);
+    if constexpr (Compact) {
+        put_char(w, '}');
     } else {
-        for (usize i = 0; i < n; ++i) emit_field(fields[i]);
+        w.end_object();
     }
-    w.end_object();
 }
 
 void JsonFastAccess::encode_object_entry(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
     WriterSession sess(w);
     if (w.opts_.indent < 0) {
         before_value_cur(w);
-        encode_object_compact(w, desc, obj);
+        encode_object_impl<true>(w, desc, obj);
     } else {
-        encode_object_general(w, desc, obj);
+        encode_object_impl<false>(w, desc, obj);
     }
 }
 

@@ -1,5 +1,6 @@
 #include <base/json.h>
 
+#include <cfenv>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include <base/thread.h>
 #include <base/vec.h>
 #include <gtest/gtest.h>
 
@@ -3076,6 +3078,81 @@ TEST(JsonSimdStringTest, BoundaryLengthsEscapesUtf8AndWhitespace) {
         base::JsonReader r(base::StrView(s.data(), s.size()));
         r.skip_ws();
         EXPECT_EQ(r.offset(), n);
+    }
+}
+
+TEST(JsonNumericFastPathTest, RoundingModeIndependenceCancellingExponentsAndConstViewThreadSafety) {
+    // 1. Eisel-Lemire float parsing must be independent of active FP rounding mode (matches std::from_chars).
+    const int saved_round = std::fegetround();
+    auto restore_round = base::make_defer([saved_round]() noexcept { (void) std::fesetround(saved_round); });
+
+    const char *inputs[] = {
+        "0.1", "0.2", "0.3", "-0.1", "1e-5", "123.456789", "1e22", "-3.141592653589793", "5e-324", "1.7976931348623157e308"};
+    const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (const char *s : inputs) {
+        ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+        double ref = 0.0;
+        const std::string_view sv(s);
+        ASSERT_EQ(std::from_chars(sv.data(), sv.data() + sv.size(), ref).ec, std::errc{});
+        const base::u64 ref_bits = __builtin_bit_cast(base::u64, ref);
+
+        for (int mode : modes) {
+            ASSERT_EQ(std::fesetround(mode), 0);
+            base::JsonReader r(base::StrView(sv.data(), sv.size()));
+            base::f64 got = 0.0;
+            ASSERT_TRUE(r.read_f64(got) && r.expect_eof()) << s << " mode=" << mode;
+            EXPECT_EQ(__builtin_bit_cast(base::u64, got), ref_bits) << s << " mode=" << mode;
+
+            auto dom = base::parse_json(base::StrView(sv.data(), sv.size()));
+            ASSERT_TRUE(dom.has_value()) << s << " mode=" << mode;
+            EXPECT_EQ(__builtin_bit_cast(base::u64, dom->f64_or()), ref_bits) << s << " mode=" << mode;
+        }
+    }
+    (void) std::fesetround(saved_round);
+
+    // 2. Large cancelling fractional zeros + explicit exponent must not lose precision to clamping.
+    {
+        std::string cancel_frac = "0.";
+        cancel_frac.append(1000000, '0');
+        cancel_frac += "1e1000000";
+        base::JsonReader r(base::StrView(cancel_frac.data(), cancel_frac.size()));
+        base::f64 got = 0.0;
+        ASSERT_TRUE(r.read_f64(got) && r.expect_eof());
+        EXPECT_EQ(__builtin_bit_cast(base::u64, got), __builtin_bit_cast(base::u64, 0.1));
+
+        auto dom = base::parse_json(base::StrView(cancel_frac.data(), cancel_frac.size()));
+        ASSERT_TRUE(dom.has_value());
+        EXPECT_EQ(__builtin_bit_cast(base::u64, dom->f64_or()), __builtin_bit_cast(base::u64, 0.1));
+    }
+    {
+        std::string cancel_int = "1";
+        cancel_int.append(1000000, '0');
+        cancel_int += "e-1000001";
+        base::JsonReader r(base::StrView(cancel_int.data(), cancel_int.size()));
+        base::f64 got = 0.0;
+        ASSERT_TRUE(r.read_f64(got) && r.expect_eof());
+        EXPECT_EQ(__builtin_bit_cast(base::u64, got), __builtin_bit_cast(base::u64, 0.1));
+    }
+
+    // 3. Concurrent const JsonWriter::view() calls on a finished writer must be data-race-free (verified under TSan).
+    {
+        base::JsonWriter w;
+        w.begin_object();
+        w.key("msg");
+        w.write_string("hello");
+        w.key("num");
+        w.write_i64(42);
+        w.end_object();
+
+        const base::JsonWriter &cw = w;
+        base::String s1;
+        base::String s2;
+        base::Thread t1([&]() { s1 = base::String(cw.view()); });
+        base::Thread t2([&]() { s2 = base::String(cw.view()); });
+        t1.join();
+        t2.join();
+        EXPECT_EQ(s1.view(), R"({"msg":"hello","num":42})");
+        EXPECT_EQ(s2.view(), R"({"msg":"hello","num":42})");
     }
 }
 

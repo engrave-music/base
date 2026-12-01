@@ -1581,7 +1581,90 @@ struct EmptyKeyDoc {
     bool operator==(const EmptyKeyDoc &) const = default;
 };
 
+struct ReallocatingCustomField {
+    base::StrBuf *ext_buf = nullptr;
+    base::String *observed_view = nullptr;
+    base::i32 value = 0;
+};
+
+struct CustomCallbackDoc {
+    base::i32 before = 1;
+    ReallocatingCustomField custom{};
+    base::i32 after = 2;
+};
+
+enum class OrAccumFlags : base::u32 {
+    None = 0,
+    Read = 1,
+    Write = 2,
+};
+
+struct LastWinsCodecEnumDoc {
+    OrAccumFlags flags = OrAccumFlags::None;
+};
+
+struct MutableInner {
+    base::i32 a = 5;
+    mutable base::i32 cache = 0;
+};
+
+struct SkippedMutableInner {
+    base::i32 a = 7;
+    mutable base::i32 cache = 0;
+};
+
+struct OuterWithMutable {
+    MutableInner inner{};
+    SkippedMutableInner skipped_inner{};
+    mutable DefaultChild direct_mut{};
+};
+
 } // namespace
+
+template <>
+struct base::JsonCodec<ReallocatingCustomField> {
+    static void write(base::JsonWriter &w, const ReallocatingCustomField &v) {
+        w.write_int(v.value);
+        if (v.observed_view) {
+            *v.observed_view = base::String(w.view());
+        }
+        if (v.ext_buf) {
+            // Observe synced external buffer and force heap reallocation mid-struct-encode.
+            const base::usize cur_sz = v.ext_buf->size();
+            v.ext_buf->reserve(cur_sz + 8192);
+        }
+    }
+};
+
+template <>
+struct base::JsonCodec<OrAccumFlags> {
+    static bool read(base::JsonReader &r, OrAccumFlags &out) {
+        base::u64 bits = 0;
+        if (!r.read_u64(bits)) return false;
+        // Deliberately ORs into out to verify LastWins supplies a fresh default value per occurrence.
+        out = static_cast<OrAccumFlags>(static_cast<base::u32>(out) | static_cast<base::u32>(bits));
+        return true;
+    }
+
+    static bool read_dom(base::JsonRef ref, OrAccumFlags &out, base::JsonDecodeError &) {
+        const auto bits = ref.try_int<base::u32>();
+        if (!bits) return false;
+        out = static_cast<OrAccumFlags>(static_cast<base::u32>(out) | *bits);
+        return true;
+    }
+
+    static void write(base::JsonWriter &w, OrAccumFlags v) { w.write_u64(static_cast<base::u32>(v)); }
+};
+
+template <>
+struct base::JsonMeta<LastWinsCodecEnumDoc> {
+    static constexpr base::JsonDuplicatePolicy duplicate = base::JsonDuplicatePolicy::LastWins;
+};
+
+template <>
+struct base::JsonMeta<SkippedMutableInner> {
+    static constexpr auto fields = base::json_fields(base::json_field(&SkippedMutableInner::cache, base::json_skip));
+};
 
 template <>
 struct base::JsonMeta<DefaultChild> {
@@ -1740,6 +1823,61 @@ TEST(JsonReflectTest, DirectDispatchEdgeCasesRecursiveWideAndKvMapScale) {
         ASSERT_FALSE(dup.has_value());
         EXPECT_EQ(dup.error().code, base::JsonErrorCode::DuplicateKey);
         EXPECT_EQ(dup.error().path.view(), "k_0");
+    }
+
+    // 8. Custom JsonCodec::write observing/reallocating external StrBuf & calling w.view() mid-encode.
+    for (int indent : {-1, 2}) {
+        base::StrBuf ext;
+        base::String seen_view;
+        CustomCallbackDoc doc{.before = 1, .custom = {.ext_buf = &ext, .observed_view = &seen_view, .value = 42}, .after = 2};
+        base::JsonWriter w(ext, {.indent = indent});
+        base::to_json(w, doc);
+        if (indent < 0) {
+            EXPECT_EQ(ext.view(), R"({"before":1,"custom":42,"after":2})");
+            EXPECT_EQ(seen_view.view(), R"({"before":1,"custom":42)");
+        } else {
+            EXPECT_EQ(ext.view(), "{\n  \"before\": 1,\n  \"custom\": 42,\n  \"after\": 2\n}");
+        }
+
+        // Owned JsonWriter calling w.view() inside custom codec callback.
+        base::String owned_seen;
+        CustomCallbackDoc owned_doc{.before = 3, .custom = {.ext_buf = nullptr, .observed_view = &owned_seen, .value = 9}, .after = 4};
+        base::JsonWriter ow({.indent = indent});
+        base::to_json(ow, owned_doc);
+        if (indent < 0) {
+            EXPECT_EQ(ow.view(), R"({"before":3,"custom":9,"after":4})");
+            EXPECT_EQ(owned_seen.view(), R"({"before":3,"custom":9)");
+        }
+    }
+
+    // 9. Custom JsonCodec on enum under LastWins must receive a fresh default value per duplicate key.
+    {
+        const base::StrView dup_flags = R"({"flags":1,"flags":2})";
+        auto dec_text = base::from_json<LastWinsCodecEnumDoc>(dup_flags);
+        ASSERT_TRUE(dec_text.has_value());
+        EXPECT_EQ(dec_text->flags, OrAccumFlags::Write);
+
+        auto dec_dom = base::from_json_dom<LastWinsCodecEnumDoc>(*base::parse_json(dup_flags));
+        ASSERT_TRUE(dec_dom.has_value());
+        EXPECT_EQ(dec_dom->flags, OrAccumFlags::Write);
+    }
+
+    // 10. Nested reflected aggregates containing mutable members (skipped or unskipped) must compile & round-trip.
+    {
+        const base::StrView raw = R"({"inner":{"a":11,"cache":3},"skipped_inner":{"a":19},"direct_mut":{"x":23}})";
+        auto dec_text = base::from_json<OuterWithMutable>(raw);
+        ASSERT_TRUE(dec_text.has_value()) << dec_text.error().detail.c_str();
+        EXPECT_EQ(dec_text->inner.a, 11);
+        EXPECT_EQ(dec_text->inner.cache, 3);
+        EXPECT_EQ(dec_text->skipped_inner.a, 19);
+        EXPECT_EQ(dec_text->skipped_inner.cache, 0);
+        EXPECT_EQ(dec_text->direct_mut.x, 23);
+
+        auto dec_dom = base::from_json_dom<OuterWithMutable>(*base::parse_json(raw));
+        ASSERT_TRUE(dec_dom.has_value()) << dec_dom.error().detail.c_str();
+        EXPECT_EQ(dec_dom->inner.a, 11);
+        EXPECT_EQ(dec_dom->skipped_inner.a, 19);
+        EXPECT_EQ(dec_dom->direct_mut.x, 23);
     }
 }
 
