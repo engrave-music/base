@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include <base/algo.h>
 #include <base/thread.h>
 #include <base/vec.h>
 #include <gtest/gtest.h>
@@ -3153,6 +3154,210 @@ TEST(JsonNumericFastPathTest, RoundingModeIndependenceCancellingExponentsAndCons
         t2.join();
         EXPECT_EQ(s1.view(), R"({"msg":"hello","num":42})");
         EXPECT_EQ(s2.view(), R"({"msg":"hello","num":42})");
+    }
+}
+
+TEST(JsonWriterTest, DomPrettyParityPreReserveAndMultiEscapeDrain) {
+    // Independent streaming reference using manual JsonWriter methods (does not invoke write_dom).
+    auto stream_reference = [](base::JsonWriter &w, const base::Json &node, auto &self) -> void {
+        switch (node.kind()) {
+            case base::JsonKind::Null: w.write_null(); break;
+            case base::JsonKind::Bool: w.write_bool(node.bool_or()); break;
+            case base::JsonKind::Int: w.write_i64(node.i64_or()); break;
+            case base::JsonKind::Uint: w.write_u64(node.u64_or()); break;
+            case base::JsonKind::Double: w.write_f64(node.f64_or()); break;
+            case base::JsonKind::String: w.write_string(node.str_or()); break;
+            case base::JsonKind::Array: {
+                w.begin_array();
+                for (const base::Json &elem : node.elements()) {
+                    self(w, elem, self);
+                }
+                w.end_array();
+                break;
+            }
+            case base::JsonKind::Object: {
+                w.begin_object();
+                const base::JsonObject &obj = *node.try_object();
+                if (w.options().sort_keys && !obj.is_sorted() && obj.size() > 1) {
+                    const auto *entries = obj.data();
+                    base::SmallVec<base::usize, 16> order;
+                    for (base::usize i = 0; i < obj.size(); ++i) order.push_back(i);
+                    base::sort(order.begin(), order.end(), [entries](base::usize a, base::usize b) noexcept {
+                        const int cmp = entries[a].first.view().compare(entries[b].first.view());
+                        return cmp != 0 ? (cmp < 0) : (a < b);
+                    });
+                    for (base::usize idx : order) {
+                        w.key(entries[idx].first.view());
+                        self(w, entries[idx].second, self);
+                    }
+                } else {
+                    for (const auto &[k, v] : obj) {
+                        w.key(k.view());
+                        self(w, v, self);
+                    }
+                }
+                w.end_object();
+                break;
+            }
+        }
+    };
+
+    base::JsonObject inner;
+    inner["z"] = "line1\nline2\"quoted\"\\slash/del\x7F\x01";
+    inner["a"] = base::Json(base::JsonArray{});
+    inner["m"] = base::Json(base::JsonObject{});
+    inner["num"] = 123.5;
+
+    base::JsonObject deep_empty_obj = base::JsonObject::sorted();
+    deep_empty_obj.set("alpha", true);
+    deep_empty_obj.set("beta", nullptr);
+
+    base::JsonArray arr;
+    arr.push_back(base::Json(base::move(inner)));
+    arr.push_back(base::Json(base::move(deep_empty_obj)));
+    arr.push_back(base::Json(base::JsonArray{}));
+    arr.push_back(base::Json(static_cast<base::u64>(18446744073709551615ULL)));
+    arr.push_back(base::Json(static_cast<base::i64>(-9223372036854775807LL - 1)));
+    arr.push_back(base::Json("\xFF\xE2\x82!"));
+
+    base::JsonObject root;
+    root["items"] = base::Json(base::move(arr));
+    root["empty_arr"] = base::Json(base::JsonArray{});
+    root["empty_obj"] = base::Json(base::JsonObject{});
+    root["k/1"] = "ok";
+    const base::Json dom(base::move(root));
+
+    // Bit-exact parity across indent levels (including >16-space deep indent), sort_keys, escape_slash, escape_del, repair_invalid_utf8.
+    for (int indent : {-1, 0, 1, 2, 4, 20}) {
+        for (bool sort_keys : {false, true}) {
+            for (bool esc_slash : {false, true}) {
+                for (bool esc_del : {false, true}) {
+                    for (bool repair : {true, false}) {
+                        const base::JsonWriteOptions opts{
+                            .indent = indent,
+                            .escape_slash = esc_slash,
+                            .escape_del = esc_del,
+                            .repair_invalid_utf8 = repair,
+                            .sort_keys = sort_keys,
+                        };
+                        base::JsonWriter ref_w(opts);
+                        stream_reference(ref_w, dom, stream_reference);
+                        const base::String expected = ref_w.take();
+                        const base::String actual = base::dump_json(dom, opts);
+                        EXPECT_EQ(actual, expected) << "indent=" << indent << " sort=" << sort_keys;
+
+                        // Also verify write_dom nested inside an existing writer + external StrBuf prefix + const view().
+                        base::StrBuf ext_ref;
+                        ext_ref.append("p=");
+                        base::JsonWriter w_ref(ext_ref, opts);
+                        w_ref.begin_object();
+                        w_ref.key("head");
+                        w_ref.write_int(1);
+                        w_ref.key("dom");
+                        stream_reference(w_ref, dom, stream_reference);
+                        w_ref.key("empty");
+                        w_ref.begin_array();
+                        w_ref.end_array();
+                        w_ref.end_object();
+
+                        base::StrBuf ext_act;
+                        ext_act.append("p=");
+                        base::JsonWriter w_act(ext_act, opts);
+                        w_act.begin_object();
+                        w_act.key("head");
+                        w_act.write_int(1);
+                        w_act.key("dom");
+                        w_act.write_dom(dom);
+                        w_act.key("empty");
+                        w_act.write_dom(base::Json::array());
+                        w_act.end_object();
+
+                        EXPECT_EQ(w_act.view(), w_ref.view());
+                        EXPECT_EQ(ext_act.view(), ext_ref.view());
+                    }
+                }
+            }
+        }
+    }
+
+    // Multi-escape bit-drain across 16B/32B SIMD boundaries, dense escapes, and UTF-8 sequences crossing chunk boundaries.
+    {
+        for (base::usize prefix = 0; prefix <= 34; ++prefix) {
+            // 1. Dense ASCII escapes at varying gaps (0, 1, 2, 7, 15).
+            std::string dense(prefix, 'a');
+            dense += "\"\\\n\t\r\b\f\x01x\"yy\\zzz\x1f"
+                     "0123456789abcde\"\\";
+            for (bool repair : {true, false}) {
+                base::JsonWriter w({.repair_invalid_utf8 = repair});
+                w.write_string(base::StrView(dense.data(), dense.size()));
+                base::JsonReader r(w.view());
+                base::String out;
+                ASSERT_TRUE(r.read_string(out) && r.expect_eof()) << "prefix=" << prefix;
+                EXPECT_EQ(out.view(), base::StrView(dense.data(), dense.size()));
+            }
+
+            // 2. Multi-byte UTF-8 sequences crossing 16-byte / 32-byte boundaries followed by escapes in the same/next chunk.
+            std::string utf8_cross(prefix, 'b');
+            utf8_cross += "\xF0\x9D\x84\x9E\"mid\xE4\xB8\xAD\\end\xC3\xA9\n";
+            utf8_cross.append(20, 'c');
+            {
+                base::JsonWriter w({.repair_invalid_utf8 = true});
+                w.write_string(base::StrView(utf8_cross.data(), utf8_cross.size()));
+                base::JsonReader r(w.view());
+                base::String out;
+                ASSERT_TRUE(r.read_string(out) && r.expect_eof()) << "utf8 prefix=" << prefix;
+                EXPECT_EQ(out.view(), base::StrView(utf8_cross.data(), utf8_cross.size()));
+            }
+
+            // 3. Invalid UTF-8 bytes crossing 16-byte / 32-byte boundaries alongside escapes.
+            std::string bad_cross(prefix, 'k');
+            bad_cross += "\xE2\x82\"after\xFF\\tail\x01";
+            {
+                const base::String got = base::dump_json(base::Json(base::StrView(bad_cross.data(), bad_cross.size())));
+                EXPECT_TRUE(base::is_valid_utf8(got)) << "bad prefix=" << prefix;
+                auto parsed = base::parse_json(got);
+                ASSERT_TRUE(parsed.has_value()) << "bad prefix=" << prefix;
+                std::string expected(prefix, 'k');
+                expected += "\xEF\xBF\xBD\"after\xEF\xBF\xBD\\tail\x01";
+                EXPECT_EQ(parsed->try_str(), base::Optional<base::StrView>(base::StrView(expected.data(), expected.size())));
+
+                const base::String got_raw =
+                    base::dump_json(base::Json(base::StrView(bad_cross.data(), bad_cross.size())), {.repair_invalid_utf8 = false});
+                std::string expected_raw = "\"";
+                expected_raw.append(prefix, 'k');
+                expected_raw += "\xE2\x82\\\"after\xFF\\\\tail\\u0001\"";
+                EXPECT_EQ(got_raw.view(), base::StrView(expected_raw.data(), expected_raw.size()));
+            }
+        }
+    }
+
+    // Pre-reserve smoke check on large root String (ASCII + heavy escapes) and large Array/Object (compact & pretty).
+    {
+        base::String big_ascii(128 * 1024, 'A');
+        const base::String dumped_ascii = base::dump_json(base::Json(big_ascii));
+        EXPECT_EQ(dumped_ascii.size(), big_ascii.size() + 2);
+        EXPECT_EQ(dumped_ascii.view().substr(1, big_ascii.size()), big_ascii.view());
+
+        std::string big_esc;
+        big_esc.reserve(64 * 1024);
+        for (int i = 0; i < 8192; ++i) big_esc += "a\"b\\c\nd\t";
+        const base::String dumped_esc = base::dump_json(base::Json(base::StrView(big_esc.data(), big_esc.size())));
+        auto parsed_esc = base::parse_json(dumped_esc);
+        ASSERT_TRUE(parsed_esc.has_value());
+        EXPECT_EQ(parsed_esc->str_or(), base::StrView(big_esc.data(), big_esc.size()));
+
+        base::JsonObject big_obj;
+        for (int i = 0; i < 200; ++i) {
+            big_obj[base::format("key_{:03d}", i)] = i;
+        }
+        const base::Json big_dom(base::move(big_obj));
+        const base::String big_compact = base::dump_json(big_dom);
+        const base::String big_pretty = base::dump_json(big_dom, {.indent = 2});
+        auto p_c = base::parse_json(big_compact);
+        auto p_p = base::parse_json(big_pretty);
+        ASSERT_TRUE(p_c.has_value() && p_p.has_value());
+        EXPECT_TRUE(base::json_equal(big_dom, *p_c, true));
+        EXPECT_TRUE(base::json_equal(big_dom, *p_p, true));
     }
 }
 
