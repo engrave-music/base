@@ -582,9 +582,13 @@ inline char *write_f64(char *buffer, f64 value) noexcept {
         const DecExpFormatTable::Entry &fmt = kDecExpFormats.get(dec_exp);
         buffer += fmt.start_pos;
         __builtin_memcpy(buffer, &dig.digits, kBcdSize);
-        // Write last_digit at buffer[16] before memmove so !extra_digit shifts it into buffer[15] with no uninit read.
+        // Write last_digit at buffer[16] before the first shift so !extra_digit moves it into buffer[15]
+        // (and all 17 bytes buffer[0..16] are initialized before the shift).
         buffer[kBcdSize] = static_cast<char>('0' + (dec.has_last_digit ? dec.last_digit : 0));
         __builtin_memmove(buffer, buffer + static_cast<i32>(!extra_digit), kBcdSize);
+        // Fixed 16-byte move opens a slot for '.'; start[16] is live when dec_exp == 0 (point_pos == 1),
+        // while for dec_exp in [1, 5] up to 5 tail bytes in start[17..21] are scratch-copied inside the
+        // 32-byte buffer past the returned end pointer and never read by callers.
         __builtin_memmove(start + fmt.shift_pos, start + fmt.point_pos, kBcdSize);
         start[fmt.point_pos] = '.';
         const i32 num_digits = dec.has_last_digit ? kBcdSize : (dig.num_digits - 1);
