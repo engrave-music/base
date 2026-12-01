@@ -27,7 +27,20 @@ struct Duration {
 
     [[nodiscard]] constexpr i64 as_ms() const noexcept { return nanos_ / 1'000'000LL; }
 
+    [[nodiscard]] constexpr i64 as_s() const noexcept { return nanos_ / 1'000'000'000LL; }
+
+    [[nodiscard]] constexpr double as_us_f64() const noexcept { return static_cast<double>(nanos_) * 1e-3; }
+
+    [[nodiscard]] constexpr double as_ms_f64() const noexcept { return static_cast<double>(nanos_) * 1e-6; }
+
     [[nodiscard]] constexpr double as_s_f64() const noexcept { return static_cast<double>(nanos_) * 1e-9; }
+
+    [[nodiscard]] constexpr Duration abs() const noexcept {
+        constexpr i64 kMinI64 = static_cast<i64>(u64(1) << 63);
+        constexpr i64 kMaxI64 = static_cast<i64>((~u64(0)) >> 1);
+        if (nanos_ >= 0) return *this;
+        return Duration(nanos_ == kMinI64 ? kMaxI64 : -nanos_);
+    }
 
     [[nodiscard]] constexpr Duration operator-() const noexcept { return Duration(-nanos_); }
 
@@ -47,6 +60,7 @@ struct Duration {
     }
 
     constexpr Duration &operator/=(i64 divisor) noexcept {
+        detail::debug_assert(divisor != 0);
         nanos_ /= divisor;
         return *this;
     }
@@ -59,9 +73,15 @@ struct Duration {
 
     friend constexpr Duration operator*(i64 factor, Duration d) noexcept { return Duration(factor * d.nanos_); }
 
-    friend constexpr Duration operator/(Duration d, i64 divisor) noexcept { return Duration(d.nanos_ / divisor); }
+    friend constexpr Duration operator/(Duration d, i64 divisor) noexcept {
+        detail::debug_assert(divisor != 0);
+        return Duration(d.nanos_ / divisor);
+    }
 
-    friend constexpr i64 operator/(Duration a, Duration b) noexcept { return a.nanos_ / b.nanos_; }
+    friend constexpr i64 operator/(Duration a, Duration b) noexcept {
+        detail::debug_assert(b.nanos_ != 0);
+        return a.nanos_ / b.nanos_;
+    }
 
     friend constexpr bool operator==(Duration a, Duration b) noexcept = default;
     friend constexpr bool operator!=(Duration a, Duration b) noexcept = default;
@@ -83,6 +103,8 @@ struct TimePoint {
     constexpr explicit TimePoint(i64 nanos) noexcept : nanos_(nanos) {}
 
     [[nodiscard]] constexpr Duration since_epoch() const noexcept { return Duration(nanos_); }
+
+    [[nodiscard]] Duration elapsed() const noexcept;
 
     constexpr TimePoint &operator+=(Duration d) noexcept {
         nanos_ += d.as_ns();
@@ -119,6 +141,8 @@ struct TimePoint {
 struct SteadyClock {
     [[nodiscard]] static TimePoint now() noexcept;
 };
+
+inline Duration TimePoint::elapsed() const noexcept { return SteadyClock::now() - *this; }
 
 struct SystemClock {
     [[nodiscard]] static i64 now_unix_ns() noexcept;

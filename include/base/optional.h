@@ -45,9 +45,9 @@ class Optional {
 public:
     using value_type = T;
 
-    constexpr Optional() noexcept : engaged_(false) {}
+    constexpr Optional() noexcept = default;
 
-    constexpr Optional(NullOptT) noexcept : engaged_(false) {}
+    constexpr Optional(NullOptT) noexcept {}
 
     constexpr Optional(const Optional &)
         requires(is_copy_constructible_v<T> && is_trivially_copy_constructible_v<T>)
@@ -233,6 +233,27 @@ public:
         return engaged_ ? base::move(storage_.value_) : static_cast<T>(base::forward<U>(default_val));
     }
 
+    template <class F>
+        requires(is_copy_constructible_v<T> && Invocable<F> && is_convertible_v<invoke_result_t<F>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) const & {
+        return engaged_ ? storage_.value_ : static_cast<T>(base::invoke(base::forward<F>(f)));
+    }
+
+    template <class F>
+        requires(is_move_constructible_v<T> && Invocable<F> && is_convertible_v<invoke_result_t<F>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) && {
+        return engaged_ ? base::move(storage_.value_) : static_cast<T>(base::invoke(base::forward<F>(f)));
+    }
+
+    [[nodiscard]] constexpr Optional take() noexcept(is_nothrow_move_constructible_v<T>)
+        requires(is_move_constructible_v<T>)
+    {
+        if (!engaged_) return nullopt;
+        Optional out(in_place, base::move(storage_.value_));
+        reset();
+        return out;
+    }
+
     template <class... Args>
         requires(is_constructible_v<T, Args...>)
     constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
@@ -249,11 +270,11 @@ public:
     }
 
     constexpr void swap(Optional &other) noexcept(is_nothrow_move_constructible_v<T> &&
-                                                  noexcept(base::swap(storage_.value_, other.storage_.value_)))
+                                                  noexcept(detail::adl_swap_impl::adl_swap(storage_.value_, other.storage_.value_)))
         requires(is_move_constructible_v<T>)
     {
         if (engaged_ && other.engaged_) {
-            base::swap(storage_.value_, other.storage_.value_);
+            detail::adl_swap_impl::adl_swap(storage_.value_, other.storage_.value_);
         } else if (engaged_) {
             other.construct(base::move(storage_.value_));
             reset();
@@ -389,8 +410,8 @@ private:
         engaged_ = true;
     }
 
-    Storage storage_;
-    bool engaged_;
+    Storage storage_{};
+    bool engaged_ = false;
 };
 
 template <class T>

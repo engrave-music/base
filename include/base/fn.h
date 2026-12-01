@@ -214,6 +214,11 @@ struct FnRefBase {
         base::detail::debug_assert(invoke_ != nullptr);
         return invoke_(storage_, base::forward<Args>(args)...);
     }
+
+    constexpr void swap(FnRefBase &other) noexcept {
+        base::swap(storage_, other.storage_);
+        base::swap(invoke_, other.invoke_);
+    }
 };
 
 } // namespace detail
@@ -228,6 +233,7 @@ struct FnRef<R(Args...)> : detail::FnRefBase<R, false, false, Args...> {
     using Base::Base;
     using Base::operator bool;
     using Base::operator();
+    using Base::swap;
 
     constexpr FnRef() noexcept = default;
     constexpr FnRef(const FnRef &) noexcept = default;
@@ -290,6 +296,7 @@ struct FnRef<R(Args...) const> : detail::FnRefBase<R, true, false, Args...> {
     using Base::Base;
     using Base::operator bool;
     using Base::operator();
+    using Base::swap;
 
     constexpr FnRef() noexcept = default;
     constexpr FnRef(const FnRef &) noexcept = default;
@@ -341,6 +348,7 @@ struct FnRef<R(Args...) noexcept> : detail::FnRefBase<R, false, true, Args...> {
     using Base::Base;
     using Base::operator bool;
     using Base::operator();
+    using Base::swap;
 
     constexpr FnRef() noexcept = default;
     constexpr FnRef(const FnRef &) noexcept = default;
@@ -392,6 +400,7 @@ struct FnRef<R(Args...) const noexcept> : detail::FnRefBase<R, true, true, Args.
     using Base::Base;
     using Base::operator bool;
     using Base::operator();
+    using Base::swap;
 
     constexpr FnRef() noexcept = default;
     constexpr FnRef(const FnRef &) noexcept = default;
@@ -431,5 +440,10 @@ struct FnRef<R(Args...) const noexcept> : detail::FnRefBase<R, true, true, Args.
         this->template bind_nontype_ptr<V>(obj);
     }
 };
+
+template <class Sig>
+constexpr void swap(FnRef<Sig> &lhs, FnRef<Sig> &rhs) noexcept {
+    lhs.swap(rhs);
+}
 
 } // namespace base

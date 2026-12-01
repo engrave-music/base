@@ -24,7 +24,7 @@ struct String {
     static constexpr usize npos = StrView::npos;
     static constexpr usize sso_capacity = 23;
 
-    String() noexcept { set_short_empty(); }
+    constexpr String() noexcept = default;
 
     String(nullptr_t) = delete;
 
@@ -100,9 +100,9 @@ struct String {
 
     String &operator=(StrView sv) { return assign(sv.data(), sv.size()); }
 
-    ~String() noexcept {
+    constexpr ~String() noexcept {
         if (is_long()) {
-            base::free_bytes(rep_.lng.ptr, long_cap() + 1, 1);
+            destroy_long();
         }
     }
 
@@ -114,33 +114,43 @@ struct String {
 
     [[nodiscard]] static constexpr usize max_size() noexcept { return (~kLongFlag) - 1; }
 
-    [[nodiscard]] const char *c_str() const noexcept { return data(); }
+    [[nodiscard]] constexpr bool is_long() const noexcept {
+        if consteval {
+            return (static_cast<u8>(rep_.shrt.buf[23]) & 0x80u) != 0;
+        } else {
+            u8 tag = 0;
+            __builtin_memcpy(&tag, reinterpret_cast<const unsigned char *>(&rep_) + 23, 1);
+            return (tag & 0x80u) != 0;
+        }
+    }
 
-    [[nodiscard]] char *data() noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
+    [[nodiscard]] constexpr const char *c_str() const noexcept { return data(); }
 
-    [[nodiscard]] const char *data() const noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
+    [[nodiscard]] constexpr char *data() noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
 
-    [[nodiscard]] usize size() const noexcept { return is_long() ? rep_.lng.size : short_len(); }
+    [[nodiscard]] constexpr const char *data() const noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
 
-    [[nodiscard]] usize length() const noexcept { return size(); }
+    [[nodiscard]] constexpr usize size() const noexcept { return is_long() ? rep_.lng.size : short_len(); }
 
-    [[nodiscard]] usize capacity() const noexcept { return is_long() ? long_cap() : sso_capacity; }
+    [[nodiscard]] constexpr usize length() const noexcept { return size(); }
 
-    [[nodiscard]] bool empty() const noexcept { return size() == 0; }
+    [[nodiscard]] constexpr usize capacity() const noexcept { return is_long() ? long_cap() : sso_capacity; }
 
-    [[nodiscard]] char *begin() noexcept { return data(); }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size() == 0; }
 
-    [[nodiscard]] const char *begin() const noexcept { return data(); }
+    [[nodiscard]] constexpr char *begin() noexcept { return data(); }
 
-    [[nodiscard]] char *end() noexcept { return data() + size(); }
+    [[nodiscard]] constexpr const char *begin() const noexcept { return data(); }
 
-    [[nodiscard]] const char *end() const noexcept { return data() + size(); }
+    [[nodiscard]] constexpr char *end() noexcept { return data() + size(); }
 
-    [[nodiscard]] const char *cbegin() const noexcept { return data(); }
+    [[nodiscard]] constexpr const char *end() const noexcept { return data() + size(); }
 
-    [[nodiscard]] const char *cend() const noexcept { return data() + size(); }
+    [[nodiscard]] constexpr const char *cbegin() const noexcept { return data(); }
 
-    [[nodiscard]] StrView view() const noexcept { return StrView(data(), size()); }
+    [[nodiscard]] constexpr const char *cend() const noexcept { return data() + size(); }
+
+    [[nodiscard]] constexpr StrView view() const noexcept { return StrView(data(), size()); }
 
     [[nodiscard]] char &operator[](usize i) noexcept {
         detail::debug_assert(i < size());
@@ -454,8 +464,10 @@ private:
     };
 
     union Rep {
-        Long lng;
         Short shrt;
+        Long lng;
+
+        constexpr Rep() noexcept : shrt{} { shrt.buf[23] = static_cast<char>(sso_capacity); }
     };
 
     static bool aliases_range(const void *p, const char *lo_ptr, const char *hi_ptr) noexcept {
@@ -464,15 +476,13 @@ private:
         return addr >= reinterpret_cast<uptr>(lo_ptr) && addr < reinterpret_cast<uptr>(hi_ptr);
     }
 
-    [[nodiscard]] bool is_long() const noexcept {
-        u8 tag = 0;
-        __builtin_memcpy(&tag, reinterpret_cast<const unsigned char *>(&rep_) + 23, 1);
-        return (tag & 0x80u) != 0;
+    [[nodiscard]] constexpr usize short_len() const noexcept {
+        return sso_capacity - static_cast<usize>(static_cast<u8>(rep_.shrt.buf[23]));
     }
 
-    [[nodiscard]] usize short_len() const noexcept { return sso_capacity - static_cast<usize>(static_cast<u8>(rep_.shrt.buf[23])); }
+    [[nodiscard]] constexpr usize long_cap() const noexcept { return rep_.lng.cap_with_flag & ~kLongFlag; }
 
-    [[nodiscard]] usize long_cap() const noexcept { return rep_.lng.cap_with_flag & ~kLongFlag; }
+    void destroy_long() noexcept { base::free_bytes(rep_.lng.ptr, long_cap() + 1, 1); }
 
     void set_short_empty() noexcept {
         rep_.shrt.buf[0] = '\0';
@@ -570,7 +580,7 @@ private:
 
     [[nodiscard]] static String concat_char_front(char a, StrView b) { return concat(StrView(&a, 1), b); }
 
-    Rep rep_;
+    Rep rep_{};
 };
 
 inline void swap(String &lhs, String &rhs) noexcept { lhs.swap(rhs); }

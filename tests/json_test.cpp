@@ -12,10 +12,13 @@
 namespace {
 
 static_assert(sizeof(base::Json) == 32 && alignof(base::Json) == 8);
+static_assert(sizeof(base::JsonRef) == 8 && alignof(base::JsonRef) == 8);
+static_assert(base::is_trivially_copyable_v<base::JsonRef>);
 static_assert(sizeof(base::JsonArray) == 24 && alignof(base::JsonArray) == 8);
 static_assert(sizeof(base::JsonObject) == 24 && alignof(base::JsonObject) == 8);
 static_assert(!base::is_base_of_v<base::Vec<base::Json>, base::JsonArray>);
 static_assert(base::TriviallyRelocatable<base::Json>);
+static_assert(base::TriviallyRelocatable<base::JsonRef>);
 static_assert(base::TriviallyRelocatable<base::JsonArray>);
 static_assert(base::TriviallyRelocatable<base::JsonObject>);
 static_assert(base::TriviallyRelocatable<base::Pair<base::String, base::Json>>);
@@ -24,6 +27,28 @@ static_assert(base::is_copy_assignable_v<base::Json> && base::is_nothrow_move_as
 static_assert(base::is_copy_assignable_v<base::JsonArray> && base::is_nothrow_move_assignable_v<base::JsonArray>);
 static_assert(base::is_copy_assignable_v<base::JsonObject> && base::is_nothrow_move_assignable_v<base::JsonObject>);
 static_assert(!base::is_constructible_v<base::JsonObject, bool>);
+
+// Constexpr empty default construction & constant destruction (required for constexpr reflection exemplars).
+inline constexpr base::Json kConstexprNullJson{};
+inline constexpr base::Json kConstexprNullptrJson(nullptr);
+inline constexpr base::Json kConstexprBoolJson(true);
+inline constexpr base::Json kConstexprIntJson(-42);
+inline constexpr base::Json kConstexprUintJson(42u);
+inline constexpr base::Json kConstexprDoubleJson(3.5);
+inline constexpr base::JsonArray kConstexprEmptyArray{};
+inline constexpr base::JsonObject kConstexprEmptyObject{};
+inline constexpr base::JsonObject kConstexprSortedObject = base::JsonObject::sorted();
+inline constexpr base::JsonRef kConstexprMissingRef{};
+static_assert(kConstexprNullJson.is_null());
+static_assert(kConstexprNullptrJson.is_null());
+static_assert(kConstexprBoolJson.is_bool());
+static_assert(kConstexprIntJson.is_int());
+static_assert(kConstexprUintJson.is_uint());
+static_assert(kConstexprDoubleJson.is_double());
+static_assert(kConstexprEmptyArray.empty() && kConstexprEmptyArray.size() == 0);
+static_assert(kConstexprEmptyObject.empty() && !kConstexprEmptyObject.is_sorted());
+static_assert(kConstexprSortedObject.empty() && kConstexprSortedObject.is_sorted());
+static_assert(kConstexprMissingRef.is_missing() && !kConstexprMissingRef.exists() && !static_cast<bool>(kConstexprMissingRef));
 
 // Pointer types must never implicitly convert to Json(bool), and character types must never convert to Int/Uint.
 static_assert(!base::is_constructible_v<base::Json, int *>);
@@ -42,16 +67,54 @@ static_assert(base::is_constructible_v<base::Json, bool>);
 static_assert(base::is_constructible_v<base::Json, base::nullptr_t>);
 static_assert(base::is_constructible_v<base::Json, const char *>);
 
-// Const Json has no operator[](StrView) sentinel; callers use find() or contains().
+// Total Json API: subscript returns non-mutating JsonRef; unchecked as_*() and mutating shorthands are removed.
+static_assert(base::SameAs<decltype(base::declval<const base::Json &>()["k"]), base::JsonRef>);
+static_assert(base::SameAs<decltype(base::declval<const base::Json &>()[base::StrView("k")]), base::JsonRef>);
+static_assert(base::SameAs<decltype(base::declval<const base::Json &>()[0]), base::JsonRef>);
+static_assert(base::SameAs<decltype(base::declval<base::Json &>()["k"]), base::JsonRef>);
+static_assert(base::SameAs<decltype(base::declval<base::Json &>()[0]), base::JsonRef>);
+
 template <class T>
-concept HasConstLiteralSubscript = requires(const T &j) { j["k"]; };
+concept HasAsBool = requires(const T &j) { j.as_bool(); };
 template <class T>
-concept HasConstStrViewSubscript = requires(const T &j, base::StrView k) { j[k]; };
+concept HasAsI64 = requires(const T &j) { j.as_i64(); };
 template <class T>
-concept HasConstIndexSubscript = requires(const T &j, base::usize i) { j[i]; };
-static_assert(!HasConstLiteralSubscript<base::Json>);
-static_assert(!HasConstStrViewSubscript<base::Json>);
-static_assert(HasConstIndexSubscript<base::Json>);
+concept HasAsU64 = requires(const T &j) { j.as_u64(); };
+template <class T>
+concept HasAsF64 = requires(const T &j) { j.as_f64(); };
+template <class T>
+concept HasAsStr = requires(const T &j) { j.as_str(); };
+template <class T>
+concept HasAsString = requires(const T &j) { j.as_string(); };
+template <class T>
+concept HasAsArray = requires(const T &j) { j.as_array(); };
+template <class T>
+concept HasAsObject = requires(const T &j) { j.as_object(); };
+template <class T>
+concept HasJsonSet = requires(T &j) { j.set("k", 1); };
+template <class T>
+concept HasJsonPushBack = requires(T &j) { j.push_back(1); };
+template <class T>
+concept HasAssignableKeySubscript = requires(T &j) { j["k"] = 1; };
+template <class T>
+concept HasAssignableIndexSubscript = requires(T &j) { j[0] = 1; };
+template <class T>
+concept HasTryIntBool = requires(const T &j) { j.template try_int<bool>(); };
+
+static_assert(!HasAsBool<base::Json>);
+static_assert(!HasAsI64<base::Json>);
+static_assert(!HasAsU64<base::Json>);
+static_assert(!HasAsF64<base::Json>);
+static_assert(!HasAsStr<base::Json>);
+static_assert(!HasAsString<base::Json>);
+static_assert(!HasAsArray<base::Json>);
+static_assert(!HasAsObject<base::Json>);
+static_assert(!HasJsonSet<base::Json>);
+static_assert(!HasJsonPushBack<base::Json>);
+static_assert(!HasAssignableKeySubscript<base::Json>);
+static_assert(!HasAssignableIndexSubscript<base::Json>);
+static_assert(!HasTryIntBool<base::Json>);
+static_assert(!HasTryIntBool<base::JsonRef>);
 
 // --- UTF-8 validation and repair ---
 
@@ -171,7 +234,7 @@ TEST(JsonReaderTest, BomWhitespaceAndTrailingContent) {
     const base::StrView bom_ok = "\xEF\xBB\xBF {\"k\": 1} \r\n\t";
     auto ok = base::parse_json(bom_ok);
     ASSERT_TRUE(ok.has_value());
-    EXPECT_EQ((*ok)["k"].as_i64(), 1);
+    EXPECT_EQ((*ok)["k"].try_i64(), base::Optional<base::i64>(1));
 
     // Byte offset in errors reflects original input including 3-byte BOM.
     const base::StrView bom_err = "\xEF\xBB\xBF{\"k\":01}";
@@ -581,8 +644,8 @@ TEST(JsonReaderTest, ContainersMaxDepthSkipAndRawSlice) {
         // Re-parse captured raw slice.
         auto note = base::parse_json(slices[0]);
         ASSERT_TRUE(note.has_value());
-        EXPECT_EQ((*note)["type"].as_str(), "note");
-        EXPECT_EQ((*note)["pitch"].as_i64(), 60);
+        EXPECT_EQ((*note)["type"].try_str(), base::Optional<base::StrView>("note"));
+        EXPECT_EQ((*note)["pitch"].try_i64(), base::Optional<base::i64>(60));
     }
 }
 
@@ -709,16 +772,16 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
         EXPECT_TRUE(base::is_valid_utf8(dumped_scalar));
         auto roundtrip = base::parse_json(dumped_scalar);
         ASSERT_TRUE(roundtrip.has_value());
-        EXPECT_EQ(roundtrip->as_str(), "\xEF\xBF\xBD");
+        EXPECT_EQ(roundtrip->try_str(), base::Optional<base::StrView>("\xEF\xBF\xBD"));
 
-        base::Json bad_obj = base::Json::object();
+        base::JsonObject bad_obj;
         bad_obj["k\xFF"] = "v\xE2\x82!";
-        const base::String dumped_obj = base::dump_json(bad_obj);
+        const base::String dumped_obj = base::dump_json(base::Json(base::move(bad_obj)));
         EXPECT_EQ(dumped_obj, "{\"k\xEF\xBF\xBD\":\"v\xEF\xBF\xBD!\"}");
         EXPECT_TRUE(base::is_valid_utf8(dumped_obj));
         auto rt_obj = base::parse_json(dumped_obj);
         ASSERT_TRUE(rt_obj.has_value());
-        EXPECT_EQ((*rt_obj)["k\xEF\xBF\xBD"].as_str(), "v\xEF\xBF\xBD!");
+        EXPECT_EQ((*rt_obj)["k\xEF\xBF\xBD"].try_str(), base::Optional<base::StrView>("v\xEF\xBF\xBD!"));
 
         // Explicit repair_invalid_utf8 = false passes raw bytes through untouched.
         const base::String raw_out = base::dump_json(base::Json("a\xFF"
@@ -794,12 +857,12 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
         for (int i = 0; i < 40; ++i) w.end_array();
         auto parsed = base::parse_json(w.view());
         ASSERT_TRUE(parsed.has_value());
-        const base::Json *cur = &(*parsed);
+        base::JsonRef cur = parsed->ref();
         for (int i = 0; i < 40; ++i) {
-            ASSERT_TRUE(cur->is_array());
-            cur = &((*cur)[0]);
+            ASSERT_TRUE(cur.is_array());
+            cur = cur[0];
         }
-        EXPECT_EQ(cur->as_i64(), 99);
+        EXPECT_EQ(cur.try_i64(), base::Optional<base::i64>(99));
     }
 
     // Self-aliasing write_string / write_raw / key when separator triggers reallocation.
@@ -833,9 +896,9 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
             auto parsed = base::parse_json(w.view());
             ASSERT_TRUE(parsed.has_value()) << w.view().data();
             ASSERT_EQ(parsed->size(), 3u);
-            EXPECT_EQ((*parsed)[0].as_i64(), 1);
-            EXPECT_EQ((*parsed)[1].as_str(), snap_before_str.view());
-            EXPECT_EQ((*parsed)[2].as_i64(), 1);
+            EXPECT_EQ((*parsed)[0].try_i64(), base::Optional<base::i64>(1));
+            EXPECT_EQ((*parsed)[1].try_str(), base::Optional<base::StrView>(snap_before_str.view()));
+            EXPECT_EQ((*parsed)[2].try_i64(), base::Optional<base::i64>(1));
         }
 
         // Inside object: key, write_string, and write_raw aliasing w.view() across separator reallocation.
@@ -862,43 +925,51 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
 
             auto parsed = base::parse_json(w.view());
             ASSERT_TRUE(parsed.has_value()) << w.view().data();
-            EXPECT_EQ((*parsed)["seed"].as_i64(), 7);
-            EXPECT_EQ((*parsed)[expected_key.view()].as_str(), expected_val.view());
-            EXPECT_EQ((*parsed)["raw"].as_i64(), 7);
+            EXPECT_EQ((*parsed)["seed"].try_i64(), base::Optional<base::i64>(7));
+            EXPECT_EQ((*parsed)[expected_key.view()].try_str(), base::Optional<base::StrView>(expected_val.view()));
+            EXPECT_EQ((*parsed)["raw"].try_i64(), base::Optional<base::i64>(7));
         }
     }
 }
 
 TEST(JsonWriterTest, SortKeysOption) {
-    base::Json nested = base::Json::object();
-    nested["z"] = 1;
-    nested["a"] = base::Json::object();
-    nested["a"]["d"] = 4;
-    nested["a"]["b"] = 2;
-    nested["a"]["c"] = 3;
-    nested["m"] = base::Json::array();
-    nested["m"].push_back(base::Json::object());
-    nested["m"][0]["beta"] = true;
-    nested["m"][0]["alpha"] = false;
+    base::JsonObject inner_a;
+    inner_a["d"] = 4;
+    inner_a["b"] = 2;
+    inner_a["c"] = 3;
+
+    base::JsonObject m_obj;
+    m_obj["beta"] = true;
+    m_obj["alpha"] = false;
+    base::JsonArray m_arr;
+    m_arr.push_back(base::Json(base::move(m_obj)));
+
+    base::JsonObject nested_obj;
+    nested_obj["z"] = 1;
+    nested_obj["a"] = base::Json(base::move(inner_a));
+    nested_obj["m"] = base::Json(base::move(m_arr));
+    base::Json nested(base::move(nested_obj));
 
     EXPECT_EQ(base::dump_json(nested), R"({"z":1,"a":{"d":4,"b":2,"c":3},"m":[{"beta":true,"alpha":false}]})");
     EXPECT_EQ(base::dump_json(nested, {.sort_keys = true}), R"({"a":{"b":2,"c":3,"d":4},"m":[{"alpha":false,"beta":true}],"z":1})");
     // Original DOM remains unsorted.
     EXPECT_FALSE(nested.is_sorted_object());
-    EXPECT_EQ(nested.as_object().data()[0].first, "z");
+    ASSERT_NE(nested.try_object(), nullptr);
+    EXPECT_EQ(nested.try_object()->data()[0].first, "z");
 
     // > 16 keys exercises SmallVec<usize, 16> heap spill in write_dom sort_keys path.
-    base::Json wide = base::Json::object();
+    base::JsonObject wide_obj;
     for (int i = 19; i >= 0; --i) {
-        wide[base::format("k{:02d}", i)] = i;
+        wide_obj[base::format("k{:02d}", i)] = i;
     }
-    const base::String sorted_wide = base::dump_json(wide, {.sort_keys = true});
+    const base::String sorted_wide = base::dump_json(base::Json(base::move(wide_obj)), {.sort_keys = true});
     auto parsed = base::parse_json(sorted_wide);
     ASSERT_TRUE(parsed.has_value());
     ASSERT_EQ(parsed->size(), 20u);
+    ASSERT_NE(parsed->try_object(), nullptr);
     for (base::usize i = 0; i < 20; ++i) {
-        EXPECT_EQ(parsed->as_object().data()[i].first, base::format("k{:02d}", i));
-        EXPECT_EQ(parsed->as_object().data()[i].second.as_i64(), static_cast<base::i64>(i));
+        EXPECT_EQ(parsed->try_object()->data()[i].first, base::format("k{:02d}", i));
+        EXPECT_EQ(parsed->try_object()->data()[i].second.try_i64(), base::Optional<base::i64>(static_cast<base::i64>(i)));
     }
 }
 
@@ -936,7 +1007,6 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     EXPECT_TRUE(j_bool.is_bool() && !j_bool.is_number() && !j_bool.empty());
     ASSERT_TRUE(j_bool.try_bool().has_value());
     EXPECT_TRUE(*j_bool.try_bool());
-    EXPECT_TRUE(j_bool.as_bool());
     EXPECT_TRUE(j_bool.bool_or(false));
     EXPECT_EQ(j_bool.i64_or(-1), -1);
     EXPECT_FALSE(j_bool.try_i64().has_value());
@@ -949,31 +1019,27 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     EXPECT_EQ(*j_zero.try_u64(), 0u);
     ASSERT_TRUE(j_zero.try_f64().has_value());
     EXPECT_EQ(*j_zero.try_f64(), 0.0);
-    EXPECT_EQ(j_zero.as_i64(), 0);
-    EXPECT_EQ(j_zero.as_u64(), 0u);
-    EXPECT_EQ(j_zero.as_f64(), 0.0);
     EXPECT_EQ(j_zero.i64_or(-1), 0);
     EXPECT_EQ(j_zero.u64_or(99), 0u);
     EXPECT_EQ(j_zero.f64_or(-1.0), 0.0);
 
     base::Json j_i8(static_cast<base::i8>(-5));
     base::Json j_u8(static_cast<base::u8>(200));
-    EXPECT_TRUE(j_i8.is_int() && j_i8.as_i64() == -5);
-    EXPECT_TRUE(j_u8.is_uint() && j_u8.as_u64() == 200u);
+    EXPECT_TRUE(j_i8.is_int() && j_i8.try_i64() == base::Optional<base::i64>(-5));
+    EXPECT_TRUE(j_u8.is_uint() && j_u8.try_u64() == base::Optional<base::u64>(200u));
 
     base::Json j_neg(-42);
     EXPECT_TRUE(j_neg.is_int());
-    EXPECT_EQ(j_neg.as_i64(), -42);
+    EXPECT_EQ(j_neg.try_i64(), base::Optional<base::i64>(-42));
     EXPECT_FALSE(j_neg.try_u64().has_value());
     EXPECT_EQ(j_neg.u64_or(99), 99u);
-    EXPECT_EQ(j_neg.as_f64(), -42.0);
+    EXPECT_EQ(j_neg.try_f64(), base::Optional<base::f64>(-42.0));
 
     base::Json j_uint(std::numeric_limits<base::u64>::max());
     EXPECT_TRUE(j_uint.is_uint());
     ASSERT_TRUE(j_uint.try_u64().has_value());
     EXPECT_EQ(*j_uint.try_u64(), std::numeric_limits<base::u64>::max());
     EXPECT_FALSE(j_uint.try_i64().has_value());
-    EXPECT_EQ(j_uint.as_u64(), std::numeric_limits<base::u64>::max());
     EXPECT_EQ(j_uint.i64_or(-7), -7);
 
     base::Json j_dbl(3.5);
@@ -982,7 +1048,6 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     EXPECT_EQ(*j_dbl.try_f64(), 3.5);
     EXPECT_FALSE(j_dbl.try_i64().has_value());
     EXPECT_FALSE(j_dbl.try_u64().has_value());
-    EXPECT_EQ(j_dbl.as_f64(), 3.5);
     EXPECT_EQ(j_dbl.f64_or(-1.0), 3.5);
     EXPECT_EQ(j_dbl.i64_or(-1), -1);
     EXPECT_EQ(j_dbl.u64_or(99), 99u);
@@ -990,8 +1055,6 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     base::Json j_whole_dbl(42.0);
     EXPECT_EQ(j_whole_dbl.try_i64(), base::Optional<base::i64>(42));
     EXPECT_EQ(j_whole_dbl.try_u64(), base::Optional<base::u64>(42u));
-    EXPECT_EQ(j_whole_dbl.as_i64(), 42);
-    EXPECT_EQ(j_whole_dbl.as_u64(), 42u);
     EXPECT_EQ(j_whole_dbl.i64_or(-1), 42);
     EXPECT_EQ(j_whole_dbl.u64_or(99), 42u);
 
@@ -1000,7 +1063,6 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     base::Json j_str_std(std::string("std-str"));
     base::Json j_str_stdsv(std::string_view("std-sv"));
     EXPECT_TRUE(j_str_lit.is_string() && j_str_lit.size() == 5 && !j_str_lit.empty());
-    EXPECT_EQ(j_str_lit.as_str(), "hello");
     EXPECT_EQ(j_str_lit.str_or("fallback"), "hello");
     ASSERT_TRUE(j_str_lit.try_str().has_value());
     EXPECT_EQ(*j_str_lit.try_str(), "hello");
@@ -1008,9 +1070,9 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     EXPECT_EQ(*j_str_lit.try_string(), "hello");
     EXPECT_FALSE(j_zero.try_str().has_value());
     EXPECT_EQ(j_zero.try_string(), nullptr);
-    EXPECT_EQ(j_str_sv.as_str(), "world");
-    EXPECT_EQ(j_str_std.as_str(), "std-str");
-    EXPECT_EQ(j_str_stdsv.as_str(), "std-sv");
+    EXPECT_EQ(j_str_sv.try_str(), base::Optional<base::StrView>("world"));
+    EXPECT_EQ(j_str_std.try_str(), base::Optional<base::StrView>("std-str"));
+    EXPECT_EQ(j_str_stdsv.try_str(), base::Optional<base::StrView>("std-sv"));
 
     // Unambiguous zero-header comparisons against C-strings, base/std strings, scalars, and nullptr.
     EXPECT_TRUE(j_str_lit == "hello");
@@ -1028,10 +1090,10 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     EXPECT_TRUE(j_null == nullptr);
     EXPECT_TRUE(nullptr == j_null);
 
-    j_str_lit.as_string().append("!");
-    EXPECT_EQ(j_str_lit.as_str(), "hello!");
+    ASSERT_NE(j_str_lit.try_string(), nullptr);
+    j_str_lit.try_string()->append("!");
+    EXPECT_EQ(j_str_lit.try_str(), base::Optional<base::StrView>("hello!"));
     const base::Json &const_str = j_str_lit;
-    EXPECT_EQ(const_str.as_string(), "hello!");
     ASSERT_NE(const_str.try_string(), nullptr);
     EXPECT_EQ(*const_str.try_string(), "hello!");
 
@@ -1040,131 +1102,142 @@ TEST(JsonDomTest, ConstructorsZeroAllocEmptyAndAccessors) {
     const base::Json empty_obj = base::Json::object();
     const base::Json empty_sorted = base::Json::sorted_object();
     EXPECT_TRUE(empty_arr.is_array() && empty_arr.empty() && empty_arr.size() == 0);
-    EXPECT_EQ(empty_arr.as_array().data(), nullptr);
-    EXPECT_EQ(empty_arr.as_array().capacity(), 0u);
     ASSERT_NE(empty_arr.try_array(), nullptr);
+    EXPECT_EQ(empty_arr.try_array()->data(), nullptr);
+    EXPECT_EQ(empty_arr.try_array()->capacity(), 0u);
     EXPECT_EQ(empty_arr.try_object(), nullptr);
     EXPECT_TRUE(empty_obj.is_object() && !empty_obj.is_sorted_object() && empty_obj.empty());
-    EXPECT_EQ(empty_obj.as_object().data(), nullptr);
-    EXPECT_EQ(empty_obj.as_object().capacity(), 0u);
     ASSERT_NE(empty_obj.try_object(), nullptr);
+    EXPECT_EQ(empty_obj.try_object()->data(), nullptr);
+    EXPECT_EQ(empty_obj.try_object()->capacity(), 0u);
     EXPECT_EQ(empty_obj.try_array(), nullptr);
     EXPECT_TRUE(empty_sorted.is_object() && empty_sorted.is_sorted_object() && empty_sorted.empty());
-    EXPECT_TRUE(empty_sorted.as_object().is_sorted());
-    EXPECT_EQ(empty_sorted.as_object().data(), nullptr);
-    EXPECT_EQ(empty_sorted.as_object().capacity(), 0u);
+    ASSERT_NE(empty_sorted.try_object(), nullptr);
+    EXPECT_TRUE(empty_sorted.try_object()->is_sorted());
+    EXPECT_EQ(empty_sorted.try_object()->data(), nullptr);
+    EXPECT_EQ(empty_sorted.try_object()->capacity(), 0u);
 
     const base::Json copied_empty_arr = empty_arr;
     const base::Json copied_empty_sorted = empty_sorted;
-    EXPECT_EQ(copied_empty_arr.as_array().data(), nullptr);
-    EXPECT_EQ(copied_empty_sorted.as_object().data(), nullptr);
+    EXPECT_EQ(copied_empty_arr.try_array()->data(), nullptr);
+    EXPECT_EQ(copied_empty_sorted.try_object()->data(), nullptr);
     EXPECT_TRUE(copied_empty_sorted.is_sorted_object());
 
     // Parsed empty containers also stay zero-alloc.
     auto parsed_empty_arr = base::parse_json("[]");
     auto parsed_empty_obj = base::parse_json("{}", {.sort_keys = true});
     ASSERT_TRUE(parsed_empty_arr.has_value() && parsed_empty_obj.has_value());
-    EXPECT_EQ(parsed_empty_arr->as_array().data(), nullptr);
-    EXPECT_EQ(parsed_empty_obj->as_object().data(), nullptr);
+    EXPECT_EQ(parsed_empty_arr->try_array()->data(), nullptr);
+    EXPECT_EQ(parsed_empty_obj->try_object()->data(), nullptr);
     EXPECT_TRUE(parsed_empty_obj->is_sorted_object());
 
     // Explicit object/array construction + set/find/try_object/try_array accessors.
-    base::Json obj = base::Json::object();
-    obj["x"] = 10;
-    obj.set("y", 20);
+    base::JsonObject obj_builder;
+    obj_builder["x"] = 10;
+    obj_builder.set("y", 20);
+    base::Json obj(base::move(obj_builder));
     EXPECT_TRUE(obj.is_object() && !obj.is_sorted_object());
-    EXPECT_EQ(obj["x"].as_i64(), 10);
-    EXPECT_EQ(obj["y"].as_i64(), 20);
+    EXPECT_EQ(obj["x"].try_i64(), base::Optional<base::i64>(10));
+    EXPECT_EQ(obj["y"].try_i64(), base::Optional<base::i64>(20));
     EXPECT_TRUE(obj.contains("x"));
     EXPECT_FALSE(obj.contains("missing"));
     EXPECT_EQ(obj.find("missing"), nullptr);
     ASSERT_NE(obj.try_object(), nullptr);
-    EXPECT_EQ(obj.try_object()->find_value("y")->as_i64(), 20);
+    EXPECT_EQ(obj.try_object()->find_value("y")->try_i64(), base::Optional<base::i64>(20));
     EXPECT_EQ(obj.try_object()->find_value("missing"), nullptr);
 
     const base::Json &const_obj = obj;
     ASSERT_NE(const_obj.find("x"), nullptr);
-    EXPECT_EQ(const_obj.find("x")->as_i64(), 10);
+    EXPECT_EQ(const_obj.find("x")->try_i64(), base::Optional<base::i64>(10));
     EXPECT_EQ(const_obj.find("missing"), nullptr);
     ASSERT_NE(const_obj.try_object(), nullptr);
-    EXPECT_EQ(const_obj.try_object()->find_value("x")->as_i64(), 10);
+    EXPECT_EQ(const_obj.try_object()->find_value("x")->try_i64(), base::Optional<base::i64>(10));
 
-    base::Json arr = base::Json::array();
-    arr.push_back(1);
-    arr.push_back("two");
+    base::JsonArray arr_builder;
+    arr_builder.push_back(1);
+    arr_builder.push_back("two");
+    base::Json arr(base::move(arr_builder));
     ASSERT_NE(arr.try_array(), nullptr);
     arr.try_array()->emplace_back(true);
     EXPECT_TRUE(arr.is_array() && arr.size() == 3);
-    EXPECT_EQ(arr[0].as_i64(), 1);
-    EXPECT_EQ(arr[1].as_str(), "two");
-    EXPECT_TRUE(arr[2].as_bool());
-    EXPECT_EQ(arr.as_array().front().as_i64(), 1);
-    EXPECT_TRUE(arr.as_array().back().as_bool());
-    EXPECT_EQ(arr.as_array().get(1)->as_str(), "two");
-    EXPECT_EQ(arr.as_array().get(99), nullptr);
-    arr.as_array().pop_back();
+    EXPECT_EQ(arr[0].try_i64(), base::Optional<base::i64>(1));
+    EXPECT_EQ(arr[1].try_str(), base::Optional<base::StrView>("two"));
+    EXPECT_EQ(arr[2].try_bool(), base::Optional<bool>(true));
+    EXPECT_EQ(arr.try_array()->front().try_i64(), base::Optional<base::i64>(1));
+    EXPECT_EQ(arr.try_array()->back().try_bool(), base::Optional<bool>(true));
+    EXPECT_EQ(arr.try_array()->get(1)->try_str(), base::Optional<base::StrView>("two"));
+    EXPECT_EQ(arr.try_array()->get(99), nullptr);
+    arr.try_array()->pop_back();
     EXPECT_EQ(arr.size(), 2u);
 }
 
 TEST(JsonDomTest, AliasingSafeSelfAssignment) {
     // Copy-assign child object back into parent.
     {
-        base::Json root = base::Json::object();
-        root["child"] = base::Json::object();
-        root["child"]["name"] = "deep-heap-string-exceeding-23-byte-sso-buffer";
-        root["child"]["nums"] = base::Json::array();
-        root["child"]["nums"].push_back(1);
-        root["child"]["nums"].push_back(2);
-        root["other"] = "discarded";
+        base::JsonArray nums;
+        nums.push_back(1);
+        nums.push_back(2);
+        base::JsonObject child;
+        child["name"] = "deep-heap-string-exceeding-23-byte-sso-buffer";
+        child["nums"] = base::Json(base::move(nums));
+        base::JsonObject root_obj;
+        root_obj["child"] = base::Json(base::move(child));
+        root_obj["other"] = "discarded";
+        base::Json root(base::move(root_obj));
 
-        root = root["child"];
+        root = *root.find("child");
         EXPECT_TRUE(root.is_object());
-        EXPECT_EQ(root["name"].as_str(), "deep-heap-string-exceeding-23-byte-sso-buffer");
-        EXPECT_EQ(root["nums"][1].as_i64(), 2);
+        EXPECT_EQ(root["name"].try_str(), base::Optional<base::StrView>("deep-heap-string-exceeding-23-byte-sso-buffer"));
+        EXPECT_EQ(root["nums"][1].try_i64(), base::Optional<base::i64>(2));
         EXPECT_FALSE(root.contains("other"));
     }
 
-    // Move-assign child object back into parent via both operator[] and find().
+    // Move-assign child object back into parent via find().
     {
-        base::Json root = base::Json::object();
-        root["child"] = base::Json::object();
-        root["child"]["payload"] = "move-heap-string-exceeding-23-byte-sso-buffer";
-        root["child"]["flag"] = true;
-        root["sibling"] = 999;
+        base::JsonObject child;
+        child["payload"] = "move-heap-string-exceeding-23-byte-sso-buffer";
+        child["flag"] = true;
+        base::JsonObject root_obj;
+        root_obj["child"] = base::Json(base::move(child));
+        root_obj["sibling"] = 999;
+        base::Json root(base::move(root_obj));
 
         root = base::move(*root.find("child"));
         EXPECT_TRUE(root.is_object());
-        EXPECT_EQ(root["payload"].as_str(), "move-heap-string-exceeding-23-byte-sso-buffer");
-        EXPECT_TRUE(root["flag"].as_bool());
+        EXPECT_EQ(root["payload"].try_str(), base::Optional<base::StrView>("move-heap-string-exceeding-23-byte-sso-buffer"));
+        EXPECT_EQ(root["flag"].try_bool(), base::Optional<bool>(true));
         EXPECT_FALSE(root.contains("sibling"));
     }
 
-    // Move-assign array element back into parent array via as_array()[0].
+    // Move-assign array element back into parent array via try_array()[0].
     {
-        base::Json arr = base::Json::array();
-        base::Json inner = base::Json::array();
+        base::JsonArray inner;
         inner.push_back("nested-long-string-exceeding-sso-threshold");
-        arr.push_back(inner);
-        arr.push_back(42);
-        arr = base::move(arr.as_array()[0]);
+        base::JsonArray arr_builder;
+        arr_builder.push_back(base::Json(base::move(inner)));
+        arr_builder.push_back(42);
+        base::Json arr(base::move(arr_builder));
+
+        arr = base::move((*arr.try_array())[0]);
         EXPECT_TRUE(arr.is_array() && arr.size() == 1);
-        EXPECT_EQ(arr[0].as_str(), "nested-long-string-exceeding-sso-threshold");
+        EXPECT_EQ(arr[0].try_str(), base::Optional<base::StrView>("nested-long-string-exceeding-sso-threshold"));
     }
 
     // Assign parent copy into its own child: RHS copies original root before LHS inserts "self" (no spurious "self": null).
     {
-        base::Json root = base::Json::object();
-        root["a"] = 1;
-        root["msg"] = "original-root-heap-string-exceeding-sso-buffer";
+        base::JsonObject root_obj;
+        root_obj["a"] = 1;
+        root_obj["msg"] = "original-root-heap-string-exceeding-sso-buffer";
+        base::Json root(base::move(root_obj));
         const base::Json expected_snapshot = root;
-        root["self"] = root;
-        EXPECT_EQ(root["self"], expected_snapshot);
+        (*root.try_object())["self"] = root;
+        EXPECT_EQ(*root.find("self"), expected_snapshot);
         EXPECT_FALSE(root["self"].contains("self"));
         EXPECT_EQ(root["self"].size(), 2u);
-        EXPECT_EQ(root["self"]["a"].as_i64(), 1);
-        EXPECT_EQ(root["self"]["msg"].as_str(), "original-root-heap-string-exceeding-sso-buffer");
+        EXPECT_EQ(root["self"]["a"].try_i64(), base::Optional<base::i64>(1));
+        EXPECT_EQ(root["self"]["msg"].try_str(), base::Optional<base::StrView>("original-root-heap-string-exceeding-sso-buffer"));
 
-        base::Json arr = base::Json::array();
+        base::JsonArray arr;
         arr.push_back("element-long-string-exceeding-sso-capacity");
         arr.push_back(arr[0]);
         EXPECT_EQ(arr.size(), 2u);
@@ -1173,127 +1246,136 @@ TEST(JsonDomTest, AliasingSafeSelfAssignment) {
 
     // Full-capacity JsonObject: obj["new"] = obj["old"] triggers reallocation on LHS after RHS by-value copy.
     for (bool sorted : {false, true}) {
-        base::Json obj = sorted ? base::Json::sorted_object() : base::Json::object();
+        base::JsonObject obj = sorted ? base::JsonObject::sorted() : base::JsonObject::unsorted();
         obj["old"] = "heap-string-value-exceeding-23-byte-sso-buffer";
-        const base::usize cap = obj.as_object().capacity();
+        const base::usize cap = obj.capacity();
         ASSERT_GT(cap, 0u);
         for (base::usize i = 1; i < cap; ++i) {
             obj[base::format("pad_{:02d}", i)] = base::format("sibling-heap-payload-{:02d}-exceeding-sso", i);
         }
-        ASSERT_EQ(obj.size(), obj.as_object().capacity());
+        ASSERT_EQ(obj.size(), obj.capacity());
         obj["new"] = obj["old"];
         EXPECT_EQ(obj.size(), cap + 1);
-        EXPECT_EQ(obj["old"].as_str(), "heap-string-value-exceeding-23-byte-sso-buffer");
-        EXPECT_EQ(obj["new"].as_str(), "heap-string-value-exceeding-23-byte-sso-buffer");
+        EXPECT_EQ(obj["old"].try_str(), base::Optional<base::StrView>("heap-string-value-exceeding-23-byte-sso-buffer"));
+        EXPECT_EQ(obj["new"].try_str(), base::Optional<base::StrView>("heap-string-value-exceeding-23-byte-sso-buffer"));
     }
 
     // Full-capacity JsonArray: emplace_back() = arr[0] and push_back(arr[0]) survive reallocation without UAF.
     {
-        base::Json arr = base::Json::array();
+        base::JsonArray arr;
         arr.push_back("array-element-0-long-heap-string-exceeding-sso");
-        const base::usize cap = arr.as_array().capacity();
+        const base::usize cap = arr.capacity();
         ASSERT_GT(cap, 0u);
         for (base::usize i = 1; i < cap; ++i) {
             arr.push_back(base::format("array-pad-{:02d}-long-heap-string-exceeding-sso", i));
         }
-        ASSERT_EQ(arr.size(), arr.as_array().capacity());
-        arr.as_array().emplace_back() = arr[0];
+        ASSERT_EQ(arr.size(), arr.capacity());
+        arr.emplace_back() = arr[0];
         EXPECT_EQ(arr.size(), cap + 1);
-        EXPECT_EQ(arr[0].as_str(), "array-element-0-long-heap-string-exceeding-sso");
-        EXPECT_EQ(arr[cap].as_str(), "array-element-0-long-heap-string-exceeding-sso");
+        EXPECT_EQ(arr[0].try_str(), base::Optional<base::StrView>("array-element-0-long-heap-string-exceeding-sso"));
+        EXPECT_EQ(arr[cap].try_str(), base::Optional<base::StrView>("array-element-0-long-heap-string-exceeding-sso"));
 
-        while (arr.size() < arr.as_array().capacity()) {
+        while (arr.size() < arr.capacity()) {
             arr.push_back(0);
         }
-        const base::usize full_cap = arr.as_array().capacity();
-        arr.as_array().push_back(arr[0]);
+        const base::usize full_cap = arr.capacity();
+        arr.push_back(arr[0]);
         EXPECT_EQ(arr.size(), full_cap + 1);
-        EXPECT_EQ(arr[full_cap].as_str(), "array-element-0-long-heap-string-exceeding-sso");
+        EXPECT_EQ(arr[full_cap].try_str(), base::Optional<base::StrView>("array-element-0-long-heap-string-exceeding-sso"));
     }
 
-    // Copy-assign and move-assign nested JsonArray directly via as_array() ([[1, "nested"]]).
+    // Copy-assign and move-assign nested JsonArray directly via try_array() ([[1, "nested"]]).
     {
-        base::Json root = base::Json::array();
-        base::Json inner = base::Json::array();
+        base::JsonArray inner;
         inner.push_back(1);
         inner.push_back("nested-copy-heap-string-exceeding-23-byte-sso");
-        root.push_back(inner);
-        root.push_back("discarded-sibling");
+        base::JsonArray root_arr;
+        root_arr.push_back(base::Json(base::move(inner)));
+        root_arr.push_back("discarded-sibling");
+        base::Json root(base::move(root_arr));
 
-        root.as_array() = root[0].as_array();
+        *root.try_array() = *(*root.try_array())[0].try_array();
         ASSERT_EQ(root.size(), 2u);
-        EXPECT_EQ(root[0].as_i64(), 1);
-        EXPECT_EQ(root[1].as_str(), "nested-copy-heap-string-exceeding-23-byte-sso");
+        EXPECT_EQ(root[0].try_i64(), base::Optional<base::i64>(1));
+        EXPECT_EQ(root[1].try_str(), base::Optional<base::StrView>("nested-copy-heap-string-exceeding-23-byte-sso"));
     }
     {
-        base::Json root = base::Json::array();
-        base::Json inner = base::Json::array();
+        base::JsonArray inner;
         inner.push_back(1);
         inner.push_back("nested-move-heap-string-exceeding-23-byte-sso");
-        root.push_back(inner);
-        root.push_back("discarded-sibling");
+        base::JsonArray root_arr;
+        root_arr.push_back(base::Json(base::move(inner)));
+        root_arr.push_back("discarded-sibling");
+        base::Json root(base::move(root_arr));
 
-        root.as_array() = base::move(root[0].as_array());
+        *root.try_array() = base::move(*(*root.try_array())[0].try_array());
         ASSERT_EQ(root.size(), 2u);
-        EXPECT_EQ(root[0].as_i64(), 1);
-        EXPECT_EQ(root[1].as_str(), "nested-move-heap-string-exceeding-23-byte-sso");
+        EXPECT_EQ(root[0].try_i64(), base::Optional<base::i64>(1));
+        EXPECT_EQ(root[1].try_str(), base::Optional<base::StrView>("nested-move-heap-string-exceeding-23-byte-sso"));
     }
 
-    // JsonObject child-to-parent copy/move assignment via as_object() and aliased key insertion.
+    // JsonObject child-to-parent copy/move assignment via try_object() and aliased key insertion.
     {
-        base::Json root = base::Json::object();
-        root["child"] = base::Json::object();
-        root["child"]["k"] = "nested-val-long-enough-for-heap-allocation";
-        root["other"] = 123;
-        root.as_object() = root["child"].as_object();
+        base::JsonObject child;
+        child["k"] = "nested-val-long-enough-for-heap-allocation";
+        base::JsonObject root_obj;
+        root_obj["child"] = base::Json(base::move(child));
+        root_obj["other"] = 123;
+        base::Json root(base::move(root_obj));
+        *root.try_object() = *root.find("child")->try_object();
         EXPECT_EQ(root.size(), 1u);
-        EXPECT_EQ(root["k"].as_str(), "nested-val-long-enough-for-heap-allocation");
+        EXPECT_EQ(root["k"].try_str(), base::Optional<base::StrView>("nested-val-long-enough-for-heap-allocation"));
     }
     {
-        base::Json root = base::Json::object();
-        root["child"] = base::Json::object();
-        root["child"]["k"] = "nested-move-obj-long-enough-for-heap-alloc";
-        root["other"] = 123;
-        root.as_object() = base::move(root["child"].as_object());
+        base::JsonObject child;
+        child["k"] = "nested-move-obj-long-enough-for-heap-alloc";
+        base::JsonObject root_obj;
+        root_obj["child"] = base::Json(base::move(child));
+        root_obj["other"] = 123;
+        base::Json root(base::move(root_obj));
+        *root.try_object() = base::move(*root.find("child")->try_object());
         EXPECT_EQ(root.size(), 1u);
-        EXPECT_EQ(root["k"].as_str(), "nested-move-obj-long-enough-for-heap-alloc");
+        EXPECT_EQ(root["k"].try_str(), base::Optional<base::StrView>("nested-move-obj-long-enough-for-heap-alloc"));
     }
     {
         base::JsonObject obj2;
         obj2["long_key_exceeding_sso_buffer_size"] = "target_key_exceeding_sso_buffer_size";
-        obj2[obj2["long_key_exceeding_sso_buffer_size"].as_str()] = 77;
-        EXPECT_EQ(obj2["target_key_exceeding_sso_buffer_size"].as_i64(), 77);
+        obj2[obj2["long_key_exceeding_sso_buffer_size"].str_or()] = 77;
+        EXPECT_EQ(obj2["target_key_exceeding_sso_buffer_size"].try_i64(), base::Optional<base::i64>(77));
     }
 }
 
 TEST(JsonDomTest, InsertionOrderedVsSortedAndDuplicateKeyLastWins) {
     // Insertion-ordered object preserves insertion order.
-    base::Json ordered = base::Json::object();
-    ordered["z"] = 1;
-    ordered["a"] = 2;
-    ordered["m"] = 3;
-    ordered["a"] = 20; // updates in-place keeping position
+    base::JsonObject ordered_obj;
+    ordered_obj["z"] = 1;
+    ordered_obj["a"] = 2;
+    ordered_obj["m"] = 3;
+    ordered_obj["a"] = 20; // updates in-place keeping position
+    base::Json ordered(base::move(ordered_obj));
     ASSERT_EQ(ordered.size(), 3u);
     EXPECT_EQ(base::dump_json(ordered), R"({"z":1,"a":20,"m":3})");
 
     // Sorted object maintains sorted order on operator[], insert_or_assign, set, find, erase.
-    base::Json sorted = base::Json::sorted_object();
-    sorted["z"] = 1;
-    sorted["a"] = 2;
-    sorted["m"] = 3;
-    sorted.as_object().insert_or_assign("b", 4);
-    sorted.as_object().set("m", 30);
+    base::JsonObject sorted_obj = base::JsonObject::sorted();
+    sorted_obj["z"] = 1;
+    sorted_obj["a"] = 2;
+    sorted_obj["m"] = 3;
+    sorted_obj.insert_or_assign("b", 4);
+    sorted_obj.set("m", 30);
+    base::Json sorted(base::move(sorted_obj));
     EXPECT_TRUE(sorted.is_sorted_object());
     EXPECT_EQ(base::dump_json(sorted), R"({"a":2,"b":4,"m":30,"z":1})");
-    EXPECT_EQ(sorted.as_object().find("b")->second.as_i64(), 4);
-    EXPECT_EQ(sorted.as_object().find("missing"), sorted.as_object().end());
-    EXPECT_TRUE(sorted.as_object().erase("b"));
-    EXPECT_FALSE(sorted.as_object().erase("b"));
+    ASSERT_NE(sorted.try_object(), nullptr);
+    EXPECT_EQ(sorted.try_object()->find("b")->second.try_i64(), base::Optional<base::i64>(4));
+    EXPECT_EQ(sorted.try_object()->find("missing"), sorted.try_object()->end());
+    EXPECT_TRUE(sorted.try_object()->erase("b"));
+    EXPECT_FALSE(sorted.try_object()->erase("b"));
     EXPECT_EQ(base::dump_json(sorted), R"({"a":2,"m":30,"z":1})");
 
     // Calling sort_keys() on an insertion-ordered object updates is_sorted_object().
-    ordered.as_object().push_back("a", 99); // manual duplicate
-    ordered.as_object().sort_keys();
+    ordered.try_object()->push_back("a", 99); // manual duplicate
+    ordered.try_object()->sort_keys();
     EXPECT_TRUE(ordered.is_sorted_object());
     EXPECT_EQ(base::dump_json(ordered), R"({"a":99,"m":3,"z":1})");
 
@@ -1303,9 +1385,9 @@ TEST(JsonDomTest, InsertionOrderedVsSortedAndDuplicateKeyLastWins) {
     ASSERT_TRUE(p_unsorted.has_value());
     EXPECT_FALSE(p_unsorted->is_sorted_object());
     EXPECT_EQ(p_unsorted->size(), 3u);
-    EXPECT_EQ((*p_unsorted)["b"].as_i64(), 3);
-    EXPECT_EQ((*p_unsorted)["a"].as_i64(), 5);
-    EXPECT_EQ((*p_unsorted)["c"].as_i64(), 4);
+    EXPECT_EQ((*p_unsorted)["b"].try_i64(), base::Optional<base::i64>(3));
+    EXPECT_EQ((*p_unsorted)["a"].try_i64(), base::Optional<base::i64>(5));
+    EXPECT_EQ((*p_unsorted)["c"].try_i64(), base::Optional<base::i64>(4));
     EXPECT_EQ(base::dump_json(*p_unsorted), R"({"b":3,"a":5,"c":4})");
 
     auto p_sorted = base::parse_json(dup, {.sort_keys = true});
@@ -1361,42 +1443,47 @@ TEST(JsonDomTest, CrossTypeNumericAndOrderSensitiveEquality) {
     auto huge = base::parse_json("100000000000000000000");
     ASSERT_TRUE(huge.has_value());
     EXPECT_TRUE(huge->is_double());
-    EXPECT_EQ(huge->as_f64(), 1e20);
+    EXPECT_EQ(huge->try_f64(), base::Optional<base::f64>(1e20));
 }
 
 TEST(JsonDomTest, DuplicateKeyObjectEqualityIsSymmetric) {
     // Small (size <= 32) duplicate-key objects: ("x",1),("x",1) vs ("x",1),("x",2) must be false in both directions.
     {
-        base::Json a = base::Json::object();
-        a.as_object().push_back("x", 1);
-        a.as_object().push_back("x", 1);
+        base::JsonObject oa;
+        oa.push_back("x", 1);
+        oa.push_back("x", 1);
+        base::Json a(base::move(oa));
 
-        base::Json b = base::Json::object();
-        b.as_object().push_back("x", 1);
-        b.as_object().push_back("x", 2);
+        base::JsonObject ob;
+        ob.push_back("x", 1);
+        ob.push_back("x", 2);
+        base::Json b(base::move(ob));
 
         EXPECT_FALSE(a == b);
         EXPECT_FALSE(b == a);
         EXPECT_FALSE(base::json_equal(a, b, false));
         EXPECT_FALSE(base::json_equal(b, a, false));
 
-        base::Json c = base::Json::object();
-        c.as_object().push_back("x", 2);
-        c.as_object().push_back("x", 1);
+        base::JsonObject oc;
+        oc.push_back("x", 2);
+        oc.push_back("x", 1);
+        base::Json c(base::move(oc));
         EXPECT_TRUE(b == c);
         EXPECT_TRUE(c == b);
         EXPECT_FALSE(base::json_equal(b, c, true));
         EXPECT_FALSE(base::json_equal(c, b, true));
 
-        base::Json d = base::Json::object();
-        d.as_object().push_back("x", 1.0);
-        d.as_object().push_back("x", 1u);
+        base::JsonObject od;
+        od.push_back("x", 1.0);
+        od.push_back("x", 1u);
+        base::Json d(base::move(od));
         EXPECT_TRUE(a == d);
         EXPECT_TRUE(d == a);
 
-        base::Json e = base::Json::object();
-        e.as_object().push_back("x", 1);
-        e.as_object().push_back("y", 1);
+        base::JsonObject oe;
+        oe.push_back("x", 1);
+        oe.push_back("y", 1);
+        base::Json e(base::move(oe));
         EXPECT_FALSE(a == e);
         EXPECT_FALSE(e == a);
     }
@@ -1404,28 +1491,33 @@ TEST(JsonDomTest, DuplicateKeyObjectEqualityIsSymmetric) {
     // Large (size > 32) duplicate-key objects exercising hash-table duplicate detection + matched-index fallback.
     {
         constexpr int kUnique = 38;
-        base::Json big_a = base::Json::object();
-        base::Json big_b = base::Json::object();
-        base::Json big_c = base::Json::object();
-        base::Json big_unique = base::Json::object();
+        base::JsonObject oa;
+        base::JsonObject ob;
+        base::JsonObject oc;
+        base::JsonObject o_unique;
         for (int i = 0; i < kUnique; ++i) {
-            big_a.as_object().push_back(base::format("k{:02d}", i), i);
-            big_unique.as_object().push_back(base::format("k{:02d}", i), i);
+            oa.push_back(base::format("k{:02d}", i), i);
+            o_unique.push_back(base::format("k{:02d}", i), i);
         }
-        big_a.as_object().push_back("x", 1);
-        big_a.as_object().push_back("x", 1);
+        oa.push_back("x", 1);
+        oa.push_back("x", 1);
 
         for (int i = kUnique - 1; i >= 0; --i) {
-            big_b.as_object().push_back(base::format("k{:02d}", i), i);
-            big_c.as_object().push_back(base::format("k{:02d}", i), i);
+            ob.push_back(base::format("k{:02d}", i), i);
+            oc.push_back(base::format("k{:02d}", i), i);
         }
-        big_b.as_object().push_back("x", 1);
-        big_b.as_object().push_back("x", 2);
-        big_c.as_object().push_back("x", 2);
-        big_c.as_object().push_back("x", 1);
+        ob.push_back("x", 1);
+        ob.push_back("x", 2);
+        oc.push_back("x", 2);
+        oc.push_back("x", 1);
 
-        big_unique.as_object().push_back("x", 1);
-        big_unique.as_object().push_back("y", 1);
+        o_unique.push_back("x", 1);
+        o_unique.push_back("y", 1);
+
+        base::Json big_a(base::move(oa));
+        base::Json big_b(base::move(ob));
+        base::Json big_c(base::move(oc));
+        base::Json big_unique(base::move(o_unique));
 
         ASSERT_EQ(big_a.size(), 40u);
         ASSERT_EQ(big_b.size(), 40u);
@@ -1465,36 +1557,39 @@ TEST(JsonDomTest, RelocationStressAndLargeSortedDedup) {
     // Exercise TriviallyRelocatable<Json> realloc/memmove paths across Vec and SmallVec growth/erase.
     base::SmallVec<base::Json, 4> svec;
     for (int i = 0; i < 24; ++i) {
-        base::Json item = base::Json::object();
+        base::JsonArray arr;
+        arr.push_back(i * 2);
+        arr.push_back(static_cast<base::u64>(i) + 1000u);
+        base::JsonObject item;
         item["id"] = i;
         item["label"] = base::format("item-number-{:02d}-with-heap-backing-string", i);
-        item["arr"] = base::Json::array();
-        item["arr"].push_back(i * 2);
-        item["arr"].push_back(static_cast<base::u64>(i) + 1000u);
-        svec.push_back(base::move(item));
+        item["arr"] = base::Json(base::move(arr));
+        svec.push_back(base::Json(base::move(item)));
     }
     svec.erase(svec.begin() + 5, svec.begin() + 10);
     ASSERT_EQ(svec.size(), 19u);
-    EXPECT_EQ(svec[4]["id"].as_i64(), 4);
-    EXPECT_EQ(svec[5]["id"].as_i64(), 10);
-    EXPECT_EQ(svec[18]["label"].as_str(), "item-number-23-with-heap-backing-string");
+    EXPECT_EQ(svec[4]["id"].try_i64(), base::Optional<base::i64>(4));
+    EXPECT_EQ(svec[5]["id"].try_i64(), base::Optional<base::i64>(10));
+    EXPECT_EQ(svec[18]["label"].try_str(), base::Optional<base::StrView>("item-number-23-with-heap-backing-string"));
 
     // Exercise Json(JsonArray) and Json(JsonObject) ctors (empty zero-alloc + non-empty).
     base::Json empty_from_arr{base::JsonArray{}};
     base::Json empty_from_obj{base::JsonObject::sorted()};
-    EXPECT_EQ(empty_from_arr.as_array().data(), nullptr);
-    EXPECT_EQ(empty_from_obj.as_object().data(), nullptr);
+    EXPECT_EQ(empty_from_arr.try_array()->data(), nullptr);
+    EXPECT_EQ(empty_from_obj.try_object()->data(), nullptr);
     EXPECT_TRUE(empty_from_obj.is_sorted_object());
 
     // Namespace-scope base::swap for Json, JsonArray, and JsonObject.
     {
-        base::Json a = base::Json::array();
-        a.push_back(1);
-        base::Json b = base::Json::sorted_object();
-        b.set("k", "val");
+        base::JsonArray a_arr;
+        a_arr.push_back(1);
+        base::Json a(base::move(a_arr));
+        base::JsonObject b_obj = base::JsonObject::sorted();
+        b_obj.set("k", "val");
+        base::Json b(base::move(b_obj));
         base::swap(a, b);
-        EXPECT_TRUE(a.is_sorted_object() && a["k"].as_str() == "val");
-        EXPECT_TRUE(b.is_array() && b.size() == 1u && b[0].as_i64() == 1);
+        EXPECT_TRUE(a.is_sorted_object() && a["k"].try_str() == base::Optional<base::StrView>("val"));
+        EXPECT_TRUE(b.is_array() && b.size() == 1u && b[0].try_i64() == base::Optional<base::i64>(1));
 
         base::JsonArray arr1;
         arr1.push_back(10);
@@ -1504,7 +1599,7 @@ TEST(JsonDomTest, RelocationStressAndLargeSortedDedup) {
         base::swap(arr1, arr2);
         EXPECT_EQ(arr1.size(), 2u);
         EXPECT_EQ(arr2.size(), 1u);
-        EXPECT_EQ(arr1[1].as_i64(), 30);
+        EXPECT_EQ(arr1[1].try_i64(), base::Optional<base::i64>(30));
         EXPECT_NE(arr1, arr2);
 
         base::JsonObject obj1 = base::JsonObject::sorted();
@@ -1514,8 +1609,8 @@ TEST(JsonDomTest, RelocationStressAndLargeSortedDedup) {
         base::swap(obj1, obj2);
         EXPECT_FALSE(obj1.is_sorted());
         EXPECT_TRUE(obj2.is_sorted());
-        EXPECT_EQ(obj1.find_value("z")->as_i64(), 2);
-        EXPECT_EQ(obj2.find_value("a")->as_i64(), 1);
+        EXPECT_EQ(obj1.find_value("z")->try_i64(), base::Optional<base::i64>(2));
+        EXPECT_EQ(obj2.find_value("a")->try_i64(), base::Optional<base::i64>(1));
     }
 
     // 32-key object with duplicates across merge-sort threshold (> 16).
@@ -1536,11 +1631,11 @@ TEST(JsonDomTest, RelocationStressAndLargeSortedDedup) {
     ASSERT_TRUE(sorted.has_value());
     EXPECT_TRUE(sorted->is_sorted_object());
     ASSERT_EQ(sorted->size(), 26u);
-    const auto *entries = sorted->as_object().data();
+    const auto *entries = sorted->try_object()->data();
     for (base::usize i = 0; i < 26; ++i) {
         EXPECT_EQ(entries[i].first, base::format("k{:02d}", i));
         const base::i64 expected = (i % 5 == 0) ? static_cast<base::i64>(i + 1000) : static_cast<base::i64>(i);
-        EXPECT_EQ(entries[i].second.as_i64(), expected);
+        EXPECT_EQ(entries[i].second.try_i64(), base::Optional<base::i64>(expected));
     }
 }
 
@@ -1751,12 +1846,12 @@ TEST(JsonLargeObjectTest, Wide5000KeyObjectsDedupAlreadySortedAndHashEqual) {
         ASSERT_TRUE(parsed_unsorted.has_value());
         EXPECT_FALSE(parsed_unsorted->is_sorted_object());
         ASSERT_EQ(parsed_unsorted->size(), static_cast<base::usize>(kKeys));
-        const auto *entries = parsed_unsorted->as_object().data();
+        const auto *entries = parsed_unsorted->try_object()->data();
         for (int idx = 0; idx < kKeys; ++idx) {
             const int orig = (kKeys - 1) - idx;
             EXPECT_EQ(entries[idx].first, base::format("k{:04d}", orig));
             const base::i64 expected = (orig % 10 == 0) ? static_cast<base::i64>(orig + 100000) : static_cast<base::i64>(orig);
-            EXPECT_EQ(entries[idx].second.as_i64(), expected);
+            EXPECT_EQ(entries[idx].second.try_i64(), base::Optional<base::i64>(expected));
         }
 
         // Same stream parsed with sort_keys = true: strictly ascending with last-wins values.
@@ -1764,11 +1859,11 @@ TEST(JsonLargeObjectTest, Wide5000KeyObjectsDedupAlreadySortedAndHashEqual) {
         ASSERT_TRUE(parsed_sorted.has_value());
         EXPECT_TRUE(parsed_sorted->is_sorted_object());
         ASSERT_EQ(parsed_sorted->size(), static_cast<base::usize>(kKeys));
-        const auto *sentries = parsed_sorted->as_object().data();
+        const auto *sentries = parsed_sorted->try_object()->data();
         for (int i = 0; i < kKeys; ++i) {
             EXPECT_EQ(sentries[i].first, base::format("k{:04d}", i));
             const base::i64 expected = (i % 10 == 0) ? static_cast<base::i64>(i + 100000) : static_cast<base::i64>(i);
-            EXPECT_EQ(sentries[i].second.as_i64(), expected);
+            EXPECT_EQ(sentries[i].second.try_i64(), base::Optional<base::i64>(expected));
         }
 
         // Unordered equality between wide unsorted and wide sorted (exercises O(N) hash equality > 32 keys).
@@ -1790,43 +1885,46 @@ TEST(JsonLargeObjectTest, Wide5000KeyObjectsDedupAlreadySortedAndHashEqual) {
         EXPECT_TRUE(obj.is_sorted());
         EXPECT_EQ(obj.data(), before_ptr);
         EXPECT_EQ(obj.size(), static_cast<base::usize>(kKeys));
-        EXPECT_EQ(obj.find_value("k2500")->as_i64(), 2500);
+        EXPECT_EQ(obj.find_value("k2500")->try_i64(), base::Optional<base::i64>(2500));
     }
 
     // 3. Large unsorted json_equal (> 64 keys): equal, value mismatch, key mismatch, and raw duplicate mismatch.
     {
         constexpr int kN = 128;
-        base::Json a = base::Json::object();
-        base::Json b = base::Json::object();
-        a.as_object().reserve(kN);
-        b.as_object().reserve(kN);
+        base::JsonObject oa;
+        base::JsonObject ob;
+        oa.reserve(kN);
+        ob.reserve(kN);
         for (int i = 0; i < kN; ++i) {
-            a.as_object().push_back(base::format("field_{:03d}", i), i * 3);
+            oa.push_back(base::format("field_{:03d}", i), i * 3);
         }
         for (int i = kN - 1; i >= 0; --i) {
-            b.as_object().push_back(base::format("field_{:03d}", i), i * 3);
+            ob.push_back(base::format("field_{:03d}", i), i * 3);
         }
+        base::Json a(base::move(oa));
+        base::Json b(base::move(ob));
         EXPECT_TRUE(base::json_equal(a, b, false));
         EXPECT_FALSE(base::json_equal(a, b, true));
 
         // Value mismatch on one key.
-        b["field_077"] = -1;
+        (*b.try_object())["field_077"] = -1;
         EXPECT_FALSE(base::json_equal(a, b, false));
-        b["field_077"] = 77 * 3;
+        (*b.try_object())["field_077"] = 77 * 3;
         EXPECT_TRUE(base::json_equal(a, b, false));
 
         // Key mismatch (same size).
-        ASSERT_TRUE(b.as_object().erase("field_000"));
-        b["field_999"] = 0;
+        ASSERT_TRUE(b.try_object()->erase("field_000"));
+        (*b.try_object())["field_999"] = 0;
         EXPECT_FALSE(base::json_equal(a, b, false));
 
         // Duplicate key in LHS vs distinct keys in RHS of equal size must NOT compare equal.
-        base::Json dup_lhs = base::Json::object();
-        dup_lhs.as_object().reserve(kN);
-        dup_lhs.as_object().push_back("field_001", 3);
+        base::JsonObject o_dup;
+        o_dup.reserve(kN);
+        o_dup.push_back("field_001", 3);
         for (int i = 1; i < kN; ++i) {
-            dup_lhs.as_object().push_back(base::format("field_{:03d}", i), i * 3);
+            o_dup.push_back(base::format("field_{:03d}", i), i * 3);
         }
+        base::Json dup_lhs(base::move(o_dup));
         EXPECT_EQ(dup_lhs.size(), a.size());
         EXPECT_FALSE(base::json_equal(dup_lhs, a, false));
         EXPECT_FALSE(base::json_equal(a, dup_lhs, false));
@@ -1839,43 +1937,44 @@ TEST(JsonBoundaryTest, SinglePassIntegersAndTwoDigitDecimalFormatting) {
         auto p_min = base::parse_json("-9223372036854775808");
         ASSERT_TRUE(p_min.has_value());
         EXPECT_TRUE(p_min->is_int());
-        EXPECT_EQ(p_min->as_i64(), std::numeric_limits<base::i64>::min());
+        EXPECT_EQ(p_min->try_i64(), base::Optional<base::i64>(std::numeric_limits<base::i64>::min()));
 
         auto p_max = base::parse_json("9223372036854775807");
         ASSERT_TRUE(p_max.has_value());
         EXPECT_TRUE(p_max->is_int());
-        EXPECT_EQ(p_max->as_i64(), std::numeric_limits<base::i64>::max());
+        EXPECT_EQ(p_max->try_i64(), base::Optional<base::i64>(std::numeric_limits<base::i64>::max()));
 
         auto p_i64_over = base::parse_json("9223372036854775808");
         ASSERT_TRUE(p_i64_over.has_value());
         EXPECT_TRUE(p_i64_over->is_uint());
-        EXPECT_EQ(p_i64_over->as_u64(), 9223372036854775808ULL);
+        EXPECT_EQ(p_i64_over->try_u64(), base::Optional<base::u64>(9223372036854775808ULL));
 
         auto p_u64_max = base::parse_json("18446744073709551615");
         ASSERT_TRUE(p_u64_max.has_value());
         EXPECT_TRUE(p_u64_max->is_uint());
-        EXPECT_EQ(p_u64_max->as_u64(), std::numeric_limits<base::u64>::max());
+        EXPECT_EQ(p_u64_max->try_u64(), base::Optional<base::u64>(std::numeric_limits<base::u64>::max()));
 
         auto p_u64_over = base::parse_json("18446744073709551616");
         ASSERT_TRUE(p_u64_over.has_value());
         EXPECT_TRUE(p_u64_over->is_double());
-        EXPECT_EQ(p_u64_over->as_f64(), 18446744073709551616.0);
+        EXPECT_EQ(p_u64_over->try_f64(), base::Optional<base::f64>(18446744073709551616.0));
 
         auto p_i64_under = base::parse_json("-9223372036854775809");
         ASSERT_TRUE(p_i64_under.has_value());
         EXPECT_TRUE(p_i64_under->is_double());
-        EXPECT_EQ(p_i64_under->as_f64(), -9223372036854775808.0);
+        EXPECT_EQ(p_i64_under->try_f64(), base::Optional<base::f64>(-9223372036854775808.0));
 
         auto p_neg_zero = base::parse_json("-0");
         ASSERT_TRUE(p_neg_zero.has_value());
         EXPECT_TRUE(p_neg_zero->is_int());
-        EXPECT_EQ(p_neg_zero->as_i64(), 0);
+        EXPECT_EQ(p_neg_zero->try_i64(), base::Optional<base::i64>(0));
 
         auto p_neg_zero_f = base::parse_json("-0.0");
         ASSERT_TRUE(p_neg_zero_f.has_value());
         EXPECT_TRUE(p_neg_zero_f->is_double());
-        EXPECT_EQ(p_neg_zero_f->as_f64(), 0.0);
-        EXPECT_TRUE(std::signbit(p_neg_zero_f->as_f64()));
+        ASSERT_TRUE(p_neg_zero_f->try_f64().has_value());
+        EXPECT_EQ(*p_neg_zero_f->try_f64(), 0.0);
+        EXPECT_TRUE(std::signbit(*p_neg_zero_f->try_f64()));
 
         // Negative zero rejected by read_u64, accepted by read_i64.
         base::JsonReader ru("-0");
@@ -1901,6 +2000,726 @@ TEST(JsonBoundaryTest, SinglePassIntegersAndTwoDigitDecimalFormatting) {
             EXPECT_EQ(parsed, p10);
             if (exp < 19) p10 *= 10ULL;
         }
+    }
+}
+
+// --- v0.5.0 Total JsonRef, try_int<T>, visit, JsonDecodeError, and Table-Driven Runtime ---
+
+TEST(JsonDomTest, TotalJsonRefChainingAndMissingVsNull) {
+    auto parsed = base::parse_json(R"({
+        "explicit_null": null,
+        "flag": true,
+        "count": 7,
+        "nested": {
+            "items": [
+                {"name": "first", "vals": [10, 20]},
+                {"name": "second"}
+            ]
+        }
+    })");
+    ASSERT_TRUE(parsed.has_value());
+    const base::Json &root = *parsed;
+
+    // Missing vs explicit null distinction.
+    const base::JsonRef missing = root["does_not_exist"];
+    const base::JsonRef nul = root["explicit_null"];
+    EXPECT_TRUE(missing.is_missing());
+    EXPECT_FALSE(missing.exists());
+    EXPECT_FALSE(static_cast<bool>(missing));
+    EXPECT_EQ(missing.ptr(), nullptr);
+    EXPECT_EQ(missing.kind(), base::JsonKind::Null);
+    EXPECT_FALSE(missing.is_null());
+    EXPECT_FALSE(missing.is_bool());
+    EXPECT_FALSE(missing.is_int());
+    EXPECT_FALSE(missing.is_uint());
+    EXPECT_FALSE(missing.is_double());
+    EXPECT_FALSE(missing.is_number());
+    EXPECT_FALSE(missing.is_string());
+    EXPECT_FALSE(missing.is_array());
+    EXPECT_FALSE(missing.is_object());
+    EXPECT_FALSE(missing.is_sorted_object());
+    EXPECT_EQ(missing.size(), 0u);
+    EXPECT_TRUE(missing.empty());
+    EXPECT_TRUE(missing.elements().empty());
+    EXPECT_TRUE(missing.members().empty());
+    EXPECT_EQ(missing.find("x"), nullptr);
+    EXPECT_FALSE(missing.contains("x"));
+    EXPECT_FALSE(missing.try_bool().has_value());
+    EXPECT_FALSE(missing.try_i64().has_value());
+    EXPECT_FALSE(missing.try_u64().has_value());
+    EXPECT_FALSE(missing.try_f64().has_value());
+    EXPECT_FALSE(missing.try_int<int>().has_value());
+    EXPECT_FALSE(missing.try_str().has_value());
+    EXPECT_EQ(missing.try_string(), nullptr);
+    EXPECT_EQ(missing.try_array(), nullptr);
+    EXPECT_EQ(missing.try_object(), nullptr);
+    EXPECT_TRUE(missing.bool_or(true));
+    EXPECT_EQ(missing.i64_or(-3), -3);
+    EXPECT_EQ(missing.u64_or(9u), 9u);
+    EXPECT_EQ(missing.f64_or(1.25), 1.25);
+    EXPECT_EQ(missing.str_or("def"), "def");
+
+    EXPECT_FALSE(nul.is_missing());
+    EXPECT_TRUE(nul.exists());
+    EXPECT_TRUE(static_cast<bool>(nul));
+    EXPECT_NE(nul.ptr(), nullptr);
+    EXPECT_TRUE(nul.is_null());
+    EXPECT_EQ(nul.kind(), base::JsonKind::Null);
+
+    // Total chaining through valid, missing, OOB, and wrong-kind intermediates.
+    EXPECT_EQ(root["nested"]["items"][0]["vals"][1].try_i64(), base::Optional<base::i64>(20));
+    EXPECT_EQ(root["nested"]["items"][0]["name"].str_or(), "first");
+    EXPECT_TRUE(root["nested"]["items"][99]["name"].is_missing());
+    EXPECT_TRUE(root["nested"]["items"][1]["vals"][0].is_missing());
+    EXPECT_TRUE(root["count"]["not_an_object"][0].is_missing());
+    EXPECT_TRUE(root["flag"][0]["deep"].is_missing());
+    EXPECT_EQ(root["nested"]["missing"][0]["x"].i64_or(-1), -1);
+
+    // elements() and members() on both Json and JsonRef.
+    EXPECT_EQ(root.members().size(), 4u);
+    EXPECT_EQ(root.ref().members().size(), 4u);
+    EXPECT_TRUE(root.elements().empty());
+    EXPECT_EQ(root["nested"]["items"].elements().size(), 2u);
+    EXPECT_TRUE(root["nested"]["items"].members().empty());
+    EXPECT_EQ(root["nested"]["items"][0]["vals"].elements().size(), 2u);
+    EXPECT_EQ(root["nested"]["items"][0]["vals"].elements()[0].try_i64(), base::Optional<base::i64>(10));
+
+    // JsonRef constructed from nullptr / pointer.
+    const base::JsonRef from_null(nullptr);
+    EXPECT_TRUE(from_null.is_missing());
+    const base::JsonRef from_ptr(root.find("count"));
+    EXPECT_TRUE(from_ptr.exists());
+    EXPECT_EQ(from_ptr.try_int<int>(), base::Optional<int>(7));
+}
+
+TEST(JsonDomTest, StrictTryIntBoundsAndDoubleRejection) {
+    // Signed 8-bit bounds: [-128, 127].
+    EXPECT_EQ(base::Json(-128).try_int<base::i8>(), base::Optional<base::i8>(-128));
+    EXPECT_EQ(base::Json(127).try_int<base::i8>(), base::Optional<base::i8>(127));
+    EXPECT_FALSE(base::Json(-129).try_int<base::i8>().has_value());
+    EXPECT_FALSE(base::Json(128).try_int<base::i8>().has_value());
+    EXPECT_EQ(base::Json(127u).try_int<base::i8>(), base::Optional<base::i8>(127));
+    EXPECT_FALSE(base::Json(128u).try_int<base::i8>().has_value());
+
+    // Unsigned 8-bit bounds: [0, 255].
+    EXPECT_EQ(base::Json(0).try_int<base::u8>(), base::Optional<base::u8>(0u));
+    EXPECT_EQ(base::Json(255).try_int<base::u8>(), base::Optional<base::u8>(255u));
+    EXPECT_FALSE(base::Json(-1).try_int<base::u8>().has_value());
+    EXPECT_FALSE(base::Json(256).try_int<base::u8>().has_value());
+    EXPECT_EQ(base::Json(255u).try_int<base::u8>(), base::Optional<base::u8>(255u));
+    EXPECT_FALSE(base::Json(256u).try_int<base::u8>().has_value());
+
+    // 16-bit, 32-bit, and 64-bit bounds (including cross-kind Int <-> Uint).
+    EXPECT_EQ(base::Json(std::numeric_limits<base::i16>::min()).try_int<base::i16>(),
+              base::Optional<base::i16>(std::numeric_limits<base::i16>::min()));
+    EXPECT_FALSE(base::Json(static_cast<base::i64>(std::numeric_limits<base::i16>::max()) + 1).try_int<base::i16>().has_value());
+    EXPECT_EQ(base::Json(std::numeric_limits<base::u32>::max()).try_int<base::u32>(),
+              base::Optional<base::u32>(std::numeric_limits<base::u32>::max()));
+    EXPECT_FALSE(base::Json(static_cast<base::u64>(std::numeric_limits<base::u32>::max()) + 1).try_int<base::u32>().has_value());
+    EXPECT_EQ(base::Json(std::numeric_limits<base::i64>::min()).try_int<base::i64>(),
+              base::Optional<base::i64>(std::numeric_limits<base::i64>::min()));
+    EXPECT_EQ(base::Json(std::numeric_limits<base::i64>::max()).try_int<base::i64>(),
+              base::Optional<base::i64>(std::numeric_limits<base::i64>::max()));
+    EXPECT_FALSE(base::Json(std::numeric_limits<base::u64>::max()).try_int<base::i64>().has_value());
+    EXPECT_EQ(base::Json(std::numeric_limits<base::u64>::max()).try_int<base::u64>(),
+              base::Optional<base::u64>(std::numeric_limits<base::u64>::max()));
+    EXPECT_FALSE(base::Json(-1).try_int<base::u64>().has_value());
+
+    // Strict Double rejection: even integral doubles like 0.0 and 42.0 are rejected by try_int<T>().
+    for (double d : {0.0, -0.0, 1.0, 42.0, 1.5, -1.5, 1e300, std::numeric_limits<double>::quiet_NaN()}) {
+        const base::Json jd(d);
+        EXPECT_FALSE(jd.try_int<int>().has_value()) << d;
+        EXPECT_FALSE(jd.try_int<base::i64>().has_value()) << d;
+        EXPECT_FALSE(jd.try_int<base::u64>().has_value()) << d;
+        EXPECT_FALSE(jd.ref().try_int<int>().has_value()) << d;
+    }
+
+    // Non-numeric kinds rejected.
+    EXPECT_FALSE(base::Json(nullptr).try_int<int>().has_value());
+    EXPECT_FALSE(base::Json(true).try_int<int>().has_value());
+    EXPECT_FALSE(base::Json("42").try_int<int>().has_value());
+    EXPECT_FALSE(base::Json::array().try_int<int>().has_value());
+    EXPECT_FALSE(base::Json::object().try_int<int>().has_value());
+}
+
+TEST(JsonDomTest, VisitConstMutableAndJsonRef) {
+    auto tag_of = [](const auto &node) -> base::StrView {
+        return node.visit([](const auto &v) -> base::StrView {
+            using T = base::remove_cvref_t<decltype(v)>;
+            if constexpr (base::SameAs<T, base::nullptr_t>)
+                return "null";
+            else if constexpr (base::SameAs<T, bool>)
+                return v ? "true" : "false";
+            else if constexpr (base::SameAs<T, base::i64>)
+                return "i64";
+            else if constexpr (base::SameAs<T, base::u64>)
+                return "u64";
+            else if constexpr (base::SameAs<T, base::f64>)
+                return "f64";
+            else if constexpr (base::SameAs<T, base::String>)
+                return "string";
+            else if constexpr (base::SameAs<T, base::JsonArray>)
+                return "array";
+            else if constexpr (base::SameAs<T, base::JsonObject>)
+                return "object";
+            else
+                return "unexpected";
+        });
+    };
+
+    const base::Json j_null;
+    const base::Json j_true(true);
+    const base::Json j_i(-5);
+    const base::Json j_u(5u);
+    const base::Json j_d(2.5);
+    const base::Json j_s("hi");
+    const base::Json j_a = base::Json::array();
+    const base::Json j_o = base::Json::object();
+
+    EXPECT_EQ(tag_of(j_null), "null");
+    EXPECT_EQ(tag_of(j_true), "true");
+    EXPECT_EQ(tag_of(j_i), "i64");
+    EXPECT_EQ(tag_of(j_u), "u64");
+    EXPECT_EQ(tag_of(j_d), "f64");
+    EXPECT_EQ(tag_of(j_s), "string");
+    EXPECT_EQ(tag_of(j_a), "array");
+    EXPECT_EQ(tag_of(j_o), "object");
+
+    // JsonRef dispatches nullptr_t for both missing and Null.
+    EXPECT_EQ(tag_of(base::JsonRef{}), "null");
+    EXPECT_EQ(tag_of(j_null.ref()), "null");
+    EXPECT_EQ(tag_of(j_s.ref()), "string");
+    EXPECT_EQ(tag_of(j_o.ref()), "object");
+
+    // Mutable visit allows in-place mutation.
+    base::Json mut_i(10);
+    mut_i.visit([](auto &v) {
+        if constexpr (base::SameAs<base::remove_cvref_t<decltype(v)>, base::i64>) v += 5;
+    });
+    EXPECT_EQ(mut_i.try_i64(), base::Optional<base::i64>(15));
+
+    base::Json mut_arr = base::Json::array();
+    mut_arr.visit([](auto &v) {
+        if constexpr (base::SameAs<base::remove_cvref_t<decltype(v)>, base::JsonArray>) v.push_back("added");
+    });
+    EXPECT_EQ(mut_arr.size(), 1u);
+    EXPECT_EQ(mut_arr[0].try_str(), base::Optional<base::StrView>("added"));
+}
+
+TEST(JsonReaderTest, AccessorsAndKeyOffsetTracking) {
+    const base::StrView doc = "\xEF\xBB\xBF{\n  \"alpha\": 1,\n  \"\": 2,\n  \"b\\nc\": 3\n}";
+    base::JsonReadOptions opts;
+    opts.max_depth = 32;
+    base::JsonReader r(doc, opts);
+    EXPECT_EQ(r.input(), doc);
+    EXPECT_EQ(r.options().max_depth, 32u);
+
+    ASSERT_TRUE(r.begin_object());
+    bool first = true;
+    base::String key;
+    base::usize key_start = 0;
+
+    ASSERT_TRUE(r.next_object_key_with_offset(first, key, key_start));
+    EXPECT_EQ(key, "alpha");
+    EXPECT_EQ(doc[key_start], 'a');
+    EXPECT_EQ(doc[key_start - 1], '"');
+    int v = 0;
+    ASSERT_TRUE(r.read_int(v));
+    EXPECT_EQ(v, 1);
+
+    ASSERT_TRUE(r.next_object_key_with_offset(first, key, key_start));
+    EXPECT_EQ(key, "");
+    EXPECT_EQ(doc[key_start], '"');
+    EXPECT_EQ(doc[key_start - 1], '"');
+    ASSERT_TRUE(r.read_int(v));
+    EXPECT_EQ(v, 2);
+
+    ASSERT_TRUE(r.next_object_key_with_offset(first, key, key_start));
+    EXPECT_EQ(key, "b\nc");
+    EXPECT_EQ(doc[key_start], 'b');
+    EXPECT_EQ(doc[key_start - 1], '"');
+    ASSERT_TRUE(r.read_int(v));
+    EXPECT_EQ(v, 3);
+
+    EXPECT_FALSE(r.next_object_key_with_offset(first, key, key_start));
+    EXPECT_FALSE(r.has_error());
+    EXPECT_TRUE(r.expect_eof());
+}
+
+TEST(JsonErrorTest, DecodeErrorPathPrependingAndFormatting) {
+    EXPECT_EQ(base::json_error_code_name(base::JsonErrorCode::DuplicateKey), "DuplicateKey");
+
+    base::JsonDecodeError err;
+    EXPECT_FALSE(static_cast<bool>(err));
+    err.code = base::JsonErrorCode::NumberOutOfRange;
+    err.offset = 24;
+    err.detail = "integer out of range";
+    EXPECT_TRUE(static_cast<bool>(err));
+
+    err.prepend_field("volume_db");
+    EXPECT_EQ(err.path, "volume_db");
+    err.prepend_index(1);
+    EXPECT_EQ(err.path, "[1].volume_db");
+    err.prepend_index(0);
+    EXPECT_EQ(err.path, "[0][1].volume_db");
+    err.prepend_field("tracks");
+    EXPECT_EQ(err.path, "tracks[0][1].volume_db");
+    err.prepend_field("options");
+    EXPECT_EQ(err.path, "options.tracks[0][1].volume_db");
+
+    // Empty path -> prepend_index.
+    base::JsonDecodeError idx_err;
+    idx_err.prepend_index(3);
+    EXPECT_EQ(idx_err.path, "[3]");
+    idx_err.prepend_field("arr");
+    EXPECT_EQ(idx_err.path, "arr[3]");
+
+    // Formatting without source input (DOM decode error).
+    const base::String dom_fmt = base::format_json_error(err);
+    EXPECT_EQ(dom_fmt, "NumberOutOfRange at options.tracks[0][1].volume_db: integer out of range");
+
+    // Formatting with source input (text decode error with line:col and caret).
+    const base::StrView src = "{\"options\":{\"tracks\":[[{\"volume_db\":999999}]]}}";
+    err.offset = 36;
+    const base::String text_fmt = base::format_json_error(err, src);
+    EXPECT_TRUE(text_fmt.starts_with("1:37: NumberOutOfRange at options.tracks[0][1].volume_db: integer out of range\n"));
+    EXPECT_TRUE(text_fmt.ends_with("^"));
+}
+
+TEST(JsonTableRuntimeTest, DecodeEncodeObjectTextAndDom) {
+    struct SampleObj {
+        int id = 0;
+        base::String label{"default_label"};
+        base::Optional<int> opt{};
+        int nullable_state = 0; // 0 = absent, 1 = null, 2 = value
+        int nullable_val = 0;
+        int skipped = 999;
+    };
+
+    auto read_id_text = [](base::JsonReader &r, void *p, base::JsonDecodeError &) -> bool {
+        return r.read_int(static_cast<SampleObj *>(p)->id);
+    };
+    auto read_id_dom = [](base::JsonRef ref, void *p, base::JsonDecodeError &err) -> bool {
+        if (auto v = ref.try_int<int>()) {
+            static_cast<SampleObj *>(p)->id = *v;
+            return true;
+        }
+        err.code = base::JsonErrorCode::ExpectedInt;
+        err.detail = "expected int";
+        return false;
+    };
+    auto write_id = [](base::JsonWriter &w, const void *p) { w.write_int(static_cast<const SampleObj *>(p)->id); };
+
+    auto read_label_text = [](base::JsonReader &r, void *p, base::JsonDecodeError &) -> bool {
+        return r.read_string(static_cast<SampleObj *>(p)->label);
+    };
+    auto read_label_dom = [](base::JsonRef ref, void *p, base::JsonDecodeError &err) -> bool {
+        if (auto v = ref.try_str()) {
+            static_cast<SampleObj *>(p)->label.assign(*v);
+            return true;
+        }
+        err.code = base::JsonErrorCode::ExpectedString;
+        err.detail = "expected string";
+        return false;
+    };
+    auto write_label = [](base::JsonWriter &w, const void *p) { w.write_string(static_cast<const SampleObj *>(p)->label.view()); };
+
+    auto read_opt_text = [](base::JsonReader &r, void *p, base::JsonDecodeError &) -> bool {
+        auto &opt = static_cast<SampleObj *>(p)->opt;
+        if (r.peek() == base::JsonToken::Null) {
+            opt.reset();
+            return r.read_null();
+        }
+        int v = 0;
+        if (!r.read_int(v)) return false;
+        opt = v;
+        return true;
+    };
+    auto read_opt_dom = [](base::JsonRef ref, void *p, base::JsonDecodeError &err) -> bool {
+        auto &opt = static_cast<SampleObj *>(p)->opt;
+        if (ref.is_null()) {
+            opt.reset();
+            return true;
+        }
+        if (auto v = ref.try_int<int>()) {
+            opt = *v;
+            return true;
+        }
+        err.code = base::JsonErrorCode::ExpectedInt;
+        err.detail = "expected int";
+        return false;
+    };
+    auto write_opt = [](base::JsonWriter &w, const void *p) { w.write_int(*static_cast<const SampleObj *>(p)->opt); };
+    auto is_opt_present = [](const void *p) -> bool { return static_cast<const SampleObj *>(p)->opt.has_value(); };
+
+    auto read_nullable_text = [](base::JsonReader &r, void *p, base::JsonDecodeError &) -> bool {
+        auto *o = static_cast<SampleObj *>(p);
+        if (r.peek() == base::JsonToken::Null) {
+            o->nullable_state = 1;
+            return r.read_null();
+        }
+        if (!r.read_int(o->nullable_val)) return false;
+        o->nullable_state = 2;
+        return true;
+    };
+    auto read_nullable_dom = [](base::JsonRef ref, void *p, base::JsonDecodeError &err) -> bool {
+        auto *o = static_cast<SampleObj *>(p);
+        if (ref.is_null()) {
+            o->nullable_state = 1;
+            return true;
+        }
+        if (auto v = ref.try_int<int>()) {
+            o->nullable_state = 2;
+            o->nullable_val = *v;
+            return true;
+        }
+        err.code = base::JsonErrorCode::ExpectedInt;
+        err.detail = "expected int";
+        return false;
+    };
+    auto write_nullable = [](base::JsonWriter &w, const void *p) {
+        const auto *o = static_cast<const SampleObj *>(p);
+        if (o->nullable_state == 1)
+            w.write_null();
+        else
+            w.write_int(o->nullable_val);
+    };
+    auto is_nullable_present = [](const void *p) -> bool { return static_cast<const SampleObj *>(p)->nullable_state != 0; };
+
+    const base::detail::JsonFieldDesc fields[] = {
+        {.name = "type", .flags = base::detail::kFieldConstTag | base::detail::kFieldRequired, .const_value = "sample"},
+        {.name = "id", .flags = base::detail::kFieldRequired, .read_text = read_id_text, .read_dom = read_id_dom, .write = write_id},
+        {.name = "label",
+         .flags = base::detail::kFieldDefaultable,
+         .read_text = read_label_text,
+         .read_dom = read_label_dom,
+         .write = write_label},
+        {.name = "opt",
+         .flags = base::detail::kFieldOptional,
+         .read_text = read_opt_text,
+         .read_dom = read_opt_dom,
+         .write = write_opt,
+         .is_present = is_opt_present},
+        {.name = "nullable",
+         .flags = base::detail::kFieldNullable | base::detail::kFieldEmitNull,
+         .read_text = read_nullable_text,
+         .read_dom = read_nullable_dom,
+         .write = write_nullable,
+         .is_present = is_nullable_present},
+        {.name = "skipped", .flags = base::detail::kFieldSkip},
+    };
+    const base::StrView ignored[] = {"_c"};
+    base::detail::JsonObjectDesc desc{};
+    desc.fields = fields;
+    desc.ignored_keys = ignored;
+    desc.validate = [](const void *p, base::JsonDecodeError &err) -> bool {
+        if (static_cast<const SampleObj *>(p)->id < 0) {
+            err.code = base::JsonErrorCode::ConstraintViolated;
+            err.detail = "id must be non-negative";
+            return false;
+        }
+        return true;
+    };
+
+    // In-order & out-of-order + ignored key + defaultable + absent nullable + text/DOM parity.
+    {
+        const base::StrView src = R"({"_c":"comment","id":42,"type":"sample","opt":null})";
+        SampleObj t_obj{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        ASSERT_TRUE(base::detail::decode_object_text(r, desc, &t_obj, err));
+        EXPECT_TRUE(r.expect_eof());
+        EXPECT_EQ(t_obj.id, 42);
+        EXPECT_EQ(t_obj.label, "default_label");
+        EXPECT_FALSE(t_obj.opt.has_value());
+        EXPECT_EQ(t_obj.nullable_state, 0);
+
+        auto dom = base::parse_json(src);
+        ASSERT_TRUE(dom.has_value());
+        SampleObj d_obj{};
+        base::JsonDecodeError d_err;
+        ASSERT_TRUE(base::detail::decode_object_dom(dom->ref(), desc, &d_obj, d_err));
+        EXPECT_EQ(d_obj.id, 42);
+        EXPECT_EQ(d_obj.label, "default_label");
+        EXPECT_FALSE(d_obj.opt.has_value());
+        EXPECT_EQ(d_obj.nullable_state, 0);
+
+        // Encode declared order: skips skipped, omits empty opt and absent nullable (even with kFieldEmitNull on nullable!).
+        base::JsonWriter w;
+        base::detail::encode_object(w, desc, &t_obj);
+        EXPECT_EQ(w.view(), R"({"type":"sample","id":42,"label":"default_label"})");
+
+        // Encode sorted order + nullable explicit null.
+        t_obj.nullable_state = 1;
+        desc.sort_output = true;
+        base::JsonWriter ws;
+        base::detail::encode_object(ws, desc, &t_obj);
+        EXPECT_EQ(ws.view(), R"({"id":42,"label":"default_label","nullable":null,"type":"sample"})");
+        desc.sort_output = false;
+    }
+
+    // kFieldOptional | kFieldEmitNull writes null when empty.
+    {
+        base::detail::JsonFieldDesc emit_fields[6];
+        for (base::usize i = 0; i < 6; ++i) emit_fields[i] = fields[i];
+        emit_fields[3].flags |= base::detail::kFieldEmitNull;
+        base::detail::JsonObjectDesc emit_desc = desc;
+        emit_desc.fields = emit_fields;
+        SampleObj s{};
+        s.id = 5;
+        base::JsonWriter w;
+        base::detail::encode_object(w, emit_desc, &s);
+        EXPECT_EQ(w.view(), R"({"type":"sample","id":5,"label":"default_label","opt":null})");
+    }
+
+    // Unknown key (and kFieldSkip key in input) rejected with exact key_start offset.
+    {
+        const base::StrView src = R"({"type":"sample","id":1,"skipped":2})";
+        SampleObj o{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_object_text(r, desc, &o, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::UnknownKey);
+        EXPECT_EQ(err.path, "skipped");
+        EXPECT_EQ(src[err.offset], 's');
+    }
+
+    // Duplicate key rejected with exact key_start offset; allowed when allow_duplicate = true.
+    {
+        const base::StrView src = R"({"type":"sample","id":1,"id":2})";
+        SampleObj o{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_object_text(r, desc, &o, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::DuplicateKey);
+        EXPECT_EQ(err.path, "id");
+        EXPECT_EQ(err.offset, 25u);
+
+        base::detail::JsonObjectDesc dup_ok = desc;
+        dup_ok.allow_duplicate = true;
+        SampleObj o2{};
+        base::JsonReader r2(src);
+        base::JsonDecodeError err2;
+        ASSERT_TRUE(base::detail::decode_object_text(r2, dup_ok, &o2, err2));
+        EXPECT_EQ(o2.id, 2);
+    }
+
+    // Missing required key points to obj_start.
+    {
+        const base::StrView src = R"(   {"type":"sample"})";
+        SampleObj o{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_object_text(r, desc, &o, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::MissingKey);
+        EXPECT_EQ(err.path, "id");
+        EXPECT_EQ(err.offset, 3u);
+    }
+
+    // Const tag mismatch.
+    {
+        const base::StrView src = R"({"type":"wrong","id":1})";
+        SampleObj o{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_object_text(r, desc, &o, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(err.path, "type");
+        EXPECT_EQ(src[err.offset], '"');
+    }
+
+    // Cross-field validate failure sets offset to obj_start when validate left it 0.
+    {
+        const base::StrView src = R"(  {"type":"sample","id":-5})";
+        SampleObj o{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_object_text(r, desc, &o, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(err.offset, 2u);
+        EXPECT_EQ(err.detail, "id must be non-negative");
+    }
+
+    // > 64 fields exercises heap/SmallVec bitset fallback.
+    {
+        constexpr base::usize kWide = 70;
+        base::Vec<base::String> names;
+        base::Vec<base::detail::JsonFieldDesc> wide_fields;
+        names.reserve(kWide);
+        wide_fields.reserve(kWide);
+        int seen_sum = 0;
+        for (base::usize i = 0; i < kWide; ++i) {
+            names.push_back(base::format("f{:02d}", static_cast<int>(i)));
+        }
+        auto read_any_int = [](base::JsonReader &r, void *p, base::JsonDecodeError &) -> bool {
+            int v = 0;
+            if (!r.read_int(v)) return false;
+            *static_cast<int *>(p) += v;
+            return true;
+        };
+        auto read_any_int_dom = [](base::JsonRef ref, void *p, base::JsonDecodeError &err) -> bool {
+            if (auto v = ref.try_int<int>()) {
+                *static_cast<int *>(p) += *v;
+                return true;
+            }
+            err.code = base::JsonErrorCode::ExpectedInt;
+            return false;
+        };
+        for (base::usize i = 0; i < kWide; ++i) {
+            wide_fields.push_back(
+                {.name = names[i].view(), .flags = base::detail::kFieldRequired, .read_text = read_any_int, .read_dom = read_any_int_dom});
+        }
+        base::detail::JsonObjectDesc wide_desc{};
+        wide_desc.fields = base::Span<const base::detail::JsonFieldDesc>(wide_fields.data(), wide_fields.size());
+
+        base::JsonWriter w;
+        w.begin_object();
+        for (base::usize i = 0; i < kWide; ++i) {
+            w.key(names[i].view());
+            w.write_int(1);
+        }
+        w.end_object();
+
+        base::JsonReader r(w.view());
+        base::JsonDecodeError err;
+        ASSERT_TRUE(base::detail::decode_object_text(r, wide_desc, &seen_sum, err));
+        EXPECT_EQ(seen_sum, static_cast<int>(kWide));
+
+        // Duplicate on field #69 caught by >64 bitset.
+        base::JsonWriter w_dup;
+        w_dup.begin_object();
+        w_dup.key("f69");
+        w_dup.write_int(1);
+        w_dup.key("f69");
+        w_dup.write_int(2);
+        w_dup.end_object();
+        base::JsonReader r_dup(w_dup.view());
+        base::JsonDecodeError dup_err;
+        EXPECT_FALSE(base::detail::decode_object_text(r_dup, wide_desc, &seen_sum, dup_err));
+        EXPECT_EQ(dup_err.code, base::JsonErrorCode::DuplicateKey);
+        EXPECT_EQ(dup_err.path, "f69");
+    }
+}
+
+TEST(JsonTableRuntimeTest, DecodeTaggedTextAndDom) {
+    struct TaggedResult {
+        base::usize alt = 99;
+        int val = 0;
+    };
+
+    const base::StrView tags[] = {"note", "rest", ""};
+    auto decode_alt_text = [](base::usize idx, base::JsonReader &sub, void *p, base::JsonDecodeError &err) -> bool {
+        auto *res = static_cast<TaggedResult *>(p);
+        res->alt = idx;
+        auto read_v = [](base::JsonReader &r, void *q, base::JsonDecodeError &) -> bool {
+            return r.read_int(static_cast<TaggedResult *>(q)->val);
+        };
+        const base::detail::JsonFieldDesc f_note[] = {
+            {.name = "type", .flags = base::detail::kFieldConstTag | base::detail::kFieldRequired, .const_value = "note"},
+            {.name = "pitch", .flags = base::detail::kFieldRequired, .read_text = read_v},
+        };
+        const base::detail::JsonFieldDesc f_rest[] = {
+            {.name = "type", .flags = base::detail::kFieldConstTag | base::detail::kFieldRequired, .const_value = "rest"},
+            {.name = "dur", .flags = base::detail::kFieldRequired, .read_text = read_v},
+        };
+        const base::detail::JsonFieldDesc f_untagged[] = {
+            {.name = "val", .flags = base::detail::kFieldRequired, .read_text = read_v},
+        };
+        base::detail::JsonObjectDesc d{};
+        if (idx == 0)
+            d.fields = f_note;
+        else if (idx == 1)
+            d.fields = f_rest;
+        else {
+            d.fields = f_untagged;
+            d.allow_unknown = true;
+        }
+        return base::detail::decode_object_text(sub, d, res, err);
+    };
+    auto decode_alt_dom = [](base::usize idx, base::JsonRef sub, void *p, base::JsonDecodeError &err) -> bool {
+        auto *res = static_cast<TaggedResult *>(p);
+        res->alt = idx;
+        const base::StrView key = (idx == 0) ? "pitch" : (idx == 1 ? "dur" : "val");
+        if (auto v = sub[key].try_int<int>()) {
+            res->val = *v;
+            return true;
+        }
+        err.code = base::JsonErrorCode::ExpectedInt;
+        err.detail = "expected int";
+        err.prepend_field(key);
+        return false;
+    };
+
+    // Nested inside array: verify exact match AND inner error offset shifted by obj_start relative to outer input.
+    {
+        const base::StrView doc = R"([ {"pitch":60,"type":"note"}, {"type":"rest","dur":"bad"} ])";
+        base::JsonReader r(doc);
+        ASSERT_TRUE(r.begin_array());
+        bool first = true;
+
+        ASSERT_TRUE(r.next_array_elem(first));
+        TaggedResult r0{};
+        base::JsonDecodeError e0;
+        ASSERT_TRUE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text, &r0, e0));
+        EXPECT_EQ(r0.alt, 0u);
+        EXPECT_EQ(r0.val, 60);
+
+        ASSERT_TRUE(r.next_array_elem(first));
+        TaggedResult r1{};
+        base::JsonDecodeError e1;
+        EXPECT_FALSE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text, &r1, e1));
+        EXPECT_EQ(e1.code, base::JsonErrorCode::ExpectedInt);
+        EXPECT_EQ(e1.path, "dur");
+        // Verify err.offset points directly at `"bad"` in outer doc!
+        EXPECT_EQ(doc.substr(e1.offset, 5), "\"bad\"");
+    }
+
+    // Absent tag and null tag both select default_idx when provided; fail cleanly when no default.
+    for (base::StrView src : {R"({"val":77})", R"({"type":null,"val":77})"}) {
+        TaggedResult tr{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        ASSERT_TRUE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text, &tr, err));
+        EXPECT_EQ(tr.alt, 2u);
+        EXPECT_EQ(tr.val, 77);
+
+        auto dom = base::parse_json(src);
+        ASSERT_TRUE(dom.has_value());
+        TaggedResult dr{};
+        base::JsonDecodeError derr;
+        ASSERT_TRUE(base::detail::decode_tagged_dom(dom->ref(), "type", tags, base::Optional<base::usize>(2), decode_alt_dom, &dr, derr));
+        EXPECT_EQ(dr.alt, 2u);
+        EXPECT_EQ(dr.val, 77);
+
+        // Without default_idx: rejected.
+        TaggedResult fail_tr{};
+        base::JsonReader fr(src);
+        base::JsonDecodeError ferr;
+        EXPECT_FALSE(base::detail::decode_tagged_text(fr, "type", tags, base::nullopt, decode_alt_text, &fail_tr, ferr));
+        EXPECT_EQ(ferr.path, "type");
+
+        TaggedResult fail_dr{};
+        base::JsonDecodeError fderr;
+        EXPECT_FALSE(base::detail::decode_tagged_dom(dom->ref(), "type", tags, base::nullopt, decode_alt_dom, &fail_dr, fderr));
+        EXPECT_EQ(fderr.path, "type");
+    }
+
+    // Unknown tag and empty string tag (when "" is placeholder for default_idx) rejected.
+    for (base::StrView src : {R"({"type":"mystery"})", R"({"type":""})"}) {
+        TaggedResult tr{};
+        base::JsonReader r(src);
+        base::JsonDecodeError err;
+        EXPECT_FALSE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text, &tr, err));
+        EXPECT_EQ(err.code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(err.path, "type");
+
+        auto dom = base::parse_json(src);
+        ASSERT_TRUE(dom.has_value());
+        TaggedResult dr{};
+        base::JsonDecodeError derr;
+        EXPECT_FALSE(base::detail::decode_tagged_dom(dom->ref(), "type", tags, base::Optional<base::usize>(2), decode_alt_dom, &dr, derr));
+        EXPECT_EQ(derr.code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(derr.path, "type");
     }
 }
 

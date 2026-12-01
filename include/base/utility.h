@@ -6,12 +6,6 @@ namespace base::detail {
 
 struct PlacementTag {};
 
-inline constexpr void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-    if (!cond) __builtin_trap();
-#endif
-}
-
 } // namespace base::detail
 
 // Tagged placement new/delete (standard user-defined placement allocation
@@ -47,10 +41,16 @@ template <class T>
 }
 
 template <class T, class U = T>
-constexpr T exchange(T &obj, U &&new_val) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_assignable_v<T &, U>) {
+[[nodiscard]] constexpr T exchange(T &obj, U &&new_val) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_assignable_v<T &, U>) {
     T old = base::move(obj);
     obj = base::forward<U>(new_val);
     return old;
+}
+
+template <class To, class From>
+    requires(sizeof(To) == sizeof(From) && is_trivially_copyable_v<To> && is_trivially_copyable_v<From>)
+[[nodiscard]] constexpr To bit_cast(const From &from) noexcept {
+    return __builtin_bit_cast(To, from);
 }
 
 template <class T>
@@ -69,6 +69,28 @@ constexpr void swap(T (&a)[N], T (&b)[N]) noexcept(noexcept(base::swap(a[0], b[0
     }
 }
 
+namespace detail::adl_swap_impl {
+
+template <class T>
+void swap(T &, T &) = delete;
+
+template <class T>
+concept HasAdlSwap = requires(T &a, T &b) { swap(a, b); };
+
+template <class T>
+    requires(HasAdlSwap<T>)
+constexpr void adl_swap(T &a, T &b) noexcept(noexcept(swap(a, b))) {
+    swap(a, b);
+}
+
+template <class T>
+    requires(!HasAdlSwap<T> && requires(T &a, T &b) { base::swap(a, b); })
+constexpr void adl_swap(T &a, T &b) noexcept(noexcept(base::swap(a, b))) {
+    base::swap(a, b);
+}
+
+} // namespace detail::adl_swap_impl
+
 struct InPlaceT {
     explicit constexpr InPlaceT() = default;
 };
@@ -85,9 +107,10 @@ struct Pair {
     A first;
     B second;
 
-    constexpr void swap(Pair &other) noexcept(noexcept(base::swap(first, other.first)) && noexcept(base::swap(second, other.second))) {
-        base::swap(first, other.first);
-        base::swap(second, other.second);
+    constexpr void swap(Pair &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(first, other.first)) &&
+                                              noexcept(detail::adl_swap_impl::adl_swap(second, other.second))) {
+        detail::adl_swap_impl::adl_swap(first, other.first);
+        detail::adl_swap_impl::adl_swap(second, other.second);
     }
 
     friend constexpr bool operator==(const Pair &lhs, const Pair &rhs) = default;

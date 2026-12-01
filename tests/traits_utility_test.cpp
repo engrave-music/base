@@ -166,6 +166,18 @@ constexpr int constexpr_utility_suite() {
 
 static_assert(constexpr_utility_suite() == 53);
 
+// bit_cast constexpr checks and constraints.
+static_assert(base::bit_cast<base::u32>(1.0f) == 0x3f800000u);
+static_assert(base::bit_cast<float>(0x3f800000u) == 1.0f);
+static_assert(base::bit_cast<base::u64>(-0.0) == 0x8000000000000000ULL);
+
+template <class To, class From>
+concept CanBitCast = requires(const From &f) { base::bit_cast<To>(f); };
+
+static_assert(CanBitCast<base::u32, float>);
+static_assert(!CanBitCast<base::u64, float>);
+static_assert(!CanBitCast<base::u32, MoveOnly>);
+
 TEST(TraitsUtilityTest, MoveForwardExchangeSwap) {
     MoveOnly a(10);
     MoveOnly b(20);

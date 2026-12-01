@@ -19,9 +19,9 @@ namespace base {
 
 #if defined(_WIN32)
 
-static_assert(sizeof(SRWLOCK) <= 64);
+static_assert(sizeof(SRWLOCK) <= 8);
 static_assert(alignof(SRWLOCK) <= 8);
-static_assert(sizeof(CONDITION_VARIABLE) <= 64);
+static_assert(sizeof(CONDITION_VARIABLE) <= 8);
 static_assert(alignof(CONDITION_VARIABLE) <= 8);
 
 namespace {

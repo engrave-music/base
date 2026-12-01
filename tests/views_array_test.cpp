@@ -66,7 +66,39 @@ constexpr bool constexpr_str_view_checks() {
     base::StrView trimmed = sv;
     trimmed.remove_prefix(7);
     trimmed.remove_suffix(7);
-    return trimmed == "engrave";
+    if (trimmed != "engrave") return false;
+
+    if (sv.get(0) != 'h' || sv.get(20) != '!' || sv.get(21).has_value()) return false;
+    if (sv.strip_prefix("hello, ") != base::StrView("engrave world!")) return false;
+    if (sv.strip_prefix("nope").has_value()) return false;
+    if (sv.strip_prefix('h') != base::StrView("ello, engrave world!")) return false;
+    if (sv.strip_suffix(" world!") != base::StrView("hello, engrave")) return false;
+    if (sv.strip_suffix("nope").has_value()) return false;
+    if (sv.strip_suffix('!') != base::StrView("hello, engrave world")) return false;
+
+    base::StrView ws = " \t\r\n hello world \v\f ";
+    if (ws.trim_start() != "hello world \v\f ") return false;
+    if (ws.trim_end() != " \t\r\n hello world") return false;
+    if (ws.trim() != "hello world") return false;
+    if (base::StrView("   ").trim() != "") return false;
+    if (base::StrView("--abc--").trim("-") != "abc") return false;
+
+    auto sp1 = base::StrView("a:b:c").split_once(':');
+    if (!sp1 || sp1->first != "a" || sp1->second != "b:c") return false;
+    auto sp2 = base::StrView("a::b::c").split_once("::");
+    if (!sp2 || sp2->first != "a" || sp2->second != "b::c") return false;
+    if (base::StrView("abc").split_once(':').has_value()) return false;
+
+    auto rsp1 = base::StrView("a:b:c").rsplit_once(':');
+    if (!rsp1 || rsp1->first != "a:b" || rsp1->second != "c") return false;
+    auto rsp2 = base::StrView("a::b::c").rsplit_once("::");
+    if (!rsp2 || rsp2->first != "a::b" || rsp2->second != "c") return false;
+    if (base::StrView("abc").rsplit_once(':').has_value()) return false;
+
+    base::StrView s1 = "alpha";
+    base::StrView s2 = "beta";
+    base::swap(s1, s2);
+    return s1 == "beta" && s2 == "alpha";
 }
 
 static_assert(constexpr_str_view_checks());
@@ -84,6 +116,21 @@ constexpr int constexpr_array_span_checks() {
     for (int x : mid) sum += x;
     if (from_ptr[0] != 10 || from_it.back() != 40 || from_rng.front() != 10 || from_dyn.first(2)[1] != 20) return -1;
     if (dyn.first<2>()[1] != 20 || dyn.last<2>()[0] != 30 || dyn.subspan<1, 2>()[1] != 30) return -2;
+    if (a.get(2) == nullptr || *a.get(2) != 30 || a.get(4) != nullptr) return -3;
+    if (a.as_span().size() != 4 || a.as_span()[1] != 20) return -4;
+
+    base::Array<int, 0> zero_arr{};
+    if (zero_arr.get(0) != nullptr || !zero_arr.as_span().empty()) return -5;
+
+    base::Span<int> d1 = dyn.first(2);
+    base::Span<int> d2 = dyn.last(2);
+    base::swap(d1, d2);
+    if (d1[0] != 30 || d2[0] != 10) return -6;
+
+    base::Span<int, 2> f1 = dyn.first<2>();
+    base::Span<int, 2> f2 = dyn.last<2>();
+    base::swap(f1, f2);
+    if (f1[0] != 30 || f2[0] != 10) return -7;
     return sum + a[0] + a[3];
 }
 
@@ -119,6 +166,14 @@ TEST(StrViewTest, EdgeCasesAndUnsignedCompare) {
     EXPECT_EQ(padded.find_last_not_of(' '), 5u);
     EXPECT_EQ(padded.find_first_not_of(" a"), 4u);
     EXPECT_EQ(padded.find_last_not_of(" c"), 4u);
+
+    // as_bytes returns exact raw bytes.
+    base::StrView bytes_sv("AB\xff", 3);
+    auto b = bytes_sv.as_bytes();
+    ASSERT_EQ(b.size(), 3u);
+    EXPECT_EQ(b[0], static_cast<base::u8>('A'));
+    EXPECT_EQ(b[1], static_cast<base::u8>('B'));
+    EXPECT_EQ(b[2], static_cast<base::u8>(0xff));
 }
 
 TEST(StrViewTest, ZeroHeaderStdInterop) {

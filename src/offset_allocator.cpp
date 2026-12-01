@@ -13,19 +13,13 @@ constexpr u32 k_mantissa_bits = 3;
 constexpr u32 k_mantissa_value = 1u << k_mantissa_bits;
 constexpr u32 k_mantissa_mask = k_mantissa_value - 1u;
 
-void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-    if (!cond) __builtin_trap();
-#endif
-}
-
 inline u32 clz32(u32 x) noexcept {
-    debug_assert(x != 0u);
+    detail::debug_assert(x != 0u);
     return static_cast<u32>(__builtin_clz(x));
 }
 
 inline u32 ctz32(u32 x) noexcept {
-    debug_assert(x != 0u);
+    detail::debug_assert(x != 0u);
     return static_cast<u32>(__builtin_ctz(x));
 }
 
@@ -220,13 +214,13 @@ OffsetAlloc OffsetAllocator::allocate(u32 size) noexcept {
             return OffsetAlloc{};
         }
         top_bin_index = ctz32(top_mask);
-        debug_assert(used_bins_[top_bin_index] != 0u);
+        detail::debug_assert(used_bins_[top_bin_index] != 0u);
         leaf_bin_index = ctz32(static_cast<u32>(used_bins_[top_bin_index]));
     }
 
     const u32 bin_index = (top_bin_index << k_top_bins_index_shift) | leaf_bin_index;
     const u32 node_index = bin_indices_[bin_index];
-    debug_assert(node_index != k_unused);
+    detail::debug_assert(node_index != k_unused);
     Node &node = nodes_[node_index];
 
     // Pop node_index from head of bin_indices_[bin_index].
@@ -243,7 +237,7 @@ OffsetAlloc OffsetAllocator::allocate(u32 size) noexcept {
     node.bin_list_next = k_unused;
 
     const u32 total_size = node.data_size;
-    debug_assert(total_size >= size);
+    detail::debug_assert(total_size >= size);
     node.used = true;
     free_storage_ -= total_size;
 
@@ -270,15 +264,15 @@ void OffsetAllocator::free(OffsetAlloc alloc) noexcept {
     if (!alloc.valid() || nodes_ == nullptr) {
         return;
     }
-    debug_assert(alloc.metadata < max_allocs_);
+    detail::debug_assert(alloc.metadata < max_allocs_);
     if (alloc.metadata >= max_allocs_) {
         return;
     }
 
     const u32 node_index = alloc.metadata;
     Node &node = nodes_[node_index];
-    debug_assert(node.used);
-    debug_assert(node.data_offset == alloc.offset);
+    detail::debug_assert(node.used);
+    detail::debug_assert(node.data_offset == alloc.offset);
     if (!node.used || node.data_offset != alloc.offset) {
         return;
     }
@@ -308,7 +302,7 @@ void OffsetAllocator::free(OffsetAlloc alloc) noexcept {
     node.used = false;
     node.neighbor_prev = k_unused;
     node.neighbor_next = k_unused;
-    debug_assert(free_count_ < max_allocs_);
+    detail::debug_assert(free_count_ < max_allocs_);
     free_nodes_[free_count_++] = node_index;
 
     const u32 combined_index = insert_node_into_bin(size, offset);
@@ -326,12 +320,12 @@ u32 OffsetAllocator::allocation_size(OffsetAlloc alloc) const noexcept {
     if (!alloc.valid() || nodes_ == nullptr) {
         return 0u;
     }
-    debug_assert(alloc.metadata < max_allocs_);
+    detail::debug_assert(alloc.metadata < max_allocs_);
     if (alloc.metadata >= max_allocs_) {
         return 0u;
     }
     const Node &node = nodes_[alloc.metadata];
-    debug_assert(node.used);
+    detail::debug_assert(node.used);
     if (!node.used) {
         return 0u;
     }
@@ -345,7 +339,7 @@ OffsetAllocReport OffsetAllocator::storage_report() const noexcept {
     }
     report.total_free_space = free_storage_;
     const u32 top_bin_index = 31u - clz32(used_bins_top_);
-    debug_assert(used_bins_[top_bin_index] != 0u);
+    detail::debug_assert(used_bins_[top_bin_index] != 0u);
     const u32 leaf_bin_index = 31u - clz32(static_cast<u32>(used_bins_[top_bin_index]));
     report.largest_free_region = float_to_uint((top_bin_index << k_top_bins_index_shift) | leaf_bin_index);
     return report;
@@ -378,7 +372,7 @@ u32 OffsetAllocator::insert_node_into_bin(u32 size, u32 data_offset) noexcept {
     }
 
     const u32 top_node_index = bin_indices_[bin_index];
-    debug_assert(free_count_ > 0u);
+    detail::debug_assert(free_count_ > 0u);
     const u32 node_index = free_nodes_[--free_count_];
 
     nodes_[node_index] = Node{
@@ -426,7 +420,7 @@ void OffsetAllocator::remove_node_from_bin(u32 node_index) noexcept {
     node.neighbor_prev = k_unused;
     node.neighbor_next = k_unused;
     free_storage_ -= node.data_size;
-    debug_assert(free_count_ < max_allocs_);
+    detail::debug_assert(free_count_ < max_allocs_);
     free_nodes_[free_count_++] = node_index;
 }
 

@@ -466,13 +466,24 @@ StrView json_error_code_name(JsonErrorCode code) noexcept {
         case JsonErrorCode::ExpectedObject: return "ExpectedObject";
         case JsonErrorCode::MissingKey: return "MissingKey";
         case JsonErrorCode::UnknownKey: return "UnknownKey";
+        case JsonErrorCode::DuplicateKey: return "DuplicateKey";
         case JsonErrorCode::ConstraintViolated: return "ConstraintViolated";
     }
     return "Unknown";
 }
 
-String format_json_error(const JsonError &err, StrView input) {
-    const usize off = err.offset <= input.size() ? err.offset : input.size();
+namespace {
+
+struct SourceLocation {
+    usize line = 1;
+    usize col = 1;
+    usize line_start = 0;
+    usize line_end = 0;
+    usize off = 0;
+};
+
+SourceLocation locate_offset(StrView input, usize offset) noexcept {
+    const usize off = offset <= input.size() ? offset : input.size();
     usize line = 1;
     usize line_start = 0;
     for (usize i = 0; i < off; ++i) {
@@ -488,19 +499,12 @@ String format_json_error(const JsonError &err, StrView input) {
     if (line_end > line_start && input[line_end - 1] == '\r') {
         --line_end;
     }
+    return SourceLocation{line, (off - line_start) + 1, line_start, line_end, off};
+}
 
-    const usize col = (off - line_start) + 1;
-    const StrView code_name = json_error_code_name(err.code);
-
-    StrBuf out;
-    if (err.detail.empty()) {
-        format_to(out, "{}:{}: {}", line, col, code_name);
-    } else {
-        format_to(out, "{}:{}: {}: {}", line, col, code_name, err.detail);
-    }
-
-    const StrView full_line(input.data() + line_start, line_end - line_start);
-    const usize caret_raw = (off - line_start <= full_line.size()) ? (off - line_start) : full_line.size();
+void append_error_snippet(StrBuf &out, StrView input, const SourceLocation &loc) {
+    const StrView full_line(input.data() + loc.line_start, loc.line_end - loc.line_start);
+    const usize caret_raw = (loc.off - loc.line_start <= full_line.size()) ? (loc.off - loc.line_start) : full_line.size();
 
     constexpr usize kMaxLineDisplay = 160;
     constexpr usize kHalfWindow = 80;
@@ -530,6 +534,65 @@ String format_json_error(const JsonError &err, StrView input) {
         out.push_back(full_line[i] == '\t' ? '\t' : ' ');
     }
     out.push_back('^');
+}
+
+} // namespace
+
+String format_json_error(const JsonError &err, StrView input) {
+    const SourceLocation loc = locate_offset(input, err.offset);
+    const StrView code_name = json_error_code_name(err.code);
+
+    StrBuf out;
+    if (err.detail.empty()) {
+        format_to(out, "{}:{}: {}", loc.line, loc.col, code_name);
+    } else {
+        format_to(out, "{}:{}: {}: {}", loc.line, loc.col, code_name, err.detail);
+    }
+    append_error_snippet(out, input, loc);
+    return out.take();
+}
+
+void JsonDecodeError::prepend_field(StrView name) {
+    if (name.empty()) return;
+    if (path.empty()) {
+        path.assign(name);
+        return;
+    }
+    const bool needs_dot = path[0] != '[';
+    String next;
+    next.reserve(name.size() + (needs_dot ? 1u : 0u) + path.size());
+    next.append(name);
+    if (needs_dot) next.push_back('.');
+    next.append(path.view());
+    path = base::move(next);
+}
+
+void JsonDecodeError::prepend_index(usize index) {
+    StrBuf buf;
+    buf.push_back('[');
+    append_decimal_u64(buf, static_cast<u64>(index));
+    buf.push_back(']');
+    if (!path.empty()) {
+        if (path[0] != '[') buf.push_back('.');
+        buf.append(path.view());
+    }
+    path = buf.take();
+}
+
+String format_json_error(const JsonDecodeError &err, StrView input) {
+    const StrView code_name = json_error_code_name(err.code);
+    StrBuf out;
+    if (!input.empty()) {
+        const SourceLocation loc = locate_offset(input, err.offset);
+        format_to(out, "{}:{}: {}", loc.line, loc.col, code_name);
+        if (!err.path.empty()) format_to(out, " at {}", err.path.view());
+        if (!err.detail.empty()) format_to(out, ": {}", err.detail.view());
+        append_error_snippet(out, input, loc);
+    } else {
+        out.append(code_name);
+        if (!err.path.empty()) format_to(out, " at {}", err.path.view());
+        if (!err.detail.empty()) format_to(out, ": {}", err.detail.view());
+    }
     return out.take();
 }
 
@@ -588,8 +651,6 @@ void Json::destroy() noexcept {
     kind_ = JsonKind::Null;
 }
 
-Json::~Json() noexcept { destroy(); }
-
 void Json::swap(Json &other) noexcept {
     if (this == &other) return;
     Json tmp(base::move(*this));
@@ -605,31 +666,6 @@ Json *Json::find(StrView key) noexcept {
 const Json *Json::find(StrView key) const noexcept {
     if (kind_ != JsonKind::Object) return nullptr;
     return storage_.obj.find_value(key);
-}
-
-Json &Json::operator[](StrView key) {
-    detail::debug_assert(kind_ == JsonKind::Object);
-    return storage_.obj[key];
-}
-
-Json &Json::set(StrView key, Json value) {
-    detail::debug_assert(kind_ == JsonKind::Object);
-    return storage_.obj.insert_or_assign(key, base::move(value));
-}
-
-Json &Json::operator[](usize index) noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array && index < storage_.arr.size());
-    return storage_.arr[index];
-}
-
-const Json &Json::operator[](usize index) const noexcept {
-    detail::debug_assert(kind_ == JsonKind::Array && index < storage_.arr.size());
-    return storage_.arr[index];
-}
-
-void Json::push_back(Json value) {
-    detail::debug_assert(kind_ == JsonKind::Array);
-    storage_.arr.push_back(base::move(value));
 }
 
 usize Json::size() const noexcept {
@@ -682,11 +718,9 @@ JsonArray::JsonArray(const JsonArray &other) {
     cap_ = n;
 }
 
-JsonArray::~JsonArray() noexcept {
-    if (data_) {
-        base::destroy_n(data_, size_);
-        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
-    }
+void JsonArray::destroy_nonempty() noexcept {
+    base::destroy_n(data_, size_);
+    base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
 }
 
 void JsonArray::clear() noexcept {
@@ -771,11 +805,9 @@ JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_f
     cap_and_flags_ = n | (other.cap_and_flags_ & kSortedFlag);
 }
 
-JsonObject::~JsonObject() noexcept {
-    if (data_) {
-        base::destroy_n(data_, size_);
-        base::free_bytes(data_, capacity() * sizeof(value_type), alignof(value_type));
-    }
+void JsonObject::destroy_nonempty() noexcept {
+    base::destroy_n(data_, size_);
+    base::free_bytes(data_, capacity() * sizeof(value_type), alignof(value_type));
 }
 
 void JsonObject::clear() noexcept {
@@ -1007,41 +1039,41 @@ bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept { return 
 
 bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noexcept {
     if (a.is_number() && b.is_number()) {
-        const JsonKind ka = a.kind();
-        const JsonKind kb = b.kind();
+        const JsonKind ka = a.kind_;
+        const JsonKind kb = b.kind_;
         if (ka == kb) {
-            if (ka == JsonKind::Int) return a.as_i64() == b.as_i64();
-            if (ka == JsonKind::Uint) return a.as_u64() == b.as_u64();
-            return a.as_f64() == b.as_f64();
+            if (ka == JsonKind::Int) return a.storage_.i == b.storage_.i;
+            if (ka == JsonKind::Uint) return a.storage_.u == b.storage_.u;
+            return a.storage_.d == b.storage_.d;
         }
         if (ka == JsonKind::Int && kb == JsonKind::Uint) {
-            const i64 iv = a.as_i64();
-            return iv >= 0 && static_cast<u64>(iv) == b.as_u64();
+            const i64 iv = a.storage_.i;
+            return iv >= 0 && static_cast<u64>(iv) == b.storage_.u;
         }
         if (ka == JsonKind::Uint && kb == JsonKind::Int) {
-            const i64 iv = b.as_i64();
-            return iv >= 0 && static_cast<u64>(iv) == a.as_u64();
+            const i64 iv = b.storage_.i;
+            return iv >= 0 && static_cast<u64>(iv) == a.storage_.u;
         }
-        if (ka == JsonKind::Int && kb == JsonKind::Double) return eq_i64_f64(a.as_i64(), b.as_f64());
-        if (ka == JsonKind::Double && kb == JsonKind::Int) return eq_i64_f64(b.as_i64(), a.as_f64());
-        if (ka == JsonKind::Uint && kb == JsonKind::Double) return eq_u64_f64(a.as_u64(), b.as_f64());
-        return eq_u64_f64(b.as_u64(), a.as_f64());
+        if (ka == JsonKind::Int && kb == JsonKind::Double) return eq_i64_f64(a.storage_.i, b.storage_.d);
+        if (ka == JsonKind::Double && kb == JsonKind::Int) return eq_i64_f64(b.storage_.i, a.storage_.d);
+        if (ka == JsonKind::Uint && kb == JsonKind::Double) return eq_u64_f64(a.storage_.u, b.storage_.d);
+        return eq_u64_f64(b.storage_.u, a.storage_.d);
     }
-    if (a.kind() != b.kind()) return false;
-    switch (a.kind()) {
+    if (a.kind_ != b.kind_) return false;
+    switch (a.kind_) {
         case JsonKind::Null: return true;
-        case JsonKind::Bool: return a.as_bool() == b.as_bool();
-        case JsonKind::String: return a.as_str() == b.as_str();
+        case JsonKind::Bool: return a.storage_.b == b.storage_.b;
+        case JsonKind::String: return a.storage_.s.view() == b.storage_.s.view();
         case JsonKind::Array: {
-            const JsonArray &aa = a.as_array();
-            const JsonArray &ba = b.as_array();
+            const JsonArray &aa = a.storage_.arr;
+            const JsonArray &ba = b.storage_.arr;
             if (aa.size() != ba.size()) return false;
             for (usize i = 0; i < aa.size(); ++i) {
                 if (!json_equal(aa[i], ba[i], order_sensitive_objects)) return false;
             }
             return true;
         }
-        case JsonKind::Object: return objects_equal(a.as_object(), b.as_object(), order_sensitive_objects);
+        case JsonKind::Object: return objects_equal(a.storage_.obj, b.storage_.obj, order_sensitive_objects);
         case JsonKind::Int:
         case JsonKind::Uint:
         case JsonKind::Double: base::unreachable();
@@ -1665,6 +1697,12 @@ bool JsonReader::begin_object() noexcept {
 }
 
 bool JsonReader::next_object_key(bool &first, String &key) {
+    usize ignored_start = 0;
+    return next_object_key_with_offset(first, key, ignored_start);
+}
+
+bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &key_start) {
+    key_start = 0;
     if (has_error()) return false;
     skip_ws();
     if (pos_ >= input_.size()) {
@@ -1699,6 +1737,7 @@ bool JsonReader::next_object_key(bool &first, String &key) {
         fail_here(JsonErrorCode::ExpectedString, "expected object key string");
         return false;
     }
+    key_start = pos_ + 1;
     if (!read_string(key)) return false;
     skip_ws();
     if (pos_ >= input_.size()) {
@@ -2168,16 +2207,16 @@ void JsonWriter::end_object() {
 }
 
 void JsonWriter::write_dom(const Json &value) {
-    switch (value.kind()) {
+    switch (value.kind_) {
         case JsonKind::Null: write_null(); break;
-        case JsonKind::Bool: write_bool(value.as_bool()); break;
-        case JsonKind::Int: write_i64(value.as_i64()); break;
-        case JsonKind::Uint: write_u64(value.as_u64()); break;
-        case JsonKind::Double: write_f64(value.as_f64()); break;
-        case JsonKind::String: write_string(value.as_str()); break;
+        case JsonKind::Bool: write_bool(value.storage_.b); break;
+        case JsonKind::Int: write_i64(value.storage_.i); break;
+        case JsonKind::Uint: write_u64(value.storage_.u); break;
+        case JsonKind::Double: write_f64(value.storage_.d); break;
+        case JsonKind::String: write_string(value.storage_.s.view()); break;
         case JsonKind::Array: {
             begin_array();
-            for (const Json &elem : value.as_array()) {
+            for (const Json &elem : value.storage_.arr) {
                 write_dom(elem);
             }
             end_array();
@@ -2185,7 +2224,7 @@ void JsonWriter::write_dom(const Json &value) {
         }
         case JsonKind::Object: {
             begin_object();
-            const JsonObject &obj = value.as_object();
+            const JsonObject &obj = value.storage_.obj;
             if (opts_.sort_keys && !obj.is_sorted() && obj.size() > 1) {
                 const auto *entries = obj.data();
                 SmallVec<usize, 16> order;
@@ -2229,5 +2268,496 @@ String dump_json(const Json &value, JsonWriteOptions opts) {
     writer.write_dom(value);
     return writer.take();
 }
+
+// --- Table-driven reflection runtime ---
+
+namespace detail {
+
+namespace {
+
+void populate_from_reader(const JsonReader &r, JsonDecodeError &err) {
+    const JsonError &re = r.error();
+    if (re) {
+        err.code = re.code;
+        err.offset = re.offset;
+        err.detail.assign(re.detail);
+    } else {
+        err.code = JsonErrorCode::InvalidSyntax;
+        err.offset = r.offset();
+        err.detail.assign("invalid JSON");
+    }
+}
+
+bool is_ignored_key(Span<const StrView> ignored_keys, StrView key) noexcept {
+    for (StrView ig : ignored_keys) {
+        if (ig == key) return true;
+    }
+    return false;
+}
+
+usize find_field_with_hint(Span<const JsonFieldDesc> fields, StrView key, usize &hint) noexcept {
+    const usize n = fields.size();
+    if (n == 0) return 0;
+    for (usize step = 0; step < n; ++step) {
+        const usize idx = (hint + step < n) ? (hint + step) : (hint + step - n);
+        const JsonFieldDesc &f = fields[idx];
+        if ((f.flags & kFieldSkip) == 0 && f.name == key) {
+            hint = (idx + 1 < n) ? (idx + 1) : 0;
+            return idx;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+bool decode_object_text(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err) {
+    if (r.has_error()) {
+        populate_from_reader(r, err);
+        return false;
+    }
+    r.skip_ws();
+    const usize obj_start = r.offset();
+    if (!r.begin_object()) {
+        populate_from_reader(r, err);
+        return false;
+    }
+
+    const usize n = desc.fields.size();
+    u64 seen_inline = 0;
+    SmallVec<u64, 4> seen_words;
+    if (n > 64) {
+        seen_words.resize((n + 63) / 64, 0);
+    }
+    auto is_seen = [&](usize idx) noexcept -> bool {
+        if (n <= 64) return (seen_inline & (u64{1} << idx)) != 0;
+        return (seen_words[idx >> 6] & (u64{1} << (idx & 63))) != 0;
+    };
+    auto mark_seen = [&](usize idx) noexcept {
+        if (n <= 64) {
+            seen_inline |= (u64{1} << idx);
+        } else {
+            seen_words[idx >> 6] |= (u64{1} << (idx & 63));
+        }
+    };
+
+    usize hint = 0;
+    String key;
+    bool first = true;
+    usize key_start = 0;
+    while (r.next_object_key_with_offset(first, key, key_start)) {
+        const usize found = find_field_with_hint(desc.fields, key.view(), hint);
+        if (found == n) {
+            if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, key.view())) {
+                if (!r.skip_value()) {
+                    populate_from_reader(r, err);
+                    err.prepend_field(key.view());
+                    return false;
+                }
+                continue;
+            }
+            err.code = JsonErrorCode::UnknownKey;
+            err.offset = key_start;
+            err.detail.assign("unknown key");
+            err.prepend_field(key.view());
+            return false;
+        }
+
+        const JsonFieldDesc &f = desc.fields[found];
+        if (is_seen(found) && !desc.allow_duplicate) {
+            err.code = JsonErrorCode::DuplicateKey;
+            err.offset = key_start;
+            err.detail.assign("duplicate key");
+            err.prepend_field(f.name);
+            return false;
+        }
+        mark_seen(found);
+
+        if ((f.flags & kFieldConstTag) != 0) {
+            r.skip_ws();
+            const usize val_start = r.offset();
+            String actual;
+            if (!r.read_string(actual)) {
+                populate_from_reader(r, err);
+                err.prepend_field(f.name);
+                return false;
+            }
+            if (actual.view() != f.const_value) {
+                err.code = JsonErrorCode::ConstraintViolated;
+                err.offset = val_start;
+                err.detail.assign("constant tag mismatch");
+                err.prepend_field(f.name);
+                return false;
+            }
+            continue;
+        }
+
+        if (!f.read_text(r, obj, err)) {
+            if (!err) populate_from_reader(r, err);
+            err.prepend_field(f.name);
+            return false;
+        }
+    }
+
+    if (r.has_error()) {
+        populate_from_reader(r, err);
+        return false;
+    }
+
+    for (usize i = 0; i < n; ++i) {
+        const JsonFieldDesc &f = desc.fields[i];
+        if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+            err.code = JsonErrorCode::MissingKey;
+            err.offset = obj_start;
+            err.detail.assign("missing required key");
+            err.prepend_field(f.name);
+            return false;
+        }
+    }
+
+    if (desc.validate && !desc.validate(obj, err)) {
+        if (!err) {
+            err.code = JsonErrorCode::ConstraintViolated;
+            err.offset = obj_start;
+            err.detail.assign("validation failed");
+        } else if (err.offset == 0) {
+            err.offset = obj_start;
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool decode_object_dom(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err) {
+    if (!ref.is_object()) {
+        err.code = JsonErrorCode::ExpectedObject;
+        err.offset = 0;
+        err.detail.assign("expected JSON object");
+        return false;
+    }
+
+    const usize n = desc.fields.size();
+    u64 seen_inline = 0;
+    SmallVec<u64, 4> seen_words;
+    if (n > 64) {
+        seen_words.resize((n + 63) / 64, 0);
+    }
+    auto is_seen = [&](usize idx) noexcept -> bool {
+        if (n <= 64) return (seen_inline & (u64{1} << idx)) != 0;
+        return (seen_words[idx >> 6] & (u64{1} << (idx & 63))) != 0;
+    };
+    auto mark_seen = [&](usize idx) noexcept {
+        if (n <= 64) {
+            seen_inline |= (u64{1} << idx);
+        } else {
+            seen_words[idx >> 6] |= (u64{1} << (idx & 63));
+        }
+    };
+
+    usize hint = 0;
+    for (const auto &[k, v] : ref.members()) {
+        const usize found = find_field_with_hint(desc.fields, k.view(), hint);
+        if (found == n) {
+            if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, k.view())) {
+                continue;
+            }
+            err.code = JsonErrorCode::UnknownKey;
+            err.offset = 0;
+            err.detail.assign("unknown key");
+            err.prepend_field(k.view());
+            return false;
+        }
+
+        const JsonFieldDesc &f = desc.fields[found];
+        if (is_seen(found) && !desc.allow_duplicate) {
+            err.code = JsonErrorCode::DuplicateKey;
+            err.offset = 0;
+            err.detail.assign("duplicate key");
+            err.prepend_field(f.name);
+            return false;
+        }
+        mark_seen(found);
+
+        if ((f.flags & kFieldConstTag) != 0) {
+            const Optional<StrView> actual = v.try_str();
+            if (!actual) {
+                err.code = JsonErrorCode::ExpectedString;
+                err.offset = 0;
+                err.detail.assign("expected string");
+                err.prepend_field(f.name);
+                return false;
+            }
+            if (*actual != f.const_value) {
+                err.code = JsonErrorCode::ConstraintViolated;
+                err.offset = 0;
+                err.detail.assign("constant tag mismatch");
+                err.prepend_field(f.name);
+                return false;
+            }
+            continue;
+        }
+
+        if (!f.read_dom(JsonRef(v), obj, err)) {
+            if (!err) {
+                err.code = JsonErrorCode::InvalidSyntax;
+                err.offset = 0;
+                err.detail.assign("field decode failed");
+            }
+            err.prepend_field(f.name);
+            return false;
+        }
+    }
+
+    for (usize i = 0; i < n; ++i) {
+        const JsonFieldDesc &f = desc.fields[i];
+        if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+            err.code = JsonErrorCode::MissingKey;
+            err.offset = 0;
+            err.detail.assign("missing required key");
+            err.prepend_field(f.name);
+            return false;
+        }
+    }
+
+    if (desc.validate && !desc.validate(obj, err)) {
+        if (!err) {
+            err.code = JsonErrorCode::ConstraintViolated;
+            err.offset = 0;
+            err.detail.assign("validation failed");
+        }
+        return false;
+    }
+
+    return true;
+}
+
+void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
+    w.begin_object();
+    const usize n = desc.fields.size();
+    auto emit_field = [&](const JsonFieldDesc &f) {
+        if ((f.flags & kFieldSkip) != 0) return;
+        if ((f.flags & kFieldConstTag) != 0) {
+            w.key(f.name);
+            w.write_string(f.const_value);
+            return;
+        }
+        if ((f.flags & (kFieldOptional | kFieldNullable)) != 0) {
+            if (f.is_present && !f.is_present(obj)) {
+                if ((f.flags & kFieldOptional) != 0 && (f.flags & kFieldEmitNull) != 0) {
+                    w.key(f.name);
+                    w.write_null();
+                }
+                return;
+            }
+        }
+        w.key(f.name);
+        f.write(w, obj);
+    };
+
+    if (desc.sort_output && n > 1) {
+        SmallVec<usize, 32> order;
+        order.reserve(n);
+        for (usize i = 0; i < n; ++i) {
+            order.push_back(i);
+        }
+        base::sort(order.begin(), order.end(), [&](usize a, usize b) noexcept {
+            const int cmp = desc.fields[a].name.compare(desc.fields[b].name);
+            return cmp != 0 ? (cmp < 0) : (a < b);
+        });
+        for (usize idx : order) {
+            emit_field(desc.fields[idx]);
+        }
+    } else {
+        for (usize i = 0; i < n; ++i) {
+            emit_field(desc.fields[i]);
+        }
+    }
+    w.end_object();
+}
+
+bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
+                        bool (*decode_alt)(usize idx, JsonReader &sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err) {
+    if (r.has_error()) {
+        populate_from_reader(r, err);
+        return false;
+    }
+    r.skip_ws();
+    const usize obj_start = r.offset();
+    if (obj_start >= r.input().size()) {
+        r.fail_here(JsonErrorCode::UnexpectedEof, "expected '{'");
+        populate_from_reader(r, err);
+        return false;
+    }
+    if (r.input()[obj_start] != '{') {
+        r.fail_here(JsonErrorCode::ExpectedObject, "expected '{'");
+        populate_from_reader(r, err);
+        return false;
+    }
+
+    StrView raw;
+    if (!r.read_raw_value(raw)) {
+        populate_from_reader(r, err);
+        return false;
+    }
+
+    JsonReadOptions sub_opts = r.options();
+    sub_opts.allow_bom = false;
+    JsonReader scan(raw, sub_opts);
+    if (!scan.begin_object()) {
+        populate_from_reader(scan, err);
+        err.offset += obj_start;
+        return false;
+    }
+
+    bool found_tag = false;
+    bool tag_is_null = false;
+    String tag_val;
+    usize tag_val_offset = 0;
+    String key;
+    bool first = true;
+    usize key_start = 0;
+    while (scan.next_object_key_with_offset(first, key, key_start)) {
+        if (key.view() == tag_key) {
+            scan.skip_ws();
+            tag_val_offset = scan.offset();
+            const JsonToken tok = scan.peek();
+            if (tok == JsonToken::Null) {
+                if (!scan.read_null()) {
+                    populate_from_reader(scan, err);
+                    err.offset += obj_start;
+                    return false;
+                }
+                found_tag = true;
+                tag_is_null = true;
+            } else if (tok == JsonToken::String) {
+                if (!scan.read_string(tag_val)) {
+                    populate_from_reader(scan, err);
+                    err.offset += obj_start;
+                    return false;
+                }
+                found_tag = true;
+                tag_is_null = false;
+            } else {
+                err.code = JsonErrorCode::ExpectedString;
+                err.offset = obj_start + tag_val_offset;
+                err.detail.assign("expected string tag value");
+                err.prepend_field(tag_key);
+                return false;
+            }
+            break;
+        }
+        if (!scan.skip_value()) {
+            populate_from_reader(scan, err);
+            err.offset += obj_start;
+            return false;
+        }
+    }
+    if (!found_tag && scan.has_error()) {
+        populate_from_reader(scan, err);
+        err.offset += obj_start;
+        return false;
+    }
+
+    usize alt_idx = tags.size();
+    if (!found_tag || tag_is_null) {
+        if (default_idx.has_value()) {
+            alt_idx = *default_idx;
+        } else {
+            err.code = found_tag ? JsonErrorCode::ExpectedString : JsonErrorCode::MissingKey;
+            err.offset = found_tag ? (obj_start + tag_val_offset) : obj_start;
+            err.detail.assign(found_tag ? "expected string tag value" : "missing tag key");
+            err.prepend_field(tag_key);
+            return false;
+        }
+    } else {
+        for (usize i = 0; i < tags.size(); ++i) {
+            if (default_idx.has_value() && *default_idx == i && tags[i].empty()) continue;
+            if (tags[i] == tag_val.view()) {
+                alt_idx = i;
+                break;
+            }
+        }
+        if (alt_idx == tags.size()) {
+            err.code = JsonErrorCode::ConstraintViolated;
+            err.offset = obj_start + tag_val_offset;
+            err.detail.assign("unknown tag value");
+            err.prepend_field(tag_key);
+            return false;
+        }
+    }
+
+    JsonReader sub(raw, sub_opts);
+    if (!decode_alt(alt_idx, sub, var, err)) {
+        if (!err) populate_from_reader(sub, err);
+        err.offset += obj_start;
+        return false;
+    }
+    if (!sub.expect_eof()) {
+        populate_from_reader(sub, err);
+        err.offset += obj_start;
+        return false;
+    }
+    return true;
+}
+
+bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
+                       bool (*decode_alt)(usize idx, JsonRef sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err) {
+    if (!ref.is_object()) {
+        err.code = JsonErrorCode::ExpectedObject;
+        err.offset = 0;
+        err.detail.assign("expected JSON object");
+        return false;
+    }
+
+    const Json *tag_node = ref.find(tag_key);
+    usize alt_idx = tags.size();
+    if (!tag_node || tag_node->is_null()) {
+        if (default_idx.has_value()) {
+            alt_idx = *default_idx;
+        } else {
+            err.code = tag_node ? JsonErrorCode::ExpectedString : JsonErrorCode::MissingKey;
+            err.offset = 0;
+            err.detail.assign(tag_node ? "expected string tag value" : "missing tag key");
+            err.prepend_field(tag_key);
+            return false;
+        }
+    } else {
+        const Optional<StrView> tv = tag_node->try_str();
+        if (!tv) {
+            err.code = JsonErrorCode::ExpectedString;
+            err.offset = 0;
+            err.detail.assign("expected string tag value");
+            err.prepend_field(tag_key);
+            return false;
+        }
+        for (usize i = 0; i < tags.size(); ++i) {
+            if (default_idx.has_value() && *default_idx == i && tags[i].empty()) continue;
+            if (tags[i] == *tv) {
+                alt_idx = i;
+                break;
+            }
+        }
+        if (alt_idx == tags.size()) {
+            err.code = JsonErrorCode::ConstraintViolated;
+            err.offset = 0;
+            err.detail.assign("unknown tag value");
+            err.prepend_field(tag_key);
+            return false;
+        }
+    }
+
+    if (!decode_alt(alt_idx, ref, var, err)) {
+        if (!err) {
+            err.code = JsonErrorCode::InvalidSyntax;
+            err.offset = 0;
+            err.detail.assign("tagged variant decode failed");
+        }
+        return false;
+    }
+    return true;
+}
+
+} // namespace detail
 
 } // namespace base

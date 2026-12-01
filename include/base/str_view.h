@@ -1,5 +1,7 @@
 #pragma once
 
+#include "base/optional.h"
+#include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
 
@@ -61,6 +63,13 @@ public:
         return data_[i];
     }
 
+    [[nodiscard]] constexpr Optional<char> get(usize i) const noexcept {
+        if (i >= size_) return nullopt;
+        return data_[i];
+    }
+
+    [[nodiscard]] Span<const u8> as_bytes() const noexcept { return Span<const u8>(reinterpret_cast<const u8 *>(data_), size_); }
+
     constexpr void remove_prefix(usize n) noexcept {
         if (n > size_) n = size_;
         data_ += n;
@@ -76,6 +85,83 @@ public:
         if (pos >= size_) return StrView(data_ + size_, 0);
         const usize avail = size_ - pos;
         return StrView(data_ + pos, count < avail ? count : avail);
+    }
+
+    [[nodiscard]] constexpr Optional<StrView> strip_prefix(StrView prefix) const noexcept {
+        if (!starts_with(prefix)) return nullopt;
+        return StrView(data_ + prefix.size_, size_ - prefix.size_);
+    }
+
+    [[nodiscard]] constexpr Optional<StrView> strip_prefix(char c) const noexcept {
+        if (!starts_with(c)) return nullopt;
+        return StrView(data_ + 1, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr Optional<StrView> strip_suffix(StrView suffix) const noexcept {
+        if (!ends_with(suffix)) return nullopt;
+        return StrView(data_, size_ - suffix.size_);
+    }
+
+    [[nodiscard]] constexpr Optional<StrView> strip_suffix(char c) const noexcept {
+        if (!ends_with(c)) return nullopt;
+        return StrView(data_, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr StrView trim_start() const noexcept {
+        usize i = 0;
+        while (i < size_ && is_ascii_space(data_[i])) ++i;
+        return StrView(data_ + i, size_ - i);
+    }
+
+    [[nodiscard]] constexpr StrView trim_start(StrView chars) const noexcept {
+        usize i = 0;
+        while (i < size_ && chars.find(data_[i]) != npos) ++i;
+        return StrView(data_ + i, size_ - i);
+    }
+
+    [[nodiscard]] constexpr StrView trim_end() const noexcept {
+        usize n = size_;
+        while (n > 0 && is_ascii_space(data_[n - 1])) --n;
+        return StrView(data_, n);
+    }
+
+    [[nodiscard]] constexpr StrView trim_end(StrView chars) const noexcept {
+        usize n = size_;
+        while (n > 0 && chars.find(data_[n - 1]) != npos) --n;
+        return StrView(data_, n);
+    }
+
+    [[nodiscard]] constexpr StrView trim() const noexcept { return trim_start().trim_end(); }
+
+    [[nodiscard]] constexpr StrView trim(StrView chars) const noexcept { return trim_start(chars).trim_end(chars); }
+
+    [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> split_once(char delim) const noexcept {
+        const usize pos = find(delim);
+        if (pos == npos) return nullopt;
+        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + 1, size_ - pos - 1)};
+    }
+
+    [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> split_once(StrView delim) const noexcept {
+        const usize pos = find(delim);
+        if (pos == npos) return nullopt;
+        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + delim.size_, size_ - pos - delim.size_)};
+    }
+
+    [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> rsplit_once(char delim) const noexcept {
+        const usize pos = rfind(delim);
+        if (pos == npos) return nullopt;
+        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + 1, size_ - pos - 1)};
+    }
+
+    [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> rsplit_once(StrView delim) const noexcept {
+        const usize pos = rfind(delim);
+        if (pos == npos) return nullopt;
+        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + delim.size_, size_ - pos - delim.size_)};
+    }
+
+    constexpr void swap(StrView &other) noexcept {
+        base::swap(data_, other.data_);
+        base::swap(size_, other.size_);
     }
 
     [[nodiscard]] constexpr int compare(StrView other) const noexcept {
@@ -238,6 +324,10 @@ public:
     friend constexpr bool operator>=(StrView lhs, StrView rhs) noexcept { return lhs.compare(rhs) >= 0; }
 
 private:
+    static constexpr bool is_ascii_space(char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    }
+
     static constexpr usize cstr_len(const char *s) noexcept {
         if consteval {
             usize n = 0;
@@ -263,6 +353,8 @@ private:
     const char *data_ = nullptr;
     usize size_ = 0;
 };
+
+constexpr void swap(StrView &lhs, StrView &rhs) noexcept { lhs.swap(rhs); }
 
 [[nodiscard]] constexpr u64 fnv1a_64(StrView s) noexcept { return s.hash(); }
 

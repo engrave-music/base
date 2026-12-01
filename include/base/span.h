@@ -135,6 +135,11 @@ public:
         return Span<T>(data_ + offset, n);
     }
 
+    constexpr void swap(Span &other) noexcept {
+        base::swap(data_, other.data_);
+        base::swap(size_, other.size_);
+    }
+
 private:
     T *data_ = nullptr;
     usize size_ = 0;
@@ -260,6 +265,8 @@ public:
         return Span<T>(data_ + offset, n);
     }
 
+    constexpr void swap(Span &other) noexcept { base::swap(data_, other.data_); }
+
 private:
     T *data_ = nullptr;
 };
@@ -280,6 +287,11 @@ template <class R>
         { r.size() } -> Integral;
     }
 Span(R &&) -> Span<remove_pointer_t<decltype(declval<R &>().data())>>;
+
+template <class T, usize E>
+constexpr void swap(Span<T, E> &lhs, Span<T, E> &rhs) noexcept {
+    lhs.swap(rhs);
+}
 
 template <class T, usize E>
 [[nodiscard]] auto as_bytes(Span<T, E> s) noexcept {

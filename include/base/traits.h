@@ -23,6 +23,16 @@ using f64 = double;
 
 static_assert(sizeof(f32) == 4 && sizeof(f64) == 8, "base::f32/f64 require IEEE 32/64-bit floats");
 
+namespace detail {
+
+inline constexpr void debug_assert([[maybe_unused]] bool cond) noexcept {
+#ifndef NDEBUG
+    if (!cond) __builtin_trap();
+#endif
+}
+
+} // namespace detail
+
 template <class T, T V>
 struct integral_constant {
     static constexpr T value = V;
@@ -480,12 +490,6 @@ struct member_ptr_class<M C::*> {
 
 template <class PM>
 using member_ptr_class_t = typename member_ptr_class<remove_cvref_t<PM>>::type;
-
-template <class F, class... Args>
-struct invoke_traits_unmatched {
-    static constexpr bool invocable = false;
-    static constexpr bool nothrow = false;
-};
 
 template <class F, class... Args>
 auto test_invoke(int) -> decltype(declval<F>()(declval<Args>()...));

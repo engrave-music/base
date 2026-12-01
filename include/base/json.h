@@ -5,6 +5,7 @@
 #include "base/fmt.h"
 #include "base/optional.h"
 #include "base/small_vec.h"
+#include "base/span.h"
 #include "base/str_view.h"
 #include "base/string.h"
 #include "base/traits.h"
@@ -40,6 +41,7 @@ enum class JsonErrorCode : u8 {
     ExpectedObject,
     MissingKey,
     UnknownKey,
+    DuplicateKey,
     ConstraintViolated,
 };
 
@@ -58,6 +60,22 @@ struct JsonError {
 
 [[nodiscard]] String format_json_error(const JsonError &err, StrView input);
 
+struct JsonDecodeError {
+    JsonErrorCode code = JsonErrorCode::None;
+    usize offset = 0;
+    String detail{};
+    String path{}; // e.g. "options.tracks[0].volume_db" (empty at root)
+
+    [[nodiscard]] explicit operator bool() const noexcept { return code != JsonErrorCode::None; }
+
+    void prepend_field(StrView name);
+    void prepend_index(usize index);
+
+    friend bool operator==(const JsonDecodeError &, const JsonDecodeError &) noexcept = default;
+};
+
+[[nodiscard]] String format_json_error(const JsonDecodeError &err, StrView input = {});
+
 enum class JsonKind : u8 {
     Null = 0,
     Bool,
@@ -70,8 +88,11 @@ enum class JsonKind : u8 {
 };
 
 struct Json;
+struct JsonRef;
 struct JsonArray;
 struct JsonObject;
+struct JsonReader;
+struct JsonWriter;
 
 [[nodiscard]] bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects = false) noexcept;
 
@@ -88,20 +109,23 @@ struct JsonArray {
     using iterator = Json *;
     using const_iterator = const Json *;
 
-    JsonArray() noexcept = default;
+    constexpr JsonArray() noexcept = default;
     JsonArray(const JsonArray &other);
 
-    JsonArray(JsonArray &&other) noexcept
+    constexpr JsonArray(JsonArray &&other) noexcept
         : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_(base::exchange(other.cap_, 0)) {}
 
     JsonArray &operator=(JsonArray other) noexcept;
-    ~JsonArray() noexcept;
 
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    constexpr ~JsonArray() noexcept {
+        if (data_) destroy_nonempty();
+    }
 
-    [[nodiscard]] usize size() const noexcept { return size_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
 
-    [[nodiscard]] usize capacity() const noexcept { return cap_; }
+    [[nodiscard]] constexpr usize size() const noexcept { return size_; }
+
+    [[nodiscard]] constexpr usize capacity() const noexcept { return cap_; }
 
     void clear() noexcept;
     void reserve(usize n);
@@ -157,6 +181,7 @@ private:
     [[nodiscard]] static constexpr usize max_size() noexcept;
     [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
     void reallocate_to(usize new_cap);
+    void destroy_nonempty() noexcept;
 
     Json *data_ = nullptr;
     usize size_ = 0;
@@ -182,11 +207,11 @@ struct JsonObject {
     using iterator = value_type *;
     using const_iterator = const value_type *;
 
-    JsonObject() noexcept = default;
+    constexpr JsonObject() noexcept = default;
 
-    [[nodiscard]] static JsonObject unsorted() noexcept { return JsonObject(); }
+    [[nodiscard]] static constexpr JsonObject unsorted() noexcept { return JsonObject(); }
 
-    [[nodiscard]] static JsonObject sorted() noexcept {
+    [[nodiscard]] static constexpr JsonObject sorted() noexcept {
         JsonObject obj;
         obj.cap_and_flags_ = kSortedFlag;
         return obj;
@@ -194,21 +219,24 @@ struct JsonObject {
 
     JsonObject(const JsonObject &other);
 
-    JsonObject(JsonObject &&other) noexcept
+    constexpr JsonObject(JsonObject &&other) noexcept
         : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
         other.cap_and_flags_ &= kSortedFlag;
     }
 
     JsonObject &operator=(JsonObject other) noexcept;
-    ~JsonObject() noexcept;
 
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    constexpr ~JsonObject() noexcept {
+        if (data_) destroy_nonempty();
+    }
 
-    [[nodiscard]] usize size() const noexcept { return size_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
 
-    [[nodiscard]] usize capacity() const noexcept { return cap_and_flags_ & kCapMask; }
+    [[nodiscard]] constexpr usize size() const noexcept { return size_; }
 
-    [[nodiscard]] bool is_sorted() const noexcept { return (cap_and_flags_ & kSortedFlag) != 0; }
+    [[nodiscard]] constexpr usize capacity() const noexcept { return cap_and_flags_ & kCapMask; }
+
+    [[nodiscard]] constexpr bool is_sorted() const noexcept { return (cap_and_flags_ & kSortedFlag) != 0; }
 
     void clear() noexcept;
     void reserve(usize n);
@@ -267,6 +295,7 @@ private:
     [[nodiscard]] static constexpr usize max_size() noexcept;
     [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
     void reallocate_to(usize new_cap);
+    void destroy_nonempty() noexcept;
     value_type *insert_at(usize idx, String key, Json value);
 
     value_type *data_ = nullptr;
@@ -282,9 +311,9 @@ template <>
 struct IsTriviallyRelocatable<JsonObject> : true_type {};
 
 struct Json {
-    Json() noexcept = default;
+    constexpr Json() noexcept = default;
 
-    Json(nullptr_t) noexcept : kind_(JsonKind::Null) {}
+    constexpr Json(nullptr_t) noexcept : kind_(JsonKind::Null) {}
 
     Json(char) = delete;
     Json(wchar_t) = delete;
@@ -294,23 +323,23 @@ struct Json {
 
     template <class T>
         requires SameAs<T, bool>
-    Json(T v) noexcept : kind_(JsonKind::Bool) {
+    constexpr Json(T v) noexcept : kind_(JsonKind::Bool) {
         storage_.b = v;
     }
 
     template <SignedIntegral T>
-    Json(T v) noexcept : kind_(JsonKind::Int) {
+    constexpr Json(T v) noexcept : kind_(JsonKind::Int) {
         storage_.i = static_cast<i64>(v);
     }
 
     template <UnsignedIntegral T>
         requires(!SameAs<T, bool>)
-    Json(T v) noexcept : kind_(JsonKind::Uint) {
+    constexpr Json(T v) noexcept : kind_(JsonKind::Uint) {
         storage_.u = static_cast<u64>(v);
     }
 
     template <FloatingPoint T>
-    Json(T v) noexcept : kind_(JsonKind::Double) {
+    constexpr Json(T v) noexcept : kind_(JsonKind::Double) {
         storage_.d = static_cast<f64>(v);
     }
 
@@ -346,7 +375,9 @@ struct Json {
         return *this;
     }
 
-    ~Json() noexcept;
+    constexpr ~Json() noexcept {
+        if (kind_ >= JsonKind::String) destroy();
+    }
 
     [[nodiscard]] static Json array() noexcept {
         Json j;
@@ -369,27 +400,33 @@ struct Json {
         return j;
     }
 
-    [[nodiscard]] JsonKind kind() const noexcept { return kind_; }
+    [[nodiscard]] constexpr JsonKind kind() const noexcept { return kind_; }
 
-    [[nodiscard]] bool is_null() const noexcept { return kind_ == JsonKind::Null; }
+    [[nodiscard]] constexpr bool is_null() const noexcept { return kind_ == JsonKind::Null; }
 
-    [[nodiscard]] bool is_bool() const noexcept { return kind_ == JsonKind::Bool; }
+    [[nodiscard]] constexpr bool is_bool() const noexcept { return kind_ == JsonKind::Bool; }
 
-    [[nodiscard]] bool is_int() const noexcept { return kind_ == JsonKind::Int; }
+    [[nodiscard]] constexpr bool is_int() const noexcept { return kind_ == JsonKind::Int; }
 
-    [[nodiscard]] bool is_uint() const noexcept { return kind_ == JsonKind::Uint; }
+    [[nodiscard]] constexpr bool is_uint() const noexcept { return kind_ == JsonKind::Uint; }
 
-    [[nodiscard]] bool is_double() const noexcept { return kind_ == JsonKind::Double; }
+    [[nodiscard]] constexpr bool is_double() const noexcept { return kind_ == JsonKind::Double; }
 
-    [[nodiscard]] bool is_number() const noexcept { return kind_ == JsonKind::Int || kind_ == JsonKind::Uint || kind_ == JsonKind::Double; }
+    [[nodiscard]] constexpr bool is_number() const noexcept {
+        return kind_ == JsonKind::Int || kind_ == JsonKind::Uint || kind_ == JsonKind::Double;
+    }
 
-    [[nodiscard]] bool is_string() const noexcept { return kind_ == JsonKind::String; }
+    [[nodiscard]] constexpr bool is_string() const noexcept { return kind_ == JsonKind::String; }
 
-    [[nodiscard]] bool is_array() const noexcept { return kind_ == JsonKind::Array; }
+    [[nodiscard]] constexpr bool is_array() const noexcept { return kind_ == JsonKind::Array; }
 
-    [[nodiscard]] bool is_object() const noexcept { return kind_ == JsonKind::Object; }
+    [[nodiscard]] constexpr bool is_object() const noexcept { return kind_ == JsonKind::Object; }
 
     [[nodiscard]] bool is_sorted_object() const noexcept { return kind_ == JsonKind::Object && storage_.obj.is_sorted(); }
+
+    [[nodiscard]] JsonRef ref() const noexcept;
+    [[nodiscard]] JsonRef operator[](StrView key) const noexcept;
+    [[nodiscard]] JsonRef operator[](usize index) const noexcept;
 
     [[nodiscard]] Optional<bool> try_bool() const noexcept { return kind_ == JsonKind::Bool ? Optional<bool>(storage_.b) : nullopt; }
 
@@ -429,6 +466,32 @@ struct Json {
         return nullopt;
     }
 
+    // Strict integer extraction: accepts Int/Uint only when mathematically representable in [min(T), max(T)]; rejects Double.
+    template <Integral T>
+        requires(!SameAs<T, bool>)
+    [[nodiscard]] Optional<T> try_int() const noexcept {
+        constexpr usize kBits = sizeof(T) * 8;
+        if constexpr (SignedIntegral<T>) {
+            constexpr u64 kMaxU = (kBits >= 64) ? 0x7FFFFFFFFFFFFFFFULL : ((u64{1} << (kBits - 1)) - 1ULL);
+            constexpr i64 kMax = static_cast<i64>(kMaxU);
+            constexpr i64 kMin = -kMax - 1;
+            if (kind_ == JsonKind::Int) {
+                if (storage_.i >= kMin && storage_.i <= kMax) return Optional<T>(static_cast<T>(storage_.i));
+            } else if (kind_ == JsonKind::Uint) {
+                if (storage_.u <= kMaxU) return Optional<T>(static_cast<T>(storage_.u));
+            }
+            return nullopt;
+        } else {
+            constexpr u64 kMaxU = (kBits >= 64) ? ~u64{0} : ((u64{1} << kBits) - 1ULL);
+            if (kind_ == JsonKind::Uint) {
+                if (storage_.u <= kMaxU) return Optional<T>(static_cast<T>(storage_.u));
+            } else if (kind_ == JsonKind::Int) {
+                if (storage_.i >= 0 && static_cast<u64>(storage_.i) <= kMaxU) return Optional<T>(static_cast<T>(storage_.i));
+            }
+            return nullopt;
+        }
+    }
+
     [[nodiscard]] Optional<StrView> try_str() const noexcept {
         return kind_ == JsonKind::String ? Optional<StrView>(storage_.s.view()) : nullopt;
     }
@@ -464,66 +527,13 @@ struct Json {
 
     [[nodiscard]] StrView str_or(StrView fallback = {}) const noexcept { return kind_ == JsonKind::String ? storage_.s.view() : fallback; }
 
-    // Precondition: matching kind (or exact integer representability for as_i64/as_u64); asserts in debug builds.
-    [[nodiscard]] bool as_bool() const noexcept {
-        detail::debug_assert(kind_ == JsonKind::Bool);
-        return storage_.b;
+    [[nodiscard]] Span<const Json> elements() const noexcept {
+        return kind_ == JsonKind::Array ? Span<const Json>(storage_.arr.data(), storage_.arr.size()) : Span<const Json>{};
     }
 
-    [[nodiscard]] i64 as_i64() const noexcept {
-        detail::debug_assert(try_i64().has_value());
-        if (kind_ == JsonKind::Int) return storage_.i;
-        if (kind_ == JsonKind::Uint) return static_cast<i64>(storage_.u);
-        return static_cast<i64>(storage_.d);
-    }
-
-    [[nodiscard]] u64 as_u64() const noexcept {
-        detail::debug_assert(try_u64().has_value());
-        if (kind_ == JsonKind::Uint) return storage_.u;
-        if (kind_ == JsonKind::Int) return static_cast<u64>(storage_.i);
-        return static_cast<u64>(storage_.d);
-    }
-
-    [[nodiscard]] f64 as_f64() const noexcept {
-        detail::debug_assert(is_number());
-        if (kind_ == JsonKind::Double) return storage_.d;
-        if (kind_ == JsonKind::Int) return static_cast<f64>(storage_.i);
-        return static_cast<f64>(storage_.u);
-    }
-
-    [[nodiscard]] StrView as_str() const noexcept {
-        detail::debug_assert(kind_ == JsonKind::String);
-        return storage_.s.view();
-    }
-
-    [[nodiscard]] String &as_string() noexcept {
-        detail::debug_assert(kind_ == JsonKind::String);
-        return storage_.s;
-    }
-
-    [[nodiscard]] const String &as_string() const noexcept {
-        detail::debug_assert(kind_ == JsonKind::String);
-        return storage_.s;
-    }
-
-    [[nodiscard]] JsonArray &as_array() noexcept {
-        detail::debug_assert(kind_ == JsonKind::Array);
-        return storage_.arr;
-    }
-
-    [[nodiscard]] const JsonArray &as_array() const noexcept {
-        detail::debug_assert(kind_ == JsonKind::Array);
-        return storage_.arr;
-    }
-
-    [[nodiscard]] JsonObject &as_object() noexcept {
-        detail::debug_assert(kind_ == JsonKind::Object);
-        return storage_.obj;
-    }
-
-    [[nodiscard]] const JsonObject &as_object() const noexcept {
-        detail::debug_assert(kind_ == JsonKind::Object);
-        return storage_.obj;
+    [[nodiscard]] Span<const Pair<String, Json>> members() const noexcept {
+        return kind_ == JsonKind::Object ? Span<const Pair<String, Json>>(storage_.obj.data(), storage_.obj.size()) :
+                                           Span<const Pair<String, Json>>{};
     }
 
     [[nodiscard]] Json *find(StrView key) noexcept;
@@ -531,20 +541,46 @@ struct Json {
 
     [[nodiscard]] bool contains(StrView key) const noexcept { return find(key) != nullptr; }
 
-    // Requires is_object() (no Null auto-vivification); inserts key with Null value if absent.
-    Json &operator[](StrView key);
-    Json &set(StrView key, Json value);
-
-    [[nodiscard]] Json &operator[](usize index) noexcept;
-    [[nodiscard]] const Json &operator[](usize index) const noexcept;
-
-    // Requires is_array() (no Null auto-vivification).
-    void push_back(Json value);
-
     [[nodiscard]] usize size() const noexcept;
     [[nodiscard]] bool empty() const noexcept;
 
+    template <class F>
+    decltype(auto) visit(F &&fn) const {
+        switch (kind_) {
+            case JsonKind::Null: return base::invoke(base::forward<F>(fn), nullptr);
+            case JsonKind::Bool: return base::invoke(base::forward<F>(fn), bool(storage_.b));
+            case JsonKind::Int: return base::invoke(base::forward<F>(fn), i64(storage_.i));
+            case JsonKind::Uint: return base::invoke(base::forward<F>(fn), u64(storage_.u));
+            case JsonKind::Double: return base::invoke(base::forward<F>(fn), f64(storage_.d));
+            case JsonKind::String: return base::invoke(base::forward<F>(fn), static_cast<const String &>(storage_.s));
+            case JsonKind::Array: return base::invoke(base::forward<F>(fn), static_cast<const JsonArray &>(storage_.arr));
+            case JsonKind::Object: return base::invoke(base::forward<F>(fn), static_cast<const JsonObject &>(storage_.obj));
+        }
+        base::unreachable();
+    }
+
+    template <class F>
+    decltype(auto) visit(F &&fn) {
+        switch (kind_) {
+            case JsonKind::Null: {
+                nullptr_t n = nullptr;
+                return base::invoke(base::forward<F>(fn), n);
+            }
+            case JsonKind::Bool: return base::invoke(base::forward<F>(fn), storage_.b);
+            case JsonKind::Int: return base::invoke(base::forward<F>(fn), storage_.i);
+            case JsonKind::Uint: return base::invoke(base::forward<F>(fn), storage_.u);
+            case JsonKind::Double: return base::invoke(base::forward<F>(fn), storage_.d);
+            case JsonKind::String: return base::invoke(base::forward<F>(fn), storage_.s);
+            case JsonKind::Array: return base::invoke(base::forward<F>(fn), storage_.arr);
+            case JsonKind::Object: return base::invoke(base::forward<F>(fn), storage_.obj);
+        }
+        base::unreachable();
+    }
+
     void swap(Json &other) noexcept;
+
+    friend bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noexcept;
+    friend struct JsonWriter;
 
     friend bool operator==(const Json &lhs, const Json &rhs) noexcept { return json_equal(lhs, rhs, false); }
 
@@ -560,9 +596,9 @@ private:
         JsonArray arr;
         JsonObject obj;
 
-        Storage() noexcept : u(0) {}
+        constexpr Storage() noexcept : u(0) {}
 
-        ~Storage() noexcept {}
+        constexpr ~Storage() noexcept {}
     };
 
     void destroy() noexcept;
@@ -578,6 +614,119 @@ static_assert(sizeof(Json) == 32 && alignof(Json) == 8, "base::Json must be 32 b
 
 template <>
 struct IsTriviallyRelocatable<Json> : true_type {};
+
+// Non-owning total read view over an optional Json node; missing/wrong-kind operations safely yield empty/fallback values.
+struct JsonRef {
+    constexpr JsonRef() noexcept = default;
+
+    constexpr JsonRef(nullptr_t) noexcept {}
+
+    constexpr JsonRef(const Json &j) noexcept : ptr_(&j) {}
+
+    constexpr explicit JsonRef(const Json *p) noexcept : ptr_(p) {}
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    [[nodiscard]] constexpr bool exists() const noexcept { return ptr_ != nullptr; }
+
+    [[nodiscard]] constexpr bool is_missing() const noexcept { return ptr_ == nullptr; }
+
+    [[nodiscard]] constexpr const Json *ptr() const noexcept { return ptr_; }
+
+    [[nodiscard]] JsonKind kind() const noexcept { return ptr_ ? ptr_->kind() : JsonKind::Null; }
+
+    [[nodiscard]] bool is_null() const noexcept { return ptr_ && ptr_->is_null(); }
+
+    [[nodiscard]] bool is_bool() const noexcept { return ptr_ && ptr_->is_bool(); }
+
+    [[nodiscard]] bool is_int() const noexcept { return ptr_ && ptr_->is_int(); }
+
+    [[nodiscard]] bool is_uint() const noexcept { return ptr_ && ptr_->is_uint(); }
+
+    [[nodiscard]] bool is_double() const noexcept { return ptr_ && ptr_->is_double(); }
+
+    [[nodiscard]] bool is_number() const noexcept { return ptr_ && ptr_->is_number(); }
+
+    [[nodiscard]] bool is_string() const noexcept { return ptr_ && ptr_->is_string(); }
+
+    [[nodiscard]] bool is_array() const noexcept { return ptr_ && ptr_->is_array(); }
+
+    [[nodiscard]] bool is_object() const noexcept { return ptr_ && ptr_->is_object(); }
+
+    [[nodiscard]] bool is_sorted_object() const noexcept { return ptr_ && ptr_->is_sorted_object(); }
+
+    [[nodiscard]] Optional<bool> try_bool() const noexcept { return ptr_ ? ptr_->try_bool() : nullopt; }
+
+    [[nodiscard]] Optional<i64> try_i64() const noexcept { return ptr_ ? ptr_->try_i64() : nullopt; }
+
+    [[nodiscard]] Optional<u64> try_u64() const noexcept { return ptr_ ? ptr_->try_u64() : nullopt; }
+
+    [[nodiscard]] Optional<f64> try_f64() const noexcept { return ptr_ ? ptr_->try_f64() : nullopt; }
+
+    template <Integral T>
+        requires(!SameAs<T, bool>)
+    [[nodiscard]] Optional<T> try_int() const noexcept {
+        return ptr_ ? ptr_->try_int<T>() : nullopt;
+    }
+
+    [[nodiscard]] Optional<StrView> try_str() const noexcept { return ptr_ ? ptr_->try_str() : nullopt; }
+
+    [[nodiscard]] const String *try_string() const noexcept { return ptr_ ? ptr_->try_string() : nullptr; }
+
+    [[nodiscard]] const JsonArray *try_array() const noexcept { return ptr_ ? ptr_->try_array() : nullptr; }
+
+    [[nodiscard]] const JsonObject *try_object() const noexcept { return ptr_ ? ptr_->try_object() : nullptr; }
+
+    [[nodiscard]] bool bool_or(bool fallback = false) const noexcept { return ptr_ ? ptr_->bool_or(fallback) : fallback; }
+
+    [[nodiscard]] i64 i64_or(i64 fallback = 0) const noexcept { return ptr_ ? ptr_->i64_or(fallback) : fallback; }
+
+    [[nodiscard]] u64 u64_or(u64 fallback = 0) const noexcept { return ptr_ ? ptr_->u64_or(fallback) : fallback; }
+
+    [[nodiscard]] f64 f64_or(f64 fallback = 0.0) const noexcept { return ptr_ ? ptr_->f64_or(fallback) : fallback; }
+
+    [[nodiscard]] StrView str_or(StrView fallback = {}) const noexcept { return ptr_ ? ptr_->str_or(fallback) : fallback; }
+
+    [[nodiscard]] JsonRef operator[](StrView key) const noexcept { return JsonRef(find(key)); }
+
+    [[nodiscard]] JsonRef operator[](usize index) const noexcept {
+        const JsonArray *arr = try_array();
+        return arr ? JsonRef(arr->get(index)) : JsonRef{};
+    }
+
+    [[nodiscard]] Span<const Json> elements() const noexcept { return ptr_ ? ptr_->elements() : Span<const Json>{}; }
+
+    [[nodiscard]] Span<const Pair<String, Json>> members() const noexcept {
+        return ptr_ ? ptr_->members() : Span<const Pair<String, Json>>{};
+    }
+
+    [[nodiscard]] usize size() const noexcept { return ptr_ ? ptr_->size() : 0; }
+
+    [[nodiscard]] bool empty() const noexcept { return ptr_ ? ptr_->empty() : true; }
+
+    [[nodiscard]] bool contains(StrView key) const noexcept { return find(key) != nullptr; }
+
+    [[nodiscard]] const Json *find(StrView key) const noexcept { return ptr_ ? ptr_->find(key) : nullptr; }
+
+    // Dispatches nullptr_t (when missing or Null), bool, i64, u64, f64, const String &, const JsonArray &, or const JsonObject &.
+    template <class F>
+    decltype(auto) visit(F &&fn) const {
+        if (!ptr_) return base::invoke(base::forward<F>(fn), nullptr);
+        return ptr_->visit(base::forward<F>(fn));
+    }
+
+private:
+    const Json *ptr_ = nullptr;
+};
+
+static_assert(sizeof(JsonRef) == 8 && alignof(JsonRef) == 8 && is_trivially_copyable_v<JsonRef>,
+              "base::JsonRef must be an 8-byte trivially copyable pointer wrapper");
+
+inline JsonRef Json::ref() const noexcept { return JsonRef(*this); }
+
+inline JsonRef Json::operator[](StrView key) const noexcept { return ref()[key]; }
+
+inline JsonRef Json::operator[](usize index) const noexcept { return ref()[index]; }
 
 inline JsonArray &JsonArray::operator=(JsonArray other) noexcept {
     swap(other);
@@ -707,6 +856,10 @@ enum class JsonToken : u8 {
 struct JsonReader {
     explicit JsonReader(StrView input, JsonReadOptions opts = {}) noexcept;
 
+    [[nodiscard]] StrView input() const noexcept { return input_; }
+
+    [[nodiscard]] JsonReadOptions options() const noexcept { return opts_; }
+
     [[nodiscard]] usize offset() const noexcept { return pos_; }
 
     [[nodiscard]] const JsonError &error() const noexcept { return error_; }
@@ -745,6 +898,8 @@ struct JsonReader {
 
     [[nodiscard]] bool begin_object() noexcept;
     [[nodiscard]] bool next_object_key(bool &first, String &key);
+    // Sets key_start to the byte offset of the first character inside the key's opening quote.
+    [[nodiscard]] bool next_object_key_with_offset(bool &first, String &key, usize &key_start);
 
     [[nodiscard]] bool skip_value() noexcept;
     [[nodiscard]] bool read_raw_value(StrView &out) noexcept;
@@ -904,5 +1059,50 @@ struct IsTriviallyRelocatable<JsonWriter> : false_type {};
 
 [[nodiscard]] Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts = {});
 [[nodiscard]] String dump_json(const Json &value, JsonWriteOptions opts = {});
+
+namespace detail {
+
+enum JsonFieldFlag : u16 {
+    kFieldNone = 0,
+    kFieldRequired = 1u << 0,
+    kFieldOptional = 1u << 1,    // absent or null -> empty; omitted on write unless EmitNull
+    kFieldNullable = 1u << 2,    // 3-state JsonNullable: absent / null / value
+    kFieldDefaultable = 1u << 3, // absent keeps C++ initializer
+    kFieldEmitNull = 1u << 4,    // write null for empty Optional
+    kFieldSkip = 1u << 5,        // ignore on read & write
+    kFieldConstTag = 1u << 6,    // constant literal string checked on read & emitted on write
+};
+
+struct JsonFieldDesc {
+    StrView name{};
+    u16 flags = 0;
+    StrView const_value{}; // used when kFieldConstTag is set
+    bool (*read_text)(JsonReader &r, void *obj, JsonDecodeError &err) = nullptr;
+    bool (*read_dom)(JsonRef ref, void *obj, JsonDecodeError &err) = nullptr;
+    void (*write)(JsonWriter &w, const void *obj) = nullptr;
+    bool (*is_present)(const void *obj) = nullptr; // for Optional/Nullable omit-on-write check
+};
+
+struct JsonObjectDesc {
+    Span<const JsonFieldDesc> fields{};
+    Span<const StrView> ignored_keys{};
+    bool allow_unknown = false;
+    bool allow_duplicate = false;
+    bool sort_output = false;
+    bool (*validate)(const void *obj, JsonDecodeError &err) = nullptr;
+};
+
+[[nodiscard]] bool decode_object_text(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
+[[nodiscard]] bool decode_object_dom(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
+void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
+
+[[nodiscard]] bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
+                                      bool (*decode_alt)(usize idx, JsonReader &sub, void *var, JsonDecodeError &err), void *var,
+                                      JsonDecodeError &err);
+[[nodiscard]] bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
+                                     bool (*decode_alt)(usize idx, JsonRef sub, void *var, JsonDecodeError &err), void *var,
+                                     JsonDecodeError &err);
+
+} // namespace detail
 
 } // namespace base

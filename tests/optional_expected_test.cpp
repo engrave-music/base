@@ -1,5 +1,6 @@
 #include <base/expected.h>
 #include <base/optional.h>
+#include <base/string.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -189,12 +190,18 @@ static_assert(!base::is_constructible_v<base::Expected<bool, int>, base::Expecte
 static_assert(!base::is_constructible_v<base::Expected<const bool, int>, base::Expected<int, int>>);
 static_assert(base::is_constructible_v<base::Expected<bool, int>, bool>);
 
-// Expected::emplace requires nothrow constructibility (ISO C++23 [expected.object.assign]).
+// Expected::emplace supports nothrow-constructible types directly and throwing-constructible types
+// with nothrow move via staging (keeping strong exception safety); under exceptions, types with
+// neither nothrow ctor nor nothrow move are constrained out.
 template <class Exp, class... Args>
 concept CanEmplace = requires(Exp &e, Args &&...args) { e.emplace(base::forward<Args>(args)...); };
 
-static_assert(!CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
+static_assert(CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
+static_assert(CanEmplace<base::Expected<base::String, int>, const char *>);
 static_assert(CanEmplace<base::Expected<Counter, int>, int>);
+#if defined(__cpp_exceptions)
+static_assert(!CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
+#endif
 
 // Expected assignment is deleted when cross-alternative staging cannot be made exception-safe without try/catch.
 static_assert(!base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
@@ -305,6 +312,11 @@ constexpr int constexpr_optional_checks() {
     auto d = a.or_else([] { return base::Optional<int>(7); });
     const int deref_sum = *b + *cb + *base::Optional<int>(4) + *static_cast<const base::Optional<int> &&>(cb);
     if (deref_sum != 31) return -1;
+    if (a.value_or_else([] { return 11; }) != 11) return -2;
+    if (b.value_or_else([] { return 99; }) != 21) return -3;
+    auto taken = b.take();
+    if (!taken || *taken != 21 || b.has_value()) return -4;
+    if (b.take().has_value()) return -5;
     return c.value_or(-1) + d.value_or(-1);
 }
 
@@ -321,6 +333,21 @@ constexpr int constexpr_expected_checks() {
     auto r3 = vok.transform([] { return 5; });
     const int deref_sum = *ok + *cok + *base::Expected<int, int>(4) + *static_cast<const base::Expected<int, int> &&>(cok);
     if (deref_sum != 18) return -1;
+    if (ok.ok() != 10 || ok.err().has_value()) return -2;
+    if (err.ok().has_value() || err.err() != 3) return -3;
+    if (err.value_or_else([](int e) { return e * 4; }) != 12) return -4;
+    if (err.value_or_else([] { return 99; }) != 99) return -5;
+    if (ok.value_or_else([](int) { return -1; }) != 10) return -6;
+    if (vok.err().has_value()) return -7;
+    base::Expected<void, int> verr(base::unexpect, 7);
+    if (verr.err() != 7) return -8;
+
+    base::Expected<int, int> sw_a(10);
+    base::Expected<int, int> sw_b(base::unexpect, 20);
+    base::swap(sw_a, sw_b);
+    if (sw_a.has_value() || sw_a.error() != 20 || !sw_b.has_value() || *sw_b != 10) return -9;
+    base::swap(vok, verr);
+    if (vok.has_value() || vok.error() != 7 || !verr.has_value()) return -10;
     return r1.value() + r2.value() + r3.value();
 }
 
@@ -444,6 +471,21 @@ TEST(ExpectedTest, ValueAndErrorTransitionsAndLifetime) {
 
         EXPECT_EQ(a.value_or(Counter(5)).value, 5);
         EXPECT_EQ(a.error_or(Counter(0)).value, 77);
+        EXPECT_FALSE(a.ok().has_value());
+        EXPECT_EQ(a.err()->value, 77);
+
+        // Expected::emplace with non-nothrow base::String and swap across value/error.
+        base::Expected<base::String, int> sexp(base::unexpect, 404);
+        sexp.emplace("hello-long-heap-string-exceeding-23-bytes");
+        EXPECT_TRUE(sexp.has_value());
+        EXPECT_EQ(*sexp, "hello-long-heap-string-exceeding-23-bytes");
+        base::Expected<base::String, int> sexp2(base::unexpect, 500);
+        base::swap(sexp, sexp2);
+        EXPECT_FALSE(sexp.has_value());
+        EXPECT_EQ(sexp.error(), 500);
+        EXPECT_TRUE(sexp2.has_value());
+        EXPECT_EQ(*sexp2, "hello-long-heap-string-exceeding-23-bytes");
+        EXPECT_EQ(base::move(sexp2).ok(), base::String("hello-long-heap-string-exceeding-23-bytes"));
     }
     EXPECT_EQ(Counter::alive, 0);
 }
@@ -569,6 +611,20 @@ TEST(ExpectedTest, ExceptionSafeCrossAlternativeAssignmentNoDoubleDestroy) {
         e = 55;
         EXPECT_TRUE(e.has_value());
         EXPECT_EQ(e->value, 55);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
+
+        // Throwing emplace preserves old value/error without double-destroy.
+        ThrowingCopyNothrowMove::throws_on_value = 1;
+        EXPECT_THROW(a.emplace(123), int);
+        EXPECT_FALSE(a.has_value());
+        EXPECT_EQ(a.error().value, 99);
+        EXPECT_THROW(e.emplace(456), int);
+        EXPECT_TRUE(e.has_value());
+        EXPECT_EQ(e->value, 55);
+        ThrowingCopyNothrowMove::throws_on_value = 0;
+        a.emplace(88);
+        EXPECT_TRUE(a.has_value());
+        EXPECT_EQ(a->value, 88);
         EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
     }
     EXPECT_EQ(ThrowingCopyNothrowMove::alive, 0);

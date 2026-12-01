@@ -1,0 +1,2369 @@
+#pragma once
+
+#include "base/array.h"
+#include "base/expected.h"
+#include "base/json.h"
+#include "base/optional.h"
+#include "base/reflect.h"
+#include "base/small_vec.h"
+#include "base/span.h"
+#include "base/str_view.h"
+#include "base/string.h"
+#include "base/traits.h"
+#include "base/utility.h"
+#include "base/vec.h"
+
+namespace base {
+
+struct JsonRaw {
+    String json{};
+
+    bool operator==(const JsonRaw &) const noexcept = default;
+};
+
+template <class T>
+struct JsonNullable {
+    enum class State : u8 { Absent, Null, Value };
+
+    State state = State::Absent;
+    Optional<T> value{};
+
+    [[nodiscard]] constexpr bool is_absent() const noexcept { return state == State::Absent; }
+
+    [[nodiscard]] constexpr bool is_null() const noexcept { return state == State::Null; }
+
+    [[nodiscard]] constexpr bool has_value() const noexcept { return state == State::Value; }
+
+    [[nodiscard]] static constexpr JsonNullable absent() noexcept { return {}; }
+
+    [[nodiscard]] static constexpr JsonNullable null() noexcept {
+        JsonNullable n;
+        n.state = State::Null;
+        return n;
+    }
+
+    [[nodiscard]] static constexpr JsonNullable of(T v) {
+        JsonNullable n;
+        n.state = State::Value;
+        n.value.emplace(base::move(v));
+        return n;
+    }
+
+    bool operator==(const JsonNullable &) const = default;
+};
+
+template <class V>
+struct JsonKvMap {
+    using entry_type = Pair<String, V>;
+
+    Vec<entry_type> entries{};
+
+    [[nodiscard]] usize size() const noexcept { return entries.size(); }
+
+    [[nodiscard]] bool empty() const noexcept { return entries.empty(); }
+
+    void clear() noexcept { entries.clear(); }
+
+    [[nodiscard]] entry_type *begin() noexcept { return entries.begin(); }
+
+    [[nodiscard]] entry_type *end() noexcept { return entries.end(); }
+
+    [[nodiscard]] const entry_type *begin() const noexcept { return entries.begin(); }
+
+    [[nodiscard]] const entry_type *end() const noexcept { return entries.end(); }
+
+    void push_back(String key, V val) { entries.push_back(entry_type{base::move(key), base::move(val)}); }
+
+    bool operator==(const JsonKvMap &) const = default;
+};
+
+enum class JsonCase : u8 { AsIs, Camel };
+enum class JsonMissingPolicy : u8 { Error, Keep };
+enum class JsonUnknownPolicy : u8 { Error, Skip };
+enum class JsonDuplicatePolicy : u8 { Error, LastWins };
+enum class JsonFieldOrder : u8 { Declared, Sorted };
+
+// Customization points.
+template <class T>
+struct JsonCodec {};
+
+template <class E>
+struct JsonEnum {};
+
+template <class T>
+struct JsonMeta {};
+
+// Per-field modifier types & constructors.
+struct JsonDefaultTag {};
+
+struct JsonEmitNullTag {};
+
+struct JsonSkipTag {};
+
+struct JsonKvMapTag {};
+
+struct JsonNonEmptyTag {};
+
+inline constexpr JsonDefaultTag json_default{};
+inline constexpr JsonEmitNullTag json_emit_null{};
+inline constexpr JsonSkipTag json_skip{};
+inline constexpr JsonKvMapTag json_kv_map{};
+inline constexpr JsonNonEmptyTag json_non_empty{};
+
+struct JsonKeyMod {
+    StrView key{};
+};
+
+[[nodiscard]] constexpr JsonKeyMod json_key(StrView key) noexcept { return JsonKeyMod{key}; }
+
+template <class Lo, class Hi>
+struct JsonRangeMod {
+    Lo lo;
+    Hi hi;
+};
+
+template <class Lo, class Hi>
+[[nodiscard]] constexpr JsonRangeMod<Lo, Hi> json_range(Lo lo, Hi hi) noexcept {
+    return JsonRangeMod<Lo, Hi>{lo, hi};
+}
+
+struct JsonMaxCharsMod {
+    usize max_chars = 0;
+};
+
+[[nodiscard]] constexpr JsonMaxCharsMod json_max_chars(usize max_cp) noexcept { return JsonMaxCharsMod{max_cp}; }
+
+template <class Fn>
+struct JsonCheckMod {
+    Fn fn;
+};
+
+template <class Fn>
+[[nodiscard]] constexpr JsonCheckMod<remove_cvref_t<Fn>> json_check(Fn &&fn) noexcept {
+    return JsonCheckMod<remove_cvref_t<Fn>>{base::forward<Fn>(fn)};
+}
+
+template <usize N>
+struct JsonTagSpec {
+    StrView key{};
+    Array<StrView, N> tags{};
+    Optional<usize> default_index{};
+};
+
+template <usize N>
+[[nodiscard]] constexpr JsonTagSpec<N> json_tag(StrView key, Array<StrView, N> tags, Optional<usize> default_idx = nullopt) noexcept {
+    return JsonTagSpec<N>{key, tags, default_idx};
+}
+
+namespace detail {
+
+template <usize I, class T>
+struct PackLeaf {
+    T value;
+};
+
+template <class Seq, class... Ts>
+struct PackImpl;
+
+template <usize... Is, class... Ts>
+struct PackImpl<IndexSeq<Is...>, Ts...> : PackLeaf<Is, Ts>... {
+    constexpr PackImpl() = default;
+
+    constexpr explicit PackImpl(Ts... ts) noexcept
+        requires(sizeof...(Ts) > 0)
+        : PackLeaf<Is, Ts>{base::move(ts)}... {}
+
+    template <usize I, class U>
+    static constexpr const U &get_leaf(const PackLeaf<I, U> &leaf) noexcept {
+        return leaf.value;
+    }
+
+    template <usize I>
+    [[nodiscard]] constexpr decltype(auto) get() const noexcept {
+        return get_leaf<I>(*this);
+    }
+};
+
+template <class... Ts>
+struct Pack : PackImpl<MakeIndexSeq<sizeof...(Ts)>, Ts...> {
+    static constexpr usize size = sizeof...(Ts);
+
+    constexpr Pack() = default;
+
+    constexpr explicit Pack(Ts... ts) noexcept
+        requires(sizeof...(Ts) > 0)
+        : PackImpl<MakeIndexSeq<sizeof...(Ts)>, Ts...>(base::move(ts)...) {}
+};
+
+inline constexpr Pack<> empty_pack{};
+
+template <class T>
+struct is_json_nullable : false_type {};
+
+template <class T>
+struct is_json_nullable<JsonNullable<T>> : true_type {};
+
+template <class T>
+inline constexpr bool is_json_nullable_v = is_json_nullable<remove_cvref_t<T>>::value;
+
+template <class T>
+struct is_json_kv_map : false_type {};
+
+template <class V>
+struct is_json_kv_map<JsonKvMap<V>> : true_type {};
+
+template <class T>
+inline constexpr bool is_json_kv_map_v = is_json_kv_map<remove_cvref_t<T>>::value;
+
+template <class T>
+struct is_base_array : false_type {};
+
+template <class T, usize N>
+struct is_base_array<Array<T, N>> : true_type {};
+
+template <class T>
+inline constexpr bool is_base_array_v = is_base_array<remove_cvref_t<T>>::value;
+
+template <class T>
+struct base_array_size : integral_constant<usize, 0> {};
+
+template <class T, usize N>
+struct base_array_size<Array<T, N>> : integral_constant<usize, N> {};
+
+template <class T>
+inline constexpr usize base_array_size_v = base_array_size<remove_cvref_t<T>>::value;
+
+template <class T>
+struct is_json_range_mod : false_type {};
+
+template <class Lo, class Hi>
+struct is_json_range_mod<JsonRangeMod<Lo, Hi>> : true_type {};
+
+template <class T>
+struct is_json_check_mod : false_type {};
+
+template <class Fn>
+struct is_json_check_mod<JsonCheckMod<Fn>> : true_type {};
+
+} // namespace detail
+
+template <class MemberPtr, class... Mods>
+struct JsonFieldSpec {
+    using member_ptr_type = MemberPtr;
+    MemberPtr member;
+    detail::Pack<Mods...> mods;
+};
+
+template <class C, class M, class... Mods>
+[[nodiscard]] constexpr JsonFieldSpec<M C::*, remove_cvref_t<Mods>...> json_field(M C::*member, Mods &&...mods) noexcept {
+    return JsonFieldSpec<M C::*, remove_cvref_t<Mods>...>{member, detail::Pack<remove_cvref_t<Mods>...>(base::forward<Mods>(mods)...)};
+}
+
+template <class... Specs>
+struct JsonFieldList {
+    static constexpr usize size = sizeof...(Specs);
+    detail::Pack<Specs...> specs;
+
+    template <usize I>
+    [[nodiscard]] constexpr const auto &get() const noexcept {
+        return specs.template get<I>();
+    }
+};
+
+template <class... Specs>
+[[nodiscard]] constexpr JsonFieldList<remove_cvref_t<Specs>...> json_fields(Specs &&...specs) noexcept {
+    return JsonFieldList<remove_cvref_t<Specs>...>{detail::Pack<remove_cvref_t<Specs>...>(base::forward<Specs>(specs)...)};
+}
+
+namespace detail {
+
+// ADL hook so get_if<I>(&variant) finds std::get_if without including <variant>.
+struct VariantAdlDummy {};
+
+template <usize>
+void get_if(VariantAdlDummy) = delete;
+
+template <class T>
+struct VariantTraits {
+    static constexpr bool is_variant = false;
+    static constexpr usize count = 0;
+};
+
+template <template <class...> class V, class... Ts>
+    requires(sizeof...(Ts) > 0 &&
+             requires(const V<Ts...> &cv) {
+                 { cv.index() } -> Integral;
+                 { get_if<0>(&cv) };
+             })
+struct VariantTraits<V<Ts...>> {
+    static constexpr bool is_variant = true;
+    static constexpr usize count = sizeof...(Ts);
+
+    template <usize I>
+    using alt_t = __type_pack_element<I, Ts...>;
+};
+
+template <class T>
+concept VariantLike = VariantTraits<remove_cvref_t<T>>::is_variant;
+
+template <class T>
+concept JsonInteger = Integral<T> && !SameAs<T, bool> && !SameAs<T, char> && !SameAs<T, wchar_t> && !SameAs<T, char8_t> &&
+                      !SameAs<T, char16_t> && !SameAs<T, char32_t>;
+
+template <class T>
+concept StdStringLike = !SameAs<T, String> && !SameAs<T, StrView> && requires(T &s, const T &cs, const char *p, usize n) {
+    typename T::value_type;
+    requires SameAs<typename T::value_type, char>;
+    { cs.data() } -> ConvertibleTo<const char *>;
+    { cs.size() } -> Integral;
+    { s.assign(p, n) };
+    { s.clear() };
+};
+
+template <class T>
+concept StringLike = SameAs<T, String> || StdStringLike<T>;
+
+template <class T>
+concept OptionalLike = !SameAs<T, Json> && !SameAs<T, JsonRef> && !is_json_nullable_v<T> && requires(T &o, const T &co) {
+    typename T::value_type;
+    { co.has_value() } -> SameAs<bool>;
+    { o.reset() };
+    { *o } -> ConvertibleTo<typename T::value_type &>;
+    { *co } -> ConvertibleTo<const typename T::value_type &>;
+};
+
+template <class T>
+concept DynamicSequenceLike =
+    !SameAs<T, String> && !SameAs<T, StrView> && !SameAs<T, Json> && !SameAs<T, JsonArray> && !SameAs<T, JsonObject> &&
+    !SameAs<T, JsonRaw> && !StdStringLike<T> && !is_base_array_v<T> && !is_json_kv_map_v<T> && !OptionalLike<T> && !is_json_nullable_v<T> &&
+    !VariantLike<T> && requires(T &seq, const T &cseq, typename T::value_type &&elem) {
+        typename T::value_type;
+        { seq.clear() };
+        { seq.push_back(base::move(elem)) };
+        { cseq.begin() };
+        { cseq.end() };
+        { cseq.size() } -> Integral;
+    };
+
+template <class P>
+concept KvPairLike = requires(P &p, const P &cp) {
+    p.first;
+    p.second;
+    requires StringLike<remove_cvref_t<decltype(p.first)>>;
+};
+
+template <class T>
+concept KvMapSequenceLike = DynamicSequenceLike<T> && KvPairLike<typename T::value_type>;
+
+template <class T>
+concept HasJsonCodec = requires(JsonWriter &w, const T &v) { JsonCodec<T>::write(w, v); };
+
+template <class E>
+concept HasJsonEnum = Enum<E> && requires { JsonEnum<E>::table; };
+
+template <class T>
+concept HasMetaFields = requires { JsonMeta<T>::fields; };
+
+template <class T>
+concept HasMetaConstTag = requires {
+    JsonMeta<T>::const_tag.first;
+    JsonMeta<T>::const_tag.second;
+};
+
+template <class T>
+concept HasMetaTag = requires { JsonMeta<T>::tag; };
+
+template <class T>
+concept HasMetaByKind = requires {
+    { JsonMeta<T>::by_kind } -> ConvertibleTo<bool>;
+};
+
+template <class T>
+concept JsonStructLike =
+    !HasJsonCodec<T> && !SameAs<T, bool> && !JsonInteger<T> && !FloatingPoint<T> && !SameAs<T, String> && !SameAs<T, StrView> &&
+    !StdStringLike<T> && !SameAs<T, Json> && !SameAs<T, JsonRaw> && !OptionalLike<T> && !is_json_nullable_v<T> && !is_json_kv_map_v<T> &&
+    !is_base_array_v<T> && !DynamicSequenceLike<T> && !Enum<T> && !VariantLike<T> && (reflect::ConstexprExemplar<T> || HasMetaFields<T>);
+
+// Integer range helpers without <limits>.
+template <SignedIntegral T>
+consteval i64 signed_max_of() noexcept {
+    if constexpr (sizeof(T) == 8) {
+        return static_cast<i64>(0x7FFFFFFFFFFFFFFFULL);
+    } else {
+        return static_cast<i64>((u64{1} << (sizeof(T) * 8 - 1)) - 1);
+    }
+}
+
+template <SignedIntegral T>
+consteval i64 signed_min_of() noexcept {
+    return -signed_max_of<T>() - 1;
+}
+
+template <UnsignedIntegral T>
+consteval u64 unsigned_max_of() noexcept {
+    if constexpr (sizeof(T) == 8) {
+        return ~u64{0};
+    } else {
+        return (u64{1} << (sizeof(T) * 8)) - 1;
+    }
+}
+
+inline void copy_reader_error(const JsonReader &r, JsonDecodeError &err) {
+    if (err) return;
+    const JsonError &re = r.error();
+    if (re) {
+        err.code = re.code;
+        err.offset = re.offset;
+        err.detail.assign(re.detail);
+    } else {
+        err.code = JsonErrorCode::InvalidSyntax;
+        err.offset = r.offset();
+        err.detail.assign("invalid JSON");
+    }
+}
+
+inline void set_decode_error(JsonDecodeError &err, JsonErrorCode code, usize offset, StrView msg) {
+    if (!err) {
+        err.code = code;
+        err.offset = offset;
+        err.detail.assign(msg);
+    }
+}
+
+template <class S>
+[[nodiscard]] StrView as_str_view(const S &s) noexcept {
+    if constexpr (SameAs<remove_cvref_t<S>, String>) {
+        return s.view();
+    } else if constexpr (SameAs<remove_cvref_t<S>, StrView>) {
+        return s;
+    } else {
+        return StrView(s.data(), static_cast<usize>(s.size()));
+    }
+}
+
+template <class S>
+void assign_string_like(S &dst, StrView src) {
+    if constexpr (SameAs<S, String>) {
+        dst.assign(src);
+    } else {
+        dst.assign(src.data(), src.size());
+    }
+}
+
+[[nodiscard]] inline Optional<usize> count_utf8_codepoints(StrView s) noexcept {
+    if (!is_valid_utf8(s)) return nullopt;
+    usize count = 0;
+    for (usize i = 0; i < s.size(); ++i) {
+        if ((static_cast<u8>(s[i]) & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// snake_case -> camelCase conversion at consteval time, stripping trailing '_'.
+consteval usize camel_case_len(StrView s) noexcept {
+    usize n = s.size();
+    while (n > 0 && s[n - 1] == '_') --n;
+    if (n == 0) return s.size();
+
+    usize out = 0;
+    bool leading = true;
+    for (usize i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (c == '_') {
+            if (leading) ++out;
+        } else {
+            leading = false;
+            ++out;
+        }
+    }
+    return out;
+}
+
+template <usize OutLen>
+consteval FixedStr<OutLen> make_camel_case(StrView s) noexcept {
+    FixedStr<OutLen> res{};
+    usize n = s.size();
+    while (n > 0 && s[n - 1] == '_') --n;
+    if (n == 0) {
+        for (usize i = 0; i < OutLen; ++i) res.data[i] = s[i];
+        res.data[OutLen] = '\0';
+        return res;
+    }
+
+    usize out = 0;
+    bool leading = true;
+    bool cap_next = false;
+    for (usize i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (c == '_') {
+            if (leading) {
+                res.data[out++] = '_';
+            } else {
+                cap_next = true;
+            }
+        } else {
+            leading = false;
+            if (cap_next && c >= 'a' && c <= 'z') {
+                res.data[out++] = static_cast<char>(c - 'a' + 'A');
+            } else {
+                res.data[out++] = c;
+            }
+            cap_next = false;
+        }
+    }
+    res.data[out] = '\0';
+    return res;
+}
+
+template <class T, usize I>
+inline constexpr auto camel_field_name_storage = make_camel_case<camel_case_len(reflect::field_name<T, I>())>(reflect::field_name<T, I>());
+
+// JsonMeta<T> policy extractors with defaults.
+template <class T>
+consteval JsonCase meta_rename() noexcept {
+    if constexpr (requires { JsonMeta<T>::rename; }) {
+        return JsonMeta<T>::rename;
+    } else {
+        return JsonCase::AsIs;
+    }
+}
+
+template <class T>
+consteval JsonMissingPolicy meta_missing() noexcept {
+    if constexpr (requires { JsonMeta<T>::missing; }) {
+        return JsonMeta<T>::missing;
+    } else {
+        return JsonMissingPolicy::Error;
+    }
+}
+
+template <class T>
+consteval JsonUnknownPolicy meta_unknown() noexcept {
+    if constexpr (requires { JsonMeta<T>::unknown; }) {
+        return JsonUnknownPolicy::Error == JsonMeta<T>::unknown ? JsonUnknownPolicy::Error : JsonMeta<T>::unknown;
+    } else {
+        return JsonUnknownPolicy::Error;
+    }
+}
+
+template <class T>
+consteval JsonDuplicatePolicy meta_duplicate() noexcept {
+    if constexpr (requires { JsonMeta<T>::duplicate; }) {
+        return JsonMeta<T>::duplicate;
+    } else {
+        return JsonDuplicatePolicy::Error;
+    }
+}
+
+template <class T>
+consteval JsonFieldOrder meta_order() noexcept {
+    if constexpr (requires { JsonMeta<T>::order; }) {
+        return JsonMeta<T>::order;
+    } else {
+        return JsonFieldOrder::Declared;
+    }
+}
+
+template <class T>
+consteval bool meta_emit_null_optionals() noexcept {
+    if constexpr (requires { JsonMeta<T>::emit_null_optionals; }) {
+        return static_cast<bool>(JsonMeta<T>::emit_null_optionals);
+    } else {
+        return false;
+    }
+}
+
+template <class T>
+consteval Span<const StrView> meta_ignored_keys() noexcept {
+    if constexpr (requires { JsonMeta<T>::ignore; }) {
+        if constexpr (requires {
+                          JsonMeta<T>::ignore.data();
+                          JsonMeta<T>::ignore.size();
+                      }) {
+            return Span<const StrView>(JsonMeta<T>::ignore.data(), JsonMeta<T>::ignore.size());
+        } else {
+            return Span<const StrView>(JsonMeta<T>::ignore);
+        }
+    } else {
+        return Span<const StrView>{};
+    }
+}
+
+template <class T>
+bool meta_validate_trampoline(const void *p, JsonDecodeError &err) {
+    const bool ok = JsonMeta<T>::validate(*static_cast<const T *>(p), err);
+    if (!ok && !err) {
+        set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "validation failed");
+    }
+    return ok;
+}
+
+template <class T>
+consteval bool (*meta_validate_fn() noexcept)(const void *, JsonDecodeError &) {
+    if constexpr (requires(const T &v, JsonDecodeError &e) {
+                      { JsonMeta<T>::validate(v, e) } -> SameAs<bool>;
+                  }) {
+        return &meta_validate_trampoline<T>;
+    } else {
+        return nullptr;
+    }
+}
+
+// Modifier inspection helpers on Pack<Mods...>.
+template <class Tag, class... Mods>
+consteval bool pack_has_mod(const Pack<Mods...> &) noexcept {
+    return (SameAs<Mods, Tag> || ...);
+}
+
+template <class... Mods, usize... Is>
+consteval bool pack_has_key_impl(const Pack<Mods...> &, IndexSeq<Is...>) noexcept {
+    return (SameAs<Mods, JsonKeyMod> || ...);
+}
+
+template <class... Mods>
+consteval bool pack_has_key(const Pack<Mods...> &p) noexcept {
+    return pack_has_key_impl(p, MakeIndexSeq<sizeof...(Mods)>{});
+}
+
+template <class... Mods, usize... Is>
+consteval StrView pack_get_key_impl(const Pack<Mods...> &p, IndexSeq<Is...>) noexcept {
+    StrView result{};
+    (([&]() {
+         if constexpr (SameAs<remove_cvref_t<decltype(p.template get<Is>())>, JsonKeyMod>) {
+             result = p.template get<Is>().key;
+         }
+     })(),
+     ...);
+    return result;
+}
+
+template <class... Mods>
+consteval StrView pack_get_key(const Pack<Mods...> &p) noexcept {
+    return pack_get_key_impl(p, MakeIndexSeq<sizeof...(Mods)>{});
+}
+
+// Forward declarations of core value codecs.
+template <class T>
+bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err);
+
+template <class T>
+bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err);
+
+template <class T>
+void encode_value(JsonWriter &w, const T &val);
+
+template <class T>
+Json encode_value_dom(const T &val);
+
+// Range comparison helper without sign-compare warnings.
+template <class Val, class Lo, class Hi>
+[[nodiscard]] bool value_in_range(const Val &val, const Lo &lo, const Hi &hi) noexcept {
+    if constexpr (FloatingPoint<Val>) {
+        return val >= static_cast<Val>(lo) && val <= static_cast<Val>(hi);
+    } else if constexpr (SignedIntegral<Val>) {
+        const i64 v = static_cast<i64>(val);
+        bool lo_ok = true;
+        if constexpr (SignedIntegral<Lo>) {
+            lo_ok = v >= static_cast<i64>(lo);
+        } else if constexpr (UnsignedIntegral<Lo>) {
+            lo_ok = (v >= 0) && (static_cast<u64>(v) >= static_cast<u64>(lo));
+        } else {
+            lo_ok = static_cast<f64>(v) >= static_cast<f64>(lo);
+        }
+        bool hi_ok = true;
+        if constexpr (SignedIntegral<Hi>) {
+            hi_ok = v <= static_cast<i64>(hi);
+        } else if constexpr (UnsignedIntegral<Hi>) {
+            hi_ok = (v < 0) || (static_cast<u64>(v) <= static_cast<u64>(hi));
+        } else {
+            hi_ok = static_cast<f64>(v) <= static_cast<f64>(hi);
+        }
+        return lo_ok && hi_ok;
+    } else {
+        const u64 v = static_cast<u64>(val);
+        bool lo_ok = true;
+        if constexpr (SignedIntegral<Lo>) {
+            lo_ok = (lo < 0) || (v >= static_cast<u64>(lo));
+        } else if constexpr (UnsignedIntegral<Lo>) {
+            lo_ok = v >= static_cast<u64>(lo);
+        } else {
+            lo_ok = static_cast<f64>(v) >= static_cast<f64>(lo);
+        }
+        bool hi_ok = true;
+        if constexpr (SignedIntegral<Hi>) {
+            hi_ok = (hi >= 0) && (v <= static_cast<u64>(hi));
+        } else if constexpr (UnsignedIntegral<Hi>) {
+            hi_ok = v <= static_cast<u64>(hi);
+        } else {
+            hi_ok = static_cast<f64>(v) <= static_cast<f64>(hi);
+        }
+        return lo_ok && hi_ok;
+    }
+}
+
+template <class Field, class Mod>
+bool apply_single_constraint(const Field &val, const Mod &mod, usize val_offset, JsonDecodeError &err) {
+    using M = remove_cvref_t<Mod>;
+    if constexpr (is_json_range_mod<M>::value) {
+        if constexpr (OptionalLike<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val, mod, val_offset, err);
+        } else if constexpr (is_json_nullable_v<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val.value, mod, val_offset, err);
+        } else {
+            static_assert(JsonInteger<Field> || FloatingPoint<Field>, "json_range requires a numeric field");
+            if (!value_in_range(val, mod.lo, mod.hi)) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "value out of allowed range");
+                return false;
+            }
+            return true;
+        }
+    } else if constexpr (SameAs<M, JsonMaxCharsMod>) {
+        if constexpr (OptionalLike<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val, mod, val_offset, err);
+        } else if constexpr (is_json_nullable_v<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val.value, mod, val_offset, err);
+        } else {
+            static_assert(StringLike<Field>, "json_max_chars requires a string field");
+            const Optional<usize> cp = count_utf8_codepoints(as_str_view(val));
+            if (!cp.has_value()) {
+                set_decode_error(err, JsonErrorCode::InvalidUtf8, val_offset, "invalid UTF-8 string");
+                return false;
+            }
+            if (*cp > mod.max_chars) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "string exceeds maximum character length");
+                return false;
+            }
+            return true;
+        }
+    } else if constexpr (SameAs<M, JsonNonEmptyTag>) {
+        if constexpr (OptionalLike<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val, mod, val_offset, err);
+        } else if constexpr (is_json_nullable_v<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val.value, mod, val_offset, err);
+        } else if constexpr (StringLike<Field>) {
+            if (as_str_view(val).empty()) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "string must not be empty");
+                return false;
+            }
+            return true;
+        } else {
+            static_assert(DynamicSequenceLike<Field> || is_json_kv_map_v<Field> || is_base_array_v<Field>,
+                          "json_non_empty requires a string or sequence field");
+            if (val.size() == 0) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "sequence must not be empty");
+                return false;
+            }
+            return true;
+        }
+    } else if constexpr (is_json_check_mod<M>::value) {
+        if constexpr (is_invocable_v<const decltype(mod.fn) &, const Field &>) {
+            using R = invoke_result_t<const decltype(mod.fn) &, const Field &>;
+            if constexpr (SameAs<remove_cvref_t<R>, bool>) {
+                if (!mod.fn(val)) {
+                    set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "field check failed");
+                    return false;
+                }
+                return true;
+            } else {
+                static_assert(ConvertibleTo<R, StrView>, "json_check predicate must return bool or StrView");
+                const StrView msg = mod.fn(val);
+                if (!msg.empty()) {
+                    set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, msg);
+                    return false;
+                }
+                return true;
+            }
+        } else if constexpr (OptionalLike<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val, mod, val_offset, err);
+        } else if constexpr (is_json_nullable_v<Field>) {
+            if (!val.has_value()) return true;
+            return apply_single_constraint(*val.value, mod, val_offset, err);
+        } else {
+            static_assert(always_false_v<Field>, "json_check callable is not invocable with field type");
+            return false;
+        }
+    } else {
+        return true;
+    }
+}
+
+template <class Field, class... Mods, usize... Is>
+bool apply_constraints_impl(const Field &val, const Pack<Mods...> &mods, usize val_offset, JsonDecodeError &err, IndexSeq<Is...>) {
+    return (apply_single_constraint(val, mods.template get<Is>(), val_offset, err) && ...);
+}
+
+template <class Field, class... Mods>
+bool apply_constraints(const Field &val, const Pack<Mods...> &mods, usize val_offset, JsonDecodeError &err) {
+    if constexpr (sizeof...(Mods) == 0) {
+        return true;
+    } else {
+        return apply_constraints_impl(val, mods, val_offset, err, MakeIndexSeq<sizeof...(Mods)>{});
+    }
+}
+
+// KV-map sequence codec (used both by JsonKvMap<V> and json_kv_map field modifier).
+template <KvMapSequenceLike Seq>
+bool decode_kv_map_text(JsonReader &r, Seq &seq, JsonDecodeError &err) {
+    using PairT = typename Seq::value_type;
+    using KeyT = remove_cvref_t<decltype(declval<PairT &>().first)>;
+    using ValT = remove_cvref_t<decltype(declval<PairT &>().second)>;
+
+    seq.clear();
+    if (!r.begin_object()) {
+        copy_reader_error(r, err);
+        return false;
+    }
+    String key;
+    bool first = true;
+    usize key_start = 0;
+    while (r.next_object_key_with_offset(first, key, key_start)) {
+        ValT val{};
+        if (!decode_value_text(r, val, err)) {
+            copy_reader_error(r, err);
+            err.prepend_field(key.view());
+            return false;
+        }
+        KeyT k{};
+        assign_string_like(k, key.view());
+        seq.push_back(PairT{base::move(k), base::move(val)});
+    }
+    if (r.has_error()) {
+        copy_reader_error(r, err);
+        return false;
+    }
+    return true;
+}
+
+template <KvMapSequenceLike Seq>
+bool decode_kv_map_dom(JsonRef ref, Seq &seq, JsonDecodeError &err) {
+    using PairT = typename Seq::value_type;
+    using KeyT = remove_cvref_t<decltype(declval<PairT &>().first)>;
+    using ValT = remove_cvref_t<decltype(declval<PairT &>().second)>;
+
+    if (!ref.is_object()) {
+        set_decode_error(err, JsonErrorCode::ExpectedObject, 0, "expected JSON object");
+        return false;
+    }
+    seq.clear();
+    for (const auto &[k, v] : ref.members()) {
+        ValT val{};
+        if (!decode_value_dom(JsonRef(v), val, err)) {
+            err.prepend_field(k.view());
+            return false;
+        }
+        KeyT key{};
+        assign_string_like(key, k.view());
+        seq.push_back(PairT{base::move(key), base::move(val)});
+    }
+    return true;
+}
+
+template <KvMapSequenceLike Seq>
+void encode_kv_map(JsonWriter &w, const Seq &seq) {
+    w.begin_object();
+    for (const auto &entry : seq) {
+        w.key(as_str_view(entry.first));
+        encode_value(w, entry.second);
+    }
+    w.end_object();
+}
+
+template <KvMapSequenceLike Seq>
+Json encode_kv_map_dom(const Seq &seq) {
+    JsonObject obj;
+    obj.reserve(static_cast<usize>(seq.size()));
+    for (const auto &entry : seq) {
+        obj.push_back(String(as_str_view(entry.first)), encode_value_dom(entry.second));
+    }
+    return Json(base::move(obj));
+}
+
+// Matching JsonMeta<T>::fields entries against reflected aggregate field indices.
+template <class T, usize ReflectedIdx, usize... Ks>
+consteval usize find_meta_field_for_reflected_impl(IndexSeq<Ks...>) noexcept {
+    constexpr usize count = sizeof...(Ks);
+    constexpr usize matches =
+        ((reflect::field_index_of<T>(JsonMeta<T>::fields.template get<Ks>().member) == ReflectedIdx ? usize{1} : usize{0}) + ... +
+         usize{0});
+    static_assert(matches <= 1, "base::JsonMeta<T>::fields specifies duplicate modifiers for the same member");
+    usize found = count;
+    (([&]() {
+         constexpr auto mp = JsonMeta<T>::fields.template get<Ks>().member;
+         constexpr usize idx = reflect::field_index_of<T>(mp);
+         static_assert(idx < reflect::field_count<T>, "base::JsonMeta<T>::fields contains a member pointer not in T");
+         if (idx == ReflectedIdx) {
+             found = Ks;
+         }
+     })(),
+     ...);
+    return found;
+}
+
+template <class T, usize ReflectedIdx>
+consteval usize find_meta_field_for_reflected() noexcept {
+    if constexpr (HasMetaFields<T>) {
+        return find_meta_field_for_reflected_impl<T, ReflectedIdx>(MakeIndexSeq<decltype(JsonMeta<T>::fields)::size>{});
+    } else {
+        return 0;
+    }
+}
+
+template <class T, usize ReflectedIdx>
+consteval bool has_meta_field_for_reflected() noexcept {
+    if constexpr (HasMetaFields<T>) {
+        return find_meta_field_for_reflected<T, ReflectedIdx>() < decltype(JsonMeta<T>::fields)::size;
+    } else {
+        return false;
+    }
+}
+
+template <class T, usize ReflectedIdx>
+consteval decltype(auto) reflected_field_mods() noexcept {
+    if constexpr (has_meta_field_for_reflected<T, ReflectedIdx>()) {
+        constexpr usize K = find_meta_field_for_reflected<T, ReflectedIdx>();
+        return (JsonMeta<T>::fields.template get<K>().mods);
+    } else {
+        return (empty_pack);
+    }
+}
+
+template <class T, usize ReflectedIdx>
+consteval StrView reflected_field_wire_name() noexcept {
+    constexpr const auto &mods = reflected_field_mods<T, ReflectedIdx>();
+    if constexpr (pack_has_key(mods)) {
+        return pack_get_key(mods);
+    } else if constexpr (meta_rename<T>() == JsonCase::Camel) {
+        return camel_field_name_storage<T, ReflectedIdx>.view();
+    } else {
+        return reflect::field_name<T, ReflectedIdx>();
+    }
+}
+
+template <class T, usize ExplicitIdx>
+consteval decltype(auto) explicit_field_mods() noexcept {
+    return (JsonMeta<T>::fields.template get<ExplicitIdx>().mods);
+}
+
+template <class T, usize ExplicitIdx>
+consteval StrView explicit_field_wire_name() noexcept {
+    constexpr const auto &mods = explicit_field_mods<T, ExplicitIdx>();
+    if constexpr (pack_has_mod<JsonSkipTag>(mods)) {
+        return StrView{};
+    } else {
+        static_assert(pack_has_key(mods), "base::JsonMeta<T>::fields entries for non-reflected types must specify base::json_key(\"...\")");
+        return pack_get_key(mods);
+    }
+}
+
+template <class T, class FieldType, class ModsPack>
+consteval u16 compute_field_flags(const ModsPack &mods) noexcept {
+    using F = remove_cvref_t<FieldType>;
+    if constexpr (pack_has_mod<JsonSkipTag>(mods)) {
+        return kFieldSkip;
+    } else if constexpr (is_json_nullable_v<F>) {
+        return kFieldNullable;
+    } else if constexpr (OptionalLike<F>) {
+        u16 flags = kFieldOptional;
+        if constexpr (pack_has_mod<JsonEmitNullTag>(mods) || meta_emit_null_optionals<T>()) {
+            flags |= kFieldEmitNull;
+        }
+        return flags;
+    } else {
+        if constexpr (pack_has_mod<JsonDefaultTag>(mods) || meta_missing<T>() == JsonMissingPolicy::Keep) {
+            return kFieldDefaultable;
+        } else {
+            return kFieldRequired;
+        }
+    }
+}
+
+// Per-field accessors (reflected vs explicit) sharing a single codec body.
+template <class T, usize FieldIdx, bool Reflected>
+constexpr decltype(auto) struct_field_ref(T &obj) noexcept {
+    if constexpr (Reflected) {
+        return reflect::get_field<FieldIdx>(obj);
+    } else {
+        return (obj.*(JsonMeta<T>::fields.template get<FieldIdx>().member));
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+constexpr decltype(auto) struct_field_ref(const T &obj) noexcept {
+    if constexpr (Reflected) {
+        return reflect::get_field<FieldIdx>(obj);
+    } else {
+        return (obj.*(JsonMeta<T>::fields.template get<FieldIdx>().member));
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+consteval decltype(auto) struct_field_mods() noexcept {
+    if constexpr (Reflected) {
+        return reflected_field_mods<T, FieldIdx>();
+    } else {
+        return explicit_field_mods<T, FieldIdx>();
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+consteval StrView struct_field_wire_name() noexcept {
+    if constexpr (Reflected) {
+        return reflected_field_wire_name<T, FieldIdx>();
+    } else {
+        return explicit_field_wire_name<T, FieldIdx>();
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) {
+    T &obj = *static_cast<T *>(obj_ptr);
+    auto &field = struct_field_ref<T, FieldIdx, Reflected>(obj);
+    using FieldT = remove_cvref_t<decltype(field)>;
+    constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
+
+    r.skip_ws();
+    const usize val_start = r.offset();
+    bool ok = false;
+    if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
+        static_assert(KvMapSequenceLike<FieldT>, "json_kv_map requires a sequence of string-keyed pairs");
+        ok = decode_kv_map_text(r, field, err);
+    } else {
+        ok = decode_value_text(r, field, err);
+    }
+    if (!ok) {
+        copy_reader_error(r, err);
+        return false;
+    }
+    return apply_constraints(field, mods, val_start, err);
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+bool struct_field_read_dom(JsonRef ref, void *obj_ptr, JsonDecodeError &err) {
+    T &obj = *static_cast<T *>(obj_ptr);
+    auto &field = struct_field_ref<T, FieldIdx, Reflected>(obj);
+    using FieldT = remove_cvref_t<decltype(field)>;
+    constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
+
+    bool ok = false;
+    if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
+        static_assert(KvMapSequenceLike<FieldT>, "json_kv_map requires a sequence of string-keyed pairs");
+        ok = decode_kv_map_dom(ref, field, err);
+    } else {
+        ok = decode_value_dom(ref, field, err);
+    }
+    if (!ok) return false;
+    return apply_constraints(field, mods, 0, err);
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+void struct_field_write(JsonWriter &w, const void *obj_ptr) {
+    const T &obj = *static_cast<const T *>(obj_ptr);
+    const auto &field = struct_field_ref<T, FieldIdx, Reflected>(obj);
+    using FieldT = remove_cvref_t<decltype(field)>;
+    constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
+
+    if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
+        static_assert(KvMapSequenceLike<FieldT>, "json_kv_map requires a sequence of string-keyed pairs");
+        encode_kv_map(w, field);
+    } else {
+        encode_value(w, field);
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected>
+bool struct_field_is_present(const void *obj_ptr) {
+    const T &obj = *static_cast<const T *>(obj_ptr);
+    const auto &field = struct_field_ref<T, FieldIdx, Reflected>(obj);
+    using FieldT = remove_cvref_t<decltype(field)>;
+
+    if constexpr (OptionalLike<FieldT>) {
+        return field.has_value();
+    } else if constexpr (is_json_nullable_v<FieldT>) {
+        return !field.is_absent();
+    } else {
+        return true;
+    }
+}
+
+template <class T, usize FieldIdx, bool Reflected, bool ForDecode>
+consteval JsonFieldDesc make_one_field_desc() noexcept {
+    using FieldT = remove_cvref_t<decltype(struct_field_ref<T, FieldIdx, Reflected>(declval<T &>()))>;
+    constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
+    constexpr u16 flags = compute_field_flags<T, FieldT>(mods);
+    if constexpr ((flags & kFieldSkip) != 0) {
+        return JsonFieldDesc{StrView{}, kFieldSkip, StrView{}, nullptr, nullptr, nullptr, nullptr};
+    } else if constexpr (ForDecode) {
+        return JsonFieldDesc{
+            struct_field_wire_name<T, FieldIdx, Reflected>(), flags,   StrView{}, &struct_field_read_text<T, FieldIdx, Reflected>,
+            &struct_field_read_dom<T, FieldIdx, Reflected>,   nullptr, nullptr,
+        };
+    } else {
+        constexpr bool (*presence_fn)(const void *) =
+            (OptionalLike<FieldT> || is_json_nullable_v<FieldT>) ? &struct_field_is_present<T, FieldIdx, Reflected> : nullptr;
+        return JsonFieldDesc{
+            struct_field_wire_name<T, FieldIdx, Reflected>(), flags,       StrView{}, nullptr, nullptr,
+            &struct_field_write<T, FieldIdx, Reflected>,      presence_fn,
+        };
+    }
+}
+
+template <class T>
+consteval usize struct_raw_field_count() noexcept {
+    if constexpr (reflect::ConstexprExemplar<T>) {
+        return reflect::field_count<T>;
+    } else {
+        return decltype(JsonMeta<T>::fields)::size;
+    }
+}
+
+template <class T, bool ForDecode, usize... Is>
+consteval auto make_struct_fields_array_impl(IndexSeq<Is...>) noexcept {
+    constexpr bool reflected = reflect::ConstexprExemplar<T>;
+    if constexpr (HasMetaConstTag<T>) {
+        return Array<JsonFieldDesc, 1 + sizeof...(Is)>{{
+            JsonFieldDesc{StrView(JsonMeta<T>::const_tag.first), static_cast<u16>(kFieldConstTag | kFieldRequired),
+                          StrView(JsonMeta<T>::const_tag.second), nullptr, nullptr, nullptr, nullptr},
+            make_one_field_desc<T, Is, reflected, ForDecode>()...,
+        }};
+    } else if constexpr (sizeof...(Is) == 0) {
+        return Array<JsonFieldDesc, 0>{};
+    } else {
+        return Array<JsonFieldDesc, sizeof...(Is)>{{make_one_field_desc<T, Is, reflected, ForDecode>()...}};
+    }
+}
+
+template <class T, bool ForDecode>
+consteval auto make_struct_fields_array() noexcept {
+    return make_struct_fields_array_impl<T, ForDecode>(MakeIndexSeq<struct_raw_field_count<T>()>{});
+}
+
+template <class T, bool ForDecode>
+inline constexpr auto struct_fields_storage = make_struct_fields_array<T, ForDecode>();
+
+template <class T, bool ForDecode>
+inline constexpr JsonObjectDesc struct_object_desc_storage{
+    Span<const JsonFieldDesc>(struct_fields_storage<T, ForDecode>.data(), struct_fields_storage<T, ForDecode>.size()),
+    meta_ignored_keys<T>(),
+    meta_unknown<T>() == JsonUnknownPolicy::Skip,
+    meta_duplicate<T>() == JsonDuplicatePolicy::LastWins,
+    meta_order<T>() == JsonFieldOrder::Sorted,
+    ForDecode ? meta_validate_fn<T>() : nullptr,
+};
+
+template <class T, usize... Is>
+consteval bool struct_has_field_named_impl(StrView key, IndexSeq<Is...>) noexcept {
+    constexpr bool reflected = reflect::ConstexprExemplar<T>;
+    if constexpr (HasMetaConstTag<T>) {
+        if (StrView(JsonMeta<T>::const_tag.first) == key) return true;
+    }
+    bool found = false;
+    (([&]() {
+         constexpr const auto &mods = struct_field_mods<T, Is, reflected>();
+         if constexpr (!pack_has_mod<JsonSkipTag>(mods)) {
+             if (struct_field_wire_name<T, Is, reflected>() == key) {
+                 found = true;
+             }
+         }
+     })(),
+     ...);
+    return found;
+}
+
+template <class T>
+consteval bool struct_has_field_named(StrView key) noexcept {
+    return struct_has_field_named_impl<T>(key, MakeIndexSeq<struct_raw_field_count<T>()>{});
+}
+
+// Direct DOM encoder for structs (preserves exact JsonKind::Double vs Int/Uint).
+template <class T, usize FieldIdx, bool Reflected>
+void encode_struct_field_dom(JsonObject &out_obj, const T &obj) {
+    constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
+    if constexpr (pack_has_mod<JsonSkipTag>(mods)) {
+        return;
+    } else {
+        const auto &field = struct_field_ref<T, FieldIdx, Reflected>(obj);
+        using FieldT = remove_cvref_t<decltype(field)>;
+        constexpr StrView wire_name = struct_field_wire_name<T, FieldIdx, Reflected>();
+        constexpr u16 flags = compute_field_flags<T, FieldT>(mods);
+
+        if constexpr (OptionalLike<FieldT>) {
+            if (!field.has_value()) {
+                if constexpr ((flags & kFieldEmitNull) != 0) {
+                    out_obj.push_back(String(wire_name), Json(nullptr));
+                }
+                return;
+            }
+            out_obj.push_back(String(wire_name), encode_value_dom(*field));
+        } else if constexpr (is_json_nullable_v<FieldT>) {
+            if (field.is_absent()) return;
+            if (field.is_null() || !field.has_value()) {
+                out_obj.push_back(String(wire_name), Json(nullptr));
+            } else {
+                out_obj.push_back(String(wire_name), encode_value_dom(*field.value));
+            }
+        } else if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
+            out_obj.push_back(String(wire_name), encode_kv_map_dom(field));
+        } else {
+            out_obj.push_back(String(wire_name), encode_value_dom(field));
+        }
+    }
+}
+
+template <class T, usize... Is>
+Json encode_struct_dom_impl(const T &obj, IndexSeq<Is...>, StrView extra_tag_key = {}, StrView extra_tag_val = {}) {
+    constexpr bool reflected = reflect::ConstexprExemplar<T>;
+    JsonObject out_obj;
+    if (!extra_tag_key.empty()) {
+        out_obj.push_back(String(extra_tag_key), Json(extra_tag_val));
+    }
+    if constexpr (HasMetaConstTag<T>) {
+        out_obj.push_back(String(StrView(JsonMeta<T>::const_tag.first)), Json(StrView(JsonMeta<T>::const_tag.second)));
+    }
+    (encode_struct_field_dom<T, Is, reflected>(out_obj, obj), ...);
+    if constexpr (meta_order<T>() == JsonFieldOrder::Sorted) {
+        out_obj.sort_keys();
+    }
+    return Json(base::move(out_obj));
+}
+
+// Variant helpers: tagged unions and untagged by_kind unions.
+template <class V>
+consteval Optional<usize> variant_default_index() noexcept {
+    if constexpr (requires { JsonMeta<V>::untagged_index; }) {
+        return Optional<usize>(JsonMeta<V>::untagged_index);
+    } else {
+        return JsonMeta<V>::tag.default_index;
+    }
+}
+
+template <class V, usize I>
+consteval StrView variant_alt_tag_value() noexcept {
+    constexpr const auto &tags = JsonMeta<V>::tag.tags;
+    if constexpr (I < tags.size()) {
+        return tags[I];
+    } else {
+        return StrView{};
+    }
+}
+
+template <class V, usize I>
+consteval bool variant_alt_is_default() noexcept {
+    constexpr Optional<usize> def = variant_default_index<V>();
+    return def.has_value() && *def == I;
+}
+
+template <class V, usize I>
+bool read_default_tag_field_text(JsonReader &r, void *, JsonDecodeError &err) {
+    r.skip_ws();
+    const usize start = r.offset();
+    if (r.peek() == JsonToken::Null) {
+        if (!r.read_null()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
+    }
+    constexpr StrView expected = variant_alt_tag_value<V, I>();
+    if constexpr (!expected.empty()) {
+        String actual;
+        if (!r.read_string(actual)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        if (actual.view() != expected) {
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, start, "constant tag mismatch");
+            return false;
+        }
+        return true;
+    } else {
+        set_decode_error(err, JsonErrorCode::ExpectedNull, start, "expected null tag for default alternative");
+        return false;
+    }
+}
+
+template <class V, usize I>
+bool read_default_tag_field_dom(JsonRef ref, void *, JsonDecodeError &err) {
+    if (ref.is_null()) return true;
+    constexpr StrView expected = variant_alt_tag_value<V, I>();
+    if constexpr (!expected.empty()) {
+        const Optional<StrView> actual = ref.try_str();
+        if (!actual) {
+            set_decode_error(err, JsonErrorCode::ExpectedString, 0, "expected string");
+            return false;
+        }
+        if (*actual != expected) {
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "constant tag mismatch");
+            return false;
+        }
+        return true;
+    } else {
+        set_decode_error(err, JsonErrorCode::ExpectedNull, 0, "expected null tag for default alternative");
+        return false;
+    }
+}
+
+template <class V, usize I, class Alt, bool ForEncode, usize... Fs>
+consteval auto make_tagged_alt_fields_impl(IndexSeq<Fs...>) noexcept {
+    constexpr StrView tag_key = JsonMeta<V>::tag.key;
+    constexpr StrView tag_val = variant_alt_tag_value<V, I>();
+    constexpr bool is_def = variant_alt_is_default<V, I>();
+    constexpr JsonFieldDesc tag_desc =
+        (!ForEncode && is_def) ?
+            JsonFieldDesc{tag_key, kFieldOptional, StrView{}, &read_default_tag_field_text<V, I>, &read_default_tag_field_dom<V, I>,
+                          nullptr, nullptr} :
+            JsonFieldDesc{tag_key, static_cast<u16>(kFieldConstTag | kFieldRequired), tag_val, nullptr, nullptr, nullptr, nullptr};
+    return Array<JsonFieldDesc, 1 + sizeof...(Fs)>{{tag_desc, struct_fields_storage<Alt, !ForEncode>[Fs]...}};
+}
+
+template <class V, usize I, class Alt, bool ForEncode>
+inline constexpr auto tagged_alt_fields_storage =
+    make_tagged_alt_fields_impl<V, I, Alt, ForEncode>(MakeIndexSeq<struct_fields_storage<Alt, !ForEncode>.size()>{});
+
+template <class V, usize I, class Alt, bool ForEncode>
+inline constexpr JsonObjectDesc tagged_alt_desc_storage{
+    Span<const JsonFieldDesc>(tagged_alt_fields_storage<V, I, Alt, ForEncode>.data(),
+                              tagged_alt_fields_storage<V, I, Alt, ForEncode>.size()),
+    meta_ignored_keys<Alt>(),
+    meta_unknown<Alt>() == JsonUnknownPolicy::Skip,
+    meta_duplicate<Alt>() == JsonDuplicatePolicy::LastWins,
+    meta_order<Alt>() == JsonFieldOrder::Sorted,
+    ForEncode ? nullptr : meta_validate_fn<Alt>(),
+};
+
+template <class V, usize I>
+bool decode_tagged_alt_one_text(JsonReader &sub, V &var, JsonDecodeError &err) {
+    using Alt = typename VariantTraits<V>::template alt_t<I>;
+    Alt &alt = var.template emplace<I>();
+    if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key)) {
+        return decode_object_text(sub, tagged_alt_desc_storage<V, I, Alt, false>, &alt, err);
+    } else {
+        return decode_value_text(sub, alt, err);
+    }
+}
+
+template <class V, usize I>
+bool decode_tagged_alt_one_dom(JsonRef sub, V &var, JsonDecodeError &err) {
+    using Alt = typename VariantTraits<V>::template alt_t<I>;
+    Alt &alt = var.template emplace<I>();
+    if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key)) {
+        return decode_object_dom(sub, tagged_alt_desc_storage<V, I, Alt, false>, &alt, err);
+    } else {
+        return decode_value_dom(sub, alt, err);
+    }
+}
+
+template <class V, usize... Is>
+bool decode_tagged_dispatch_text(usize idx, JsonReader &sub, void *var_ptr, JsonDecodeError &err, IndexSeq<Is...>) {
+    V &var = *static_cast<V *>(var_ptr);
+    bool handled = false;
+    bool ok = false;
+    (([&]() {
+         if (idx == Is) {
+             handled = true;
+             ok = decode_tagged_alt_one_text<V, Is>(sub, var, err);
+         }
+     })(),
+     ...);
+    if (!handled) {
+        set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "invalid variant alternative index");
+        return false;
+    }
+    return ok;
+}
+
+template <class V, usize... Is>
+bool decode_tagged_dispatch_dom(usize idx, JsonRef sub, void *var_ptr, JsonDecodeError &err, IndexSeq<Is...>) {
+    V &var = *static_cast<V *>(var_ptr);
+    bool handled = false;
+    bool ok = false;
+    (([&]() {
+         if (idx == Is) {
+             handled = true;
+             ok = decode_tagged_alt_one_dom<V, Is>(sub, var, err);
+         }
+     })(),
+     ...);
+    if (!handled) {
+        set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "invalid variant alternative index");
+        return false;
+    }
+    return ok;
+}
+
+template <class V>
+bool decode_tagged_alt_trampoline_text(usize idx, JsonReader &sub, void *var, JsonDecodeError &err) {
+    return decode_tagged_dispatch_text<V>(idx, sub, var, err, MakeIndexSeq<VariantTraits<V>::count>{});
+}
+
+template <class V>
+bool decode_tagged_alt_trampoline_dom(usize idx, JsonRef sub, void *var, JsonDecodeError &err) {
+    return decode_tagged_dispatch_dom<V>(idx, sub, var, err, MakeIndexSeq<VariantTraits<V>::count>{});
+}
+
+template <class V, usize... Is>
+void encode_tagged_variant(JsonWriter &w, const V &var, IndexSeq<Is...>) {
+    const usize idx = static_cast<usize>(var.index());
+    (([&]() {
+         if (idx == Is) {
+             using Alt = typename VariantTraits<V>::template alt_t<Is>;
+             const Alt *alt = get_if<Is>(&var);
+             if (!alt) return;
+             constexpr StrView tag_val = variant_alt_tag_value<V, Is>();
+             if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key) && !tag_val.empty()) {
+                 encode_object(w, tagged_alt_desc_storage<V, Is, Alt, true>, alt);
+             } else {
+                 encode_value(w, *alt);
+             }
+         }
+     })(),
+     ...);
+}
+
+template <class V, usize... Is>
+Json encode_tagged_variant_dom(const V &var, IndexSeq<Is...>) {
+    const usize idx = static_cast<usize>(var.index());
+    Json result;
+    (([&]() {
+         if (idx == Is) {
+             using Alt = typename VariantTraits<V>::template alt_t<Is>;
+             const Alt *alt = get_if<Is>(&var);
+             if (!alt) return;
+             constexpr StrView tag_val = variant_alt_tag_value<V, Is>();
+             if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key) && !tag_val.empty()) {
+                 result = encode_struct_dom_impl(*alt, MakeIndexSeq<struct_raw_field_count<Alt>()>{}, JsonMeta<V>::tag.key, tag_val);
+             } else {
+                 result = encode_value_dom(*alt);
+             }
+         }
+     })(),
+     ...);
+    return result;
+}
+
+// Untagged by_kind variant classification & dispatch.
+enum JsonKindBit : u8 {
+    kKindBitNone = 0,
+    kKindBitNull = 1u << 0,
+    kKindBitBool = 1u << 1,
+    kKindBitInt = 1u << 2,
+    kKindBitDouble = 1u << 3,
+    kKindBitString = 1u << 4,
+    kKindBitArray = 1u << 5,
+    kKindBitObject = 1u << 6,
+};
+
+template <class T>
+consteval u8 json_kind_bit_of() noexcept {
+    using U = remove_cvref_t<T>;
+    if constexpr (SameAs<U, nullptr_t>) {
+        return kKindBitNull;
+    } else if constexpr (SameAs<U, bool>) {
+        return kKindBitBool;
+    } else if constexpr (JsonInteger<U>) {
+        return kKindBitInt;
+    } else if constexpr (FloatingPoint<U>) {
+        return kKindBitDouble;
+    } else if constexpr (StringLike<U> || SameAs<U, StrView>) {
+        return kKindBitString;
+    } else if constexpr (HasJsonEnum<U>) {
+        using KeyT = remove_cvref_t<decltype(JsonEnum<U>::table[0].first)>;
+        if constexpr (ConvertibleTo<KeyT, StrView>) {
+            return kKindBitString;
+        } else {
+            return kKindBitInt;
+        }
+    } else if constexpr (is_base_array_v<U> || DynamicSequenceLike<U>) {
+        return kKindBitArray;
+    } else if constexpr (is_json_kv_map_v<U> || JsonStructLike<U>) {
+        return kKindBitObject;
+    } else if constexpr (VariantLike<U> && HasMetaTag<U>) {
+        return kKindBitObject;
+    } else if constexpr (HasJsonCodec<U> && requires { JsonCodec<U>::json_kind_mask; }) {
+        return static_cast<u8>(JsonCodec<U>::json_kind_mask);
+    } else {
+        return kKindBitNone;
+    }
+}
+
+template <class V, usize... Is>
+consteval bool verify_by_kind_disjoint(IndexSeq<Is...>) noexcept {
+    constexpr Array<u8, sizeof...(Is)> bits{{json_kind_bit_of<typename VariantTraits<V>::template alt_t<Is>>()...}};
+    u8 seen = 0;
+    for (usize i = 0; i < bits.size(); ++i) {
+        if (bits[i] == kKindBitNone) return false;
+        if ((seen & bits[i]) != 0) return false;
+        seen |= bits[i];
+    }
+    return true;
+}
+
+template <class V, u8 Bit, usize... Is>
+consteval usize find_alt_with_kind_bit(IndexSeq<Is...>) noexcept {
+    usize found = sizeof...(Is);
+    (([&]() {
+         if constexpr ((json_kind_bit_of<typename VariantTraits<V>::template alt_t<Is>>() & Bit) != 0) {
+             found = Is;
+         }
+     })(),
+     ...);
+    return found;
+}
+
+template <class V, usize AltIdx>
+bool decode_by_kind_alt_text(JsonReader &r, V &out, JsonDecodeError &err) {
+    auto &alt = out.template emplace<AltIdx>();
+    return decode_value_text(r, alt, err);
+}
+
+template <class V, usize AltIdx>
+bool decode_by_kind_alt_dom(JsonRef ref, V &out, JsonDecodeError &err) {
+    auto &alt = out.template emplace<AltIdx>();
+    return decode_value_dom(ref, alt, err);
+}
+
+template <class V>
+bool decode_by_kind_text(JsonReader &r, V &out, JsonDecodeError &err) {
+    constexpr usize N = VariantTraits<V>::count;
+    static_assert(verify_by_kind_disjoint<V>(MakeIndexSeq<N>{}),
+                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+
+    r.skip_ws();
+    const usize start = r.offset();
+    const JsonToken tok = r.peek();
+
+    constexpr usize null_idx = find_alt_with_kind_bit<V, kKindBitNull>(MakeIndexSeq<N>{});
+    constexpr usize bool_idx = find_alt_with_kind_bit<V, kKindBitBool>(MakeIndexSeq<N>{});
+    constexpr usize int_idx = find_alt_with_kind_bit<V, kKindBitInt>(MakeIndexSeq<N>{});
+    constexpr usize dbl_idx = find_alt_with_kind_bit<V, kKindBitDouble>(MakeIndexSeq<N>{});
+    constexpr usize str_idx = find_alt_with_kind_bit<V, kKindBitString>(MakeIndexSeq<N>{});
+    constexpr usize arr_idx = find_alt_with_kind_bit<V, kKindBitArray>(MakeIndexSeq<N>{});
+    constexpr usize obj_idx = find_alt_with_kind_bit<V, kKindBitObject>(MakeIndexSeq<N>{});
+
+    switch (tok) {
+        case JsonToken::Null:
+            if constexpr (null_idx < N) return decode_by_kind_alt_text<V, null_idx>(r, out, err);
+            break;
+        case JsonToken::Bool:
+            if constexpr (bool_idx < N) return decode_by_kind_alt_text<V, bool_idx>(r, out, err);
+            break;
+        case JsonToken::String:
+            if constexpr (str_idx < N) return decode_by_kind_alt_text<V, str_idx>(r, out, err);
+            break;
+        case JsonToken::ArrayStart:
+            if constexpr (arr_idx < N) return decode_by_kind_alt_text<V, arr_idx>(r, out, err);
+            break;
+        case JsonToken::ObjectStart:
+            if constexpr (obj_idx < N) return decode_by_kind_alt_text<V, obj_idx>(r, out, err);
+            break;
+        case JsonToken::Number:
+            if constexpr (int_idx < N && dbl_idx < N) {
+                StrView raw;
+                if (!r.read_raw_value(raw)) {
+                    copy_reader_error(r, err);
+                    return false;
+                }
+                const bool is_float = raw.contains('.') || raw.contains('e') || raw.contains('E');
+                JsonReadOptions sub_opts = r.options();
+                sub_opts.allow_bom = false;
+                JsonReader sub(raw, sub_opts);
+                const bool ok =
+                    is_float ? decode_by_kind_alt_text<V, dbl_idx>(sub, out, err) : decode_by_kind_alt_text<V, int_idx>(sub, out, err);
+                if (!ok) {
+                    copy_reader_error(sub, err);
+                    err.offset += start;
+                    return false;
+                }
+                return true;
+            } else if constexpr (int_idx < N) {
+                return decode_by_kind_alt_text<V, int_idx>(r, out, err);
+            } else if constexpr (dbl_idx < N) {
+                return decode_by_kind_alt_text<V, dbl_idx>(r, out, err);
+            }
+            break;
+        case JsonToken::Eof: set_decode_error(err, JsonErrorCode::UnexpectedEof, start, "unexpected end of JSON input"); return false;
+        case JsonToken::Invalid: set_decode_error(err, JsonErrorCode::UnexpectedChar, start, "unexpected character"); return false;
+    }
+
+    set_decode_error(err, JsonErrorCode::ConstraintViolated, start, "JSON value kind does not match any variant alternative");
+    return false;
+}
+
+template <class V>
+bool decode_by_kind_dom(JsonRef ref, V &out, JsonDecodeError &err) {
+    constexpr usize N = VariantTraits<V>::count;
+    static_assert(verify_by_kind_disjoint<V>(MakeIndexSeq<N>{}),
+                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+
+    if (ref.is_missing()) {
+        set_decode_error(err, JsonErrorCode::MissingKey, 0, "missing JSON value");
+        return false;
+    }
+
+    constexpr usize null_idx = find_alt_with_kind_bit<V, kKindBitNull>(MakeIndexSeq<N>{});
+    constexpr usize bool_idx = find_alt_with_kind_bit<V, kKindBitBool>(MakeIndexSeq<N>{});
+    constexpr usize int_idx = find_alt_with_kind_bit<V, kKindBitInt>(MakeIndexSeq<N>{});
+    constexpr usize dbl_idx = find_alt_with_kind_bit<V, kKindBitDouble>(MakeIndexSeq<N>{});
+    constexpr usize str_idx = find_alt_with_kind_bit<V, kKindBitString>(MakeIndexSeq<N>{});
+    constexpr usize arr_idx = find_alt_with_kind_bit<V, kKindBitArray>(MakeIndexSeq<N>{});
+    constexpr usize obj_idx = find_alt_with_kind_bit<V, kKindBitObject>(MakeIndexSeq<N>{});
+
+    switch (ref.kind()) {
+        case JsonKind::Null:
+            if constexpr (null_idx < N) return decode_by_kind_alt_dom<V, null_idx>(ref, out, err);
+            break;
+        case JsonKind::Bool:
+            if constexpr (bool_idx < N) return decode_by_kind_alt_dom<V, bool_idx>(ref, out, err);
+            break;
+        case JsonKind::Int:
+        case JsonKind::Uint:
+            if constexpr (int_idx < N) {
+                return decode_by_kind_alt_dom<V, int_idx>(ref, out, err);
+            } else if constexpr (dbl_idx < N) {
+                return decode_by_kind_alt_dom<V, dbl_idx>(ref, out, err);
+            }
+            break;
+        case JsonKind::Double:
+            if constexpr (dbl_idx < N) return decode_by_kind_alt_dom<V, dbl_idx>(ref, out, err);
+            break;
+        case JsonKind::String:
+            if constexpr (str_idx < N) return decode_by_kind_alt_dom<V, str_idx>(ref, out, err);
+            break;
+        case JsonKind::Array:
+            if constexpr (arr_idx < N) return decode_by_kind_alt_dom<V, arr_idx>(ref, out, err);
+            break;
+        case JsonKind::Object:
+            if constexpr (obj_idx < N) return decode_by_kind_alt_dom<V, obj_idx>(ref, out, err);
+            break;
+    }
+
+    set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "JSON value kind does not match any variant alternative");
+    return false;
+}
+
+template <class V, usize... Is>
+void encode_plain_variant(JsonWriter &w, const V &var, IndexSeq<Is...>) {
+    const usize idx = static_cast<usize>(var.index());
+    (([&]() {
+         if (idx == Is) {
+             if (const auto *alt = get_if<Is>(&var)) {
+                 encode_value(w, *alt);
+             }
+         }
+     })(),
+     ...);
+}
+
+template <class V, usize... Is>
+Json encode_plain_variant_dom(const V &var, IndexSeq<Is...>) {
+    const usize idx = static_cast<usize>(var.index());
+    Json result;
+    (([&]() {
+         if (idx == Is) {
+             if (const auto *alt = get_if<Is>(&var)) {
+                 result = encode_value_dom(*alt);
+             }
+         }
+     })(),
+     ...);
+    return result;
+}
+
+// Core value decoders & encoders.
+template <class T>
+bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
+    if constexpr (HasJsonCodec<T>) {
+        if constexpr (requires { JsonCodec<T>::read(r, out, err); }) {
+            const bool ok = JsonCodec<T>::read(r, out, err);
+            if (!ok) copy_reader_error(r, err);
+            return ok;
+        } else if constexpr (requires { JsonCodec<T>::read_text(r, out, err); }) {
+            const bool ok = JsonCodec<T>::read_text(r, out, err);
+            if (!ok) copy_reader_error(r, err);
+            return ok;
+        } else if constexpr (requires { JsonCodec<T>::read(r, out); }) {
+            const bool ok = JsonCodec<T>::read(r, out);
+            if (!ok) copy_reader_error(r, err);
+            return ok;
+        } else {
+            static_assert(always_false_v<T>, "base::JsonCodec<T> must define read(JsonReader&, T&, JsonDecodeError&)");
+            return false;
+        }
+    } else if constexpr (SameAs<T, nullptr_t>) {
+        if (!r.read_null()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        out = nullptr;
+        return true;
+    } else if constexpr (SameAs<T, bool>) {
+        if (!r.read_bool(out)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
+    } else if constexpr (JsonInteger<T>) {
+        r.skip_ws();
+        const usize start = r.offset();
+        if constexpr (SignedIntegral<T>) {
+            i64 v = 0;
+            if (!r.read_i64(v)) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            if (v < signed_min_of<T>() || v > signed_max_of<T>()) {
+                set_decode_error(err, JsonErrorCode::NumberOutOfRange, start, "integer out of range");
+                return false;
+            }
+            out = static_cast<T>(v);
+            return true;
+        } else {
+            u64 v = 0;
+            if (!r.read_u64(v)) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            if (v > unsigned_max_of<T>()) {
+                set_decode_error(err, JsonErrorCode::NumberOutOfRange, start, "unsigned integer out of range");
+                return false;
+            }
+            out = static_cast<T>(v);
+            return true;
+        }
+    } else if constexpr (FloatingPoint<T>) {
+        r.skip_ws();
+        const usize start = r.offset();
+        f64 v = 0.0;
+        if (!r.read_f64(v)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        if (!__builtin_isfinite(v)) {
+            set_decode_error(err, JsonErrorCode::NumberOutOfRange, start, "non-finite floating-point value");
+            return false;
+        }
+        const T narrowed = static_cast<T>(v);
+        if (!__builtin_isfinite(narrowed)) {
+            set_decode_error(err, JsonErrorCode::NumberOutOfRange, start, "floating-point value out of range");
+            return false;
+        }
+        out = narrowed;
+        return true;
+    } else if constexpr (SameAs<T, String>) {
+        if (!r.read_string(out)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
+    } else if constexpr (StdStringLike<T>) {
+        String tmp;
+        if (!r.read_string(tmp)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        out.assign(tmp.data(), tmp.size());
+        return true;
+    } else if constexpr (SameAs<T, StrView>) {
+        static_assert(always_false_v<T>, "base::StrView is write-only in JSON reflection; decode into base::String instead");
+        return false;
+    } else if constexpr (SameAs<T, Json>) {
+        if (!r.read_dom(out)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
+    } else if constexpr (SameAs<T, JsonRaw>) {
+        StrView raw;
+        if (!r.read_raw_value(raw)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        out.json.assign(raw);
+        return true;
+    } else if constexpr (OptionalLike<T>) {
+        r.skip_ws();
+        if (r.peek() == JsonToken::Null) {
+            if (!r.read_null()) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            out.reset();
+            return true;
+        }
+        typename T::value_type inner{};
+        if (!decode_value_text(r, inner, err)) return false;
+        out.emplace(base::move(inner));
+        return true;
+    } else if constexpr (is_json_nullable_v<T>) {
+        r.skip_ws();
+        if (r.peek() == JsonToken::Null) {
+            if (!r.read_null()) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            out.value.reset();
+            out.state = T::State::Null;
+            return true;
+        }
+        using Inner = typename decltype(out.value)::value_type;
+        Inner inner{};
+        if (!decode_value_text(r, inner, err)) return false;
+        out.value.emplace(base::move(inner));
+        out.state = T::State::Value;
+        return true;
+    } else if constexpr (is_json_kv_map_v<T>) {
+        return decode_kv_map_text(r, out.entries, err);
+    } else if constexpr (is_base_array_v<T>) {
+        using Elem = typename T::value_type;
+        constexpr usize N = base_array_size_v<T>;
+        r.skip_ws();
+        const usize arr_start = r.offset();
+        if (!r.begin_array()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        bool first = true;
+        usize idx = 0;
+        while (r.next_array_elem(first)) {
+            if (idx >= N) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, r.offset(), "array length exceeds fixed size");
+                err.prepend_index(idx);
+                return false;
+            }
+            Elem elem{};
+            if (!decode_value_text(r, elem, err)) {
+                err.prepend_index(idx);
+                return false;
+            }
+            if constexpr (N > 0) {
+                out[idx] = base::move(elem);
+            }
+            ++idx;
+        }
+        if (r.has_error()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        if (idx != N) {
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, arr_start, "array length does not match fixed size");
+            return false;
+        }
+        return true;
+    } else if constexpr (DynamicSequenceLike<T>) {
+        using Elem = typename T::value_type;
+        out.clear();
+        if (!r.begin_array()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        bool first = true;
+        usize idx = 0;
+        while (r.next_array_elem(first)) {
+            Elem elem{};
+            if (!decode_value_text(r, elem, err)) {
+                err.prepend_index(idx);
+                return false;
+            }
+            out.push_back(base::move(elem));
+            ++idx;
+        }
+        if (r.has_error()) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
+    } else if constexpr (Enum<T>) {
+        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        constexpr const auto &table = JsonEnum<T>::table;
+        using KeyT = remove_cvref_t<decltype(table[0].first)>;
+        r.skip_ws();
+        const usize start = r.offset();
+        if constexpr (ConvertibleTo<KeyT, StrView>) {
+            String s;
+            if (!r.read_string(s)) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            for (const auto &entry : table) {
+                if (StrView(entry.first) == s.view()) {
+                    out = entry.second;
+                    return true;
+                }
+            }
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, start, "unknown enum string value");
+            return false;
+        } else {
+            static_assert(Integral<KeyT> && !SameAs<KeyT, bool>, "base::JsonEnum<E>::table keys must be StrView or integer");
+            i64 v = 0;
+            if (!r.read_i64(v)) {
+                copy_reader_error(r, err);
+                return false;
+            }
+            for (const auto &entry : table) {
+                if (static_cast<i64>(entry.first) == v) {
+                    out = entry.second;
+                    return true;
+                }
+            }
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, start, "unknown enum integer value");
+            return false;
+        }
+    } else if constexpr (VariantLike<T>) {
+        if constexpr (HasMetaTag<T>) {
+            constexpr const auto &tag = JsonMeta<T>::tag;
+            constexpr Optional<usize> def = variant_default_index<T>();
+            constexpr usize N = VariantTraits<T>::count;
+            static_assert(tag.tags.size() == N || (def.has_value() && tag.tags.size() + 1 == N),
+                          "base::JsonMeta<Variant>::tag array size must match variant alternative count");
+            return decode_tagged_text(r, tag.key, Span<const StrView>(tag.tags.data(), tag.tags.size()), def,
+                                      &decode_tagged_alt_trampoline_text<T>, &out, err);
+        } else if constexpr (HasMetaByKind<T>) {
+            static_assert(JsonMeta<T>::by_kind, "base::JsonMeta<Variant> must set tag or by_kind = true");
+            return decode_by_kind_text(r, out, err);
+        } else {
+            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            return false;
+        }
+    } else if constexpr (JsonStructLike<T>) {
+        return decode_object_text(r, struct_object_desc_storage<T, true>, &out, err);
+    } else {
+        static_assert(always_false_v<T>,
+                      "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
+                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+        return false;
+    }
+}
+
+template <class T>
+bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
+    if constexpr (HasJsonCodec<T>) {
+        if constexpr (requires { JsonCodec<T>::read_dom(ref, out, err); }) {
+            const bool ok = JsonCodec<T>::read_dom(ref, out, err);
+            if (!ok && !err) set_decode_error(err, JsonErrorCode::InvalidSyntax, 0, "custom codec DOM decode failed");
+            return ok;
+        } else {
+            static_assert(always_false_v<T>, "base::JsonCodec<T> must define read_dom(JsonRef, T&, JsonDecodeError&)");
+            return false;
+        }
+    } else if constexpr (SameAs<T, nullptr_t>) {
+        if (!ref.is_null()) {
+            set_decode_error(err, JsonErrorCode::ExpectedNull, 0, "expected null");
+            return false;
+        }
+        out = nullptr;
+        return true;
+    } else if constexpr (SameAs<T, bool>) {
+        const Optional<bool> v = ref.try_bool();
+        if (!v) {
+            set_decode_error(err, JsonErrorCode::ExpectedBool, 0, "expected boolean");
+            return false;
+        }
+        out = *v;
+        return true;
+    } else if constexpr (JsonInteger<T>) {
+        const Optional<T> v = ref.try_int<T>();
+        if (!v) {
+            if (ref.is_int() || ref.is_uint()) {
+                set_decode_error(err, JsonErrorCode::NumberOutOfRange, 0, "integer out of range");
+            } else {
+                set_decode_error(err, JsonErrorCode::ExpectedInt, 0, "expected integer");
+            }
+            return false;
+        }
+        out = *v;
+        return true;
+    } else if constexpr (FloatingPoint<T>) {
+        const Optional<f64> v = ref.try_f64();
+        if (!v) {
+            set_decode_error(err, JsonErrorCode::ExpectedNumber, 0, "expected number");
+            return false;
+        }
+        if (!__builtin_isfinite(*v)) {
+            set_decode_error(err, JsonErrorCode::NumberOutOfRange, 0, "non-finite floating-point value");
+            return false;
+        }
+        const T narrowed = static_cast<T>(*v);
+        if (!__builtin_isfinite(narrowed)) {
+            set_decode_error(err, JsonErrorCode::NumberOutOfRange, 0, "floating-point value out of range");
+            return false;
+        }
+        out = narrowed;
+        return true;
+    } else if constexpr (SameAs<T, String>) {
+        const Optional<StrView> v = ref.try_str();
+        if (!v) {
+            set_decode_error(err, JsonErrorCode::ExpectedString, 0, "expected string");
+            return false;
+        }
+        out.assign(*v);
+        return true;
+    } else if constexpr (StdStringLike<T>) {
+        const Optional<StrView> v = ref.try_str();
+        if (!v) {
+            set_decode_error(err, JsonErrorCode::ExpectedString, 0, "expected string");
+            return false;
+        }
+        out.assign(v->data(), v->size());
+        return true;
+    } else if constexpr (SameAs<T, StrView>) {
+        static_assert(always_false_v<T>, "base::StrView is write-only in JSON reflection; decode into base::String instead");
+        return false;
+    } else if constexpr (SameAs<T, Json>) {
+        if (!ref.exists()) {
+            set_decode_error(err, JsonErrorCode::MissingKey, 0, "missing JSON value");
+            return false;
+        }
+        out = *ref.ptr();
+        return true;
+    } else if constexpr (SameAs<T, JsonRaw>) {
+        if (!ref.exists()) {
+            set_decode_error(err, JsonErrorCode::MissingKey, 0, "missing JSON value");
+            return false;
+        }
+        out.json = dump_json(*ref.ptr());
+        return true;
+    } else if constexpr (OptionalLike<T>) {
+        if (ref.is_missing() || ref.is_null()) {
+            out.reset();
+            return true;
+        }
+        typename T::value_type inner{};
+        if (!decode_value_dom(ref, inner, err)) return false;
+        out.emplace(base::move(inner));
+        return true;
+    } else if constexpr (is_json_nullable_v<T>) {
+        if (ref.is_missing()) {
+            out.value.reset();
+            out.state = T::State::Absent;
+            return true;
+        }
+        if (ref.is_null()) {
+            out.value.reset();
+            out.state = T::State::Null;
+            return true;
+        }
+        using Inner = typename decltype(out.value)::value_type;
+        Inner inner{};
+        if (!decode_value_dom(ref, inner, err)) return false;
+        out.value.emplace(base::move(inner));
+        out.state = T::State::Value;
+        return true;
+    } else if constexpr (is_json_kv_map_v<T>) {
+        return decode_kv_map_dom(ref, out.entries, err);
+    } else if constexpr (is_base_array_v<T>) {
+        using Elem = typename T::value_type;
+        constexpr usize N = base_array_size_v<T>;
+        if (!ref.is_array()) {
+            set_decode_error(err, JsonErrorCode::ExpectedArray, 0, "expected array");
+            return false;
+        }
+        const Span<const Json> elems = ref.elements();
+        if (elems.size() != N) {
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "array length does not match fixed size");
+            return false;
+        }
+        for (usize i = 0; i < N; ++i) {
+            Elem elem{};
+            if (!decode_value_dom(JsonRef(elems[i]), elem, err)) {
+                err.prepend_index(i);
+                return false;
+            }
+            if constexpr (N > 0) {
+                out[i] = base::move(elem);
+            }
+        }
+        return true;
+    } else if constexpr (DynamicSequenceLike<T>) {
+        using Elem = typename T::value_type;
+        if (!ref.is_array()) {
+            set_decode_error(err, JsonErrorCode::ExpectedArray, 0, "expected array");
+            return false;
+        }
+        out.clear();
+        const Span<const Json> elems = ref.elements();
+        for (usize i = 0; i < elems.size(); ++i) {
+            Elem elem{};
+            if (!decode_value_dom(JsonRef(elems[i]), elem, err)) {
+                err.prepend_index(i);
+                return false;
+            }
+            out.push_back(base::move(elem));
+        }
+        return true;
+    } else if constexpr (Enum<T>) {
+        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        constexpr const auto &table = JsonEnum<T>::table;
+        using KeyT = remove_cvref_t<decltype(table[0].first)>;
+        if constexpr (ConvertibleTo<KeyT, StrView>) {
+            const Optional<StrView> s = ref.try_str();
+            if (!s) {
+                set_decode_error(err, JsonErrorCode::ExpectedString, 0, "expected string");
+                return false;
+            }
+            for (const auto &entry : table) {
+                if (StrView(entry.first) == *s) {
+                    out = entry.second;
+                    return true;
+                }
+            }
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "unknown enum string value");
+            return false;
+        } else {
+            static_assert(Integral<KeyT> && !SameAs<KeyT, bool>, "base::JsonEnum<E>::table keys must be StrView or integer");
+            const Optional<i64> v = ref.try_int<i64>();
+            if (!v) {
+                if (ref.is_int() || ref.is_uint()) {
+                    set_decode_error(err, JsonErrorCode::NumberOutOfRange, 0, "integer out of range");
+                } else {
+                    set_decode_error(err, JsonErrorCode::ExpectedInt, 0, "expected integer");
+                }
+                return false;
+            }
+            for (const auto &entry : table) {
+                if (static_cast<i64>(entry.first) == *v) {
+                    out = entry.second;
+                    return true;
+                }
+            }
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "unknown enum integer value");
+            return false;
+        }
+    } else if constexpr (VariantLike<T>) {
+        if constexpr (HasMetaTag<T>) {
+            constexpr const auto &tag = JsonMeta<T>::tag;
+            constexpr Optional<usize> def = variant_default_index<T>();
+            constexpr usize N = VariantTraits<T>::count;
+            static_assert(tag.tags.size() == N || (def.has_value() && tag.tags.size() + 1 == N),
+                          "base::JsonMeta<Variant>::tag array size must match variant alternative count");
+            return decode_tagged_dom(ref, tag.key, Span<const StrView>(tag.tags.data(), tag.tags.size()), def,
+                                     &decode_tagged_alt_trampoline_dom<T>, &out, err);
+        } else if constexpr (HasMetaByKind<T>) {
+            static_assert(JsonMeta<T>::by_kind, "base::JsonMeta<Variant> must set tag or by_kind = true");
+            return decode_by_kind_dom(ref, out, err);
+        } else {
+            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            return false;
+        }
+    } else if constexpr (JsonStructLike<T>) {
+        return decode_object_dom(ref, struct_object_desc_storage<T, true>, &out, err);
+    } else {
+        static_assert(always_false_v<T>,
+                      "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
+                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+        return false;
+    }
+}
+
+template <class T>
+void encode_value(JsonWriter &w, const T &val) {
+    if constexpr (HasJsonCodec<T>) {
+        JsonCodec<T>::write(w, val);
+    } else if constexpr (SameAs<T, nullptr_t>) {
+        w.write_null();
+    } else if constexpr (SameAs<T, bool>) {
+        w.write_bool(val);
+    } else if constexpr (JsonInteger<T>) {
+        if constexpr (SignedIntegral<T>) {
+            w.write_i64(static_cast<i64>(val));
+        } else {
+            w.write_u64(static_cast<u64>(val));
+        }
+    } else if constexpr (FloatingPoint<T>) {
+        w.write_f64(static_cast<f64>(val));
+    } else if constexpr (SameAs<T, String> || SameAs<T, StrView> || StdStringLike<T>) {
+        w.write_string(as_str_view(val));
+    } else if constexpr (SameAs<T, Json>) {
+        w.write_dom(val);
+    } else if constexpr (SameAs<T, JsonRaw>) {
+        w.write_raw(val.json.empty() ? StrView("null") : val.json.view());
+    } else if constexpr (OptionalLike<T>) {
+        if (val.has_value()) {
+            encode_value(w, *val);
+        } else {
+            w.write_null();
+        }
+    } else if constexpr (is_json_nullable_v<T>) {
+        if (val.has_value() && val.value.has_value()) {
+            encode_value(w, *val.value);
+        } else {
+            w.write_null();
+        }
+    } else if constexpr (is_json_kv_map_v<T>) {
+        encode_kv_map(w, val.entries);
+    } else if constexpr (is_base_array_v<T> || DynamicSequenceLike<T>) {
+        w.begin_array();
+        for (const auto &elem : val) {
+            encode_value(w, elem);
+        }
+        w.end_array();
+    } else if constexpr (Enum<T>) {
+        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        constexpr const auto &table = JsonEnum<T>::table;
+        using KeyT = remove_cvref_t<decltype(table[0].first)>;
+        for (const auto &entry : table) {
+            if (entry.second == val) {
+                if constexpr (ConvertibleTo<KeyT, StrView>) {
+                    w.write_string(StrView(entry.first));
+                } else {
+                    w.write_i64(static_cast<i64>(entry.first));
+                }
+                return;
+            }
+        }
+        detail::debug_assert(false);
+        w.write_null();
+    } else if constexpr (VariantLike<T>) {
+        constexpr usize N = VariantTraits<T>::count;
+        if constexpr (HasMetaTag<T>) {
+            encode_tagged_variant(w, val, MakeIndexSeq<N>{});
+        } else if constexpr (HasMetaByKind<T>) {
+            encode_plain_variant(w, val, MakeIndexSeq<N>{});
+        } else {
+            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+        }
+    } else if constexpr (JsonStructLike<T>) {
+        encode_object(w, struct_object_desc_storage<T, false>, &val);
+    } else {
+        static_assert(always_false_v<T>,
+                      "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
+                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+    }
+}
+
+template <class T>
+Json encode_value_dom(const T &val) {
+    if constexpr (HasJsonCodec<T>) {
+        if constexpr (requires {
+                          { JsonCodec<T>::write_dom(val) } -> SameAs<Json>;
+                      }) {
+            return JsonCodec<T>::write_dom(val);
+        } else {
+            JsonWriter w;
+            JsonCodec<T>::write(w, val);
+            auto parsed = parse_json(w.view());
+            return parsed ? base::move(*parsed) : Json(nullptr);
+        }
+    } else if constexpr (SameAs<T, nullptr_t>) {
+        return Json(nullptr);
+    } else if constexpr (SameAs<T, bool>) {
+        return Json(val);
+    } else if constexpr (JsonInteger<T>) {
+        if constexpr (SignedIntegral<T>) {
+            return Json(static_cast<i64>(val));
+        } else {
+            return Json(static_cast<u64>(val));
+        }
+    } else if constexpr (FloatingPoint<T>) {
+        const f64 d = static_cast<f64>(val);
+        return __builtin_isfinite(d) ? Json(d) : Json(nullptr);
+    } else if constexpr (SameAs<T, String> || SameAs<T, StrView> || StdStringLike<T>) {
+        return Json(as_str_view(val));
+    } else if constexpr (SameAs<T, Json>) {
+        return val;
+    } else if constexpr (SameAs<T, JsonRaw>) {
+        if (val.json.empty()) return Json(nullptr);
+        auto parsed = parse_json(val.json.view());
+        return parsed ? base::move(*parsed) : Json(nullptr);
+    } else if constexpr (OptionalLike<T>) {
+        return val.has_value() ? encode_value_dom(*val) : Json(nullptr);
+    } else if constexpr (is_json_nullable_v<T>) {
+        return (val.has_value() && val.value.has_value()) ? encode_value_dom(*val.value) : Json(nullptr);
+    } else if constexpr (is_json_kv_map_v<T>) {
+        return encode_kv_map_dom(val.entries);
+    } else if constexpr (is_base_array_v<T> || DynamicSequenceLike<T>) {
+        JsonArray arr;
+        arr.reserve(static_cast<usize>(val.size()));
+        for (const auto &elem : val) {
+            arr.push_back(encode_value_dom(elem));
+        }
+        return Json(base::move(arr));
+    } else if constexpr (Enum<T>) {
+        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        constexpr const auto &table = JsonEnum<T>::table;
+        using KeyT = remove_cvref_t<decltype(table[0].first)>;
+        for (const auto &entry : table) {
+            if (entry.second == val) {
+                if constexpr (ConvertibleTo<KeyT, StrView>) {
+                    return Json(StrView(entry.first));
+                } else {
+                    return Json(static_cast<i64>(entry.first));
+                }
+            }
+        }
+        detail::debug_assert(false);
+        return Json(nullptr);
+    } else if constexpr (VariantLike<T>) {
+        constexpr usize N = VariantTraits<T>::count;
+        if constexpr (HasMetaTag<T>) {
+            return encode_tagged_variant_dom(val, MakeIndexSeq<N>{});
+        } else if constexpr (HasMetaByKind<T>) {
+            return encode_plain_variant_dom(val, MakeIndexSeq<N>{});
+        } else {
+            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            return Json(nullptr);
+        }
+    } else if constexpr (JsonStructLike<T>) {
+        return encode_struct_dom_impl(val, MakeIndexSeq<struct_raw_field_count<T>()>{});
+    } else {
+        static_assert(always_false_v<T>,
+                      "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
+                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+        return Json(nullptr);
+    }
+}
+
+} // namespace detail
+
+template <class T>
+[[nodiscard]] Expected<T, JsonDecodeError> from_json(StrView text, JsonReadOptions opts = {}) {
+    JsonReader reader(text, opts);
+    T value{};
+    JsonDecodeError err{};
+    if (!detail::decode_value_text(reader, value, err)) {
+        detail::copy_reader_error(reader, err);
+        return Unexpected(base::move(err));
+    }
+    if (!reader.expect_eof()) {
+        detail::copy_reader_error(reader, err);
+        return Unexpected(base::move(err));
+    }
+    return value;
+}
+
+template <class T>
+[[nodiscard]] Expected<T, JsonDecodeError> from_json_dom(JsonRef value) {
+    T out{};
+    JsonDecodeError err{};
+    if (!detail::decode_value_dom(value, out, err)) {
+        if (!err) detail::set_decode_error(err, JsonErrorCode::InvalidSyntax, 0, "JSON DOM decode failed");
+        return Unexpected(base::move(err));
+    }
+    return out;
+}
+
+template <class T>
+void to_json(JsonWriter &writer, const T &value) {
+    detail::encode_value(writer, value);
+}
+
+template <class T>
+[[nodiscard]] String to_json(const T &value, JsonWriteOptions opts = {}) {
+    JsonWriter writer(opts);
+    to_json(writer, value);
+    return writer.take();
+}
+
+template <class T>
+[[nodiscard]] Json to_json_dom(const T &value) {
+    return detail::encode_value_dom(value);
+}
+
+} // namespace base

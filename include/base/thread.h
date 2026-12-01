@@ -73,12 +73,18 @@ u32 thread_hardware_concurrency() noexcept;
 
 } // namespace detail
 
+namespace this_thread {
+
+[[nodiscard]] ThreadId id() noexcept;
+void sleep_for(Duration d) noexcept;
+void yield() noexcept;
+
+} // namespace this_thread
+
+struct Thread;
+
 struct StopToken {
     constexpr StopToken() noexcept = default;
-
-    explicit StopToken(detail::StopState *state) noexcept : state_(state) {
-        if (state_) state_->retain();
-    }
 
     StopToken(const StopToken &other) noexcept : state_(other.state_) {
         if (state_) state_->retain();
@@ -111,15 +117,25 @@ struct StopToken {
 
     [[nodiscard]] bool stop_possible() const noexcept { return state_ != nullptr; }
 
+    void swap(StopToken &other) noexcept { base::swap(state_, other.state_); }
+
     friend bool operator==(const StopToken &a, const StopToken &b) noexcept = default;
     friend bool operator!=(const StopToken &a, const StopToken &b) noexcept = default;
 
 private:
+    friend struct Thread;
+
+    explicit StopToken(detail::StopState *state) noexcept : state_(state) {
+        if (state_) state_->retain();
+    }
+
     detail::StopState *state_ = nullptr;
 };
 
+inline void swap(StopToken &lhs, StopToken &rhs) noexcept { lhs.swap(rhs); }
+
 template <>
-struct IsTriviallyRelocatable<StopToken> : false_type {};
+struct IsTriviallyRelocatable<StopToken> : true_type {};
 
 namespace detail {
 
@@ -223,6 +239,7 @@ struct Thread {
 
     void join() noexcept {
         if (!joinable_) return;
+        detail::debug_assert(id_ != this_thread::id());
         detail::thread_join(handle_);
         handle_ = 0;
         id_ = ThreadId{};
@@ -258,17 +275,20 @@ private:
     template <class DecayedFn, bool TakesStopToken, class F>
     [[nodiscard]] bool try_start(F &&fn) {
         using Payload = detail::ThreadPayload<DecayedFn, TakesStopToken>;
-        detail::StopState *ss = detail::try_make_stop_state();
-        if (!ss) return false;
+        detail::StopState *ss = nullptr;
+        if constexpr (TakesStopToken) {
+            ss = detail::try_make_stop_state();
+            if (!ss) return false;
+        }
 
         void *mem = base::alloc_bytes(sizeof(Payload), alignof(Payload));
         if (!mem) {
-            ss->release();
+            if (ss) ss->release();
             return false;
         }
         auto alloc_guard = base::make_defer([&]() noexcept {
             base::free_bytes(mem, sizeof(Payload), alignof(Payload));
-            ss->release();
+            if (ss) ss->release();
         });
         StopToken child_token = TakesStopToken ? StopToken(ss) : StopToken{};
         auto *payload = base::construct_at(static_cast<Payload *>(mem), base::forward<F>(fn), base::move(child_token));
@@ -278,7 +298,7 @@ private:
         if (!res.started) {
             base::destroy_at(payload);
             base::free_bytes(payload, sizeof(Payload), alignof(Payload));
-            ss->release();
+            if (ss) ss->release();
             return false;
         }
         stop_state_ = ss;
@@ -294,12 +314,9 @@ private:
     bool joinable_ = false;
 };
 
-namespace this_thread {
+inline void swap(Thread &lhs, Thread &rhs) noexcept { lhs.swap(rhs); }
 
-[[nodiscard]] ThreadId id() noexcept;
-void sleep_for(Duration d) noexcept;
-void yield() noexcept;
-
-} // namespace this_thread
+template <>
+struct IsTriviallyRelocatable<Thread> : true_type {};
 
 } // namespace base

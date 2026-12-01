@@ -39,7 +39,11 @@ struct Mutex {
 
 private:
     friend struct CondVar;
+#if defined(_WIN32)
+    alignas(8) unsigned char storage_[8]{};
+#else
     alignas(8) unsigned char storage_[64]{};
+#endif
 };
 
 template <class M>
@@ -100,6 +104,7 @@ struct [[nodiscard]] UniqueLock {
     }
 
     void lock() noexcept {
+        detail::debug_assert(mutex_ != nullptr && !owns_);
         if (mutex_ && !owns_) {
             mutex_->lock();
             owns_ = true;
@@ -107,12 +112,14 @@ struct [[nodiscard]] UniqueLock {
     }
 
     [[nodiscard]] bool try_lock() noexcept {
+        detail::debug_assert(mutex_ != nullptr && !owns_);
         if (!mutex_ || owns_) return false;
         owns_ = mutex_->try_lock();
         return owns_;
     }
 
     void unlock() noexcept {
+        detail::debug_assert(mutex_ != nullptr && owns_);
         if (mutex_ && owns_) {
             mutex_->unlock();
             owns_ = false;
@@ -151,6 +158,14 @@ UniqueLock(M &, AdoptLockT) -> UniqueLock<M>;
 
 template <class M>
 UniqueLock(M &, TryToLockT) -> UniqueLock<M>;
+
+template <class M>
+inline void swap(UniqueLock<M> &lhs, UniqueLock<M> &rhs) noexcept {
+    lhs.swap(rhs);
+}
+
+template <class M>
+struct IsTriviallyRelocatable<UniqueLock<M>> : true_type {};
 
 struct CondVar {
     CondVar() noexcept;
@@ -203,7 +218,11 @@ struct CondVar {
     void notify_all() noexcept;
 
 private:
+#if defined(_WIN32)
+    alignas(8) unsigned char storage_[8]{};
+#else
     alignas(8) unsigned char storage_[64]{};
+#endif
 };
 
 namespace detail {

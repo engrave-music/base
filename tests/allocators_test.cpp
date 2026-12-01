@@ -81,6 +81,8 @@ static_assert(base::gcd(-48, -18) == 6);
 static_assert(base::gcd(std::numeric_limits<base::i32>::min(), 12) == 4);
 static_assert(base::gcd(std::numeric_limits<base::i64>::min(), base::i64(24)) == 8);
 static_assert(base::gcd(std::numeric_limits<base::i32>::min(), base::u32(0)) == 0x80000000u);
+static_assert(base::gcd(std::numeric_limits<base::i64>::min(), base::u64(0)) == (base::u64(1) << 63));
+static_assert(base::gcd(std::numeric_limits<base::i32>::min(), base::i64(0)) == (base::i64(1) << 31));
 
 static_assert(base::lcm(0, 0) == 0);
 static_assert(base::lcm(0, 9) == 0);

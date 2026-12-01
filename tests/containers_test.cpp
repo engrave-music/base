@@ -2,6 +2,7 @@
 #include <string_view>
 
 #include <base/box.h>
+#include <base/optional.h>
 #include <base/small_vec.h>
 #include <base/string.h>
 #include <base/vec.h>
@@ -128,6 +129,46 @@ static_assert(!base::Copyable<base::Vec<base::Box<int>>>);
 static_assert(!base::Copyable<base::SmallVec<base::Box<int>, 4>>);
 static_assert(!base::is_constructible_v<base::String, base::nullptr_t>);
 
+// Constexpr empty default construction and destruction (required for <base/reflect.h> exemplar DTOs).
+struct ConstexprDto {
+    base::String s;
+    base::Vec<int> v;
+    base::SmallVec<int, 4> sv;
+    base::Optional<base::String> o;
+};
+
+inline constexpr ConstexprDto k_constexpr_dto_exemplar{};
+static_assert(k_constexpr_dto_exemplar.s.empty());
+static_assert(!k_constexpr_dto_exemplar.s.is_long());
+static_assert(k_constexpr_dto_exemplar.s.size() == 0);
+static_assert(k_constexpr_dto_exemplar.v.empty());
+static_assert(k_constexpr_dto_exemplar.v.size() == 0);
+static_assert(k_constexpr_dto_exemplar.sv.empty());
+static_assert(!k_constexpr_dto_exemplar.sv.is_heap());
+static_assert(k_constexpr_dto_exemplar.sv.size() == 0);
+static_assert(!k_constexpr_dto_exemplar.o.has_value());
+
+// Vec(count, val) and SmallVec(count, val) must be explicit to prevent {count, val} brace-init traps.
+template <class C>
+concept ImplicitCountValCtor = requires { [](C) {}({base::usize(3), 1}); };
+
+static_assert(!ImplicitCountValCtor<base::Vec<int>>);
+static_assert(!ImplicitCountValCtor<base::SmallVec<int, 4>>);
+
+// Copy-constructible but non-copy-assignable element type (const member).
+struct ConstMemberElem {
+    const int x;
+
+    explicit ConstMemberElem(int v) noexcept : x(v) {}
+};
+
+static_assert(base::is_copy_constructible_v<ConstMemberElem>);
+static_assert(!base::is_copy_assignable_v<ConstMemberElem>);
+static_assert(base::is_copy_constructible_v<base::Vec<ConstMemberElem>>);
+static_assert(base::is_copy_assignable_v<base::Vec<ConstMemberElem>>);
+static_assert(base::is_copy_constructible_v<base::SmallVec<ConstMemberElem, 4>>);
+static_assert(base::is_copy_assignable_v<base::SmallVec<ConstMemberElem, 4>>);
+
 TEST(VecTest, BasicGrowthAndOperations) {
     base::Vec<int> v;
     EXPECT_TRUE(v.empty());
@@ -179,6 +220,49 @@ TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
     EXPECT_EQ(v.size(), 4u);
     EXPECT_EQ(v[0], 1);
     EXPECT_EQ(v[3], 4);
+
+    auto empty_vec = base::Vec<int>::of();
+    EXPECT_TRUE(empty_vec.empty());
+    auto empty_sv = base::SmallVec<int, 4>::of();
+    EXPECT_TRUE(empty_sv.empty());
+    EXPECT_FALSE(empty_sv.is_heap());
+
+    // Pointer-to-data-member default construction must value-initialize to nullptr (not zero bytes / offset 0).
+    struct PtmHost {
+        int a;
+        int b;
+    };
+
+    base::Vec<int PtmHost::*> ptm_vec(4);
+    for (auto pm : ptm_vec) {
+        EXPECT_EQ(pm, nullptr);
+    }
+    base::SmallVec<int PtmHost::*, 2> ptm_sv(4);
+    for (auto pm : ptm_sv) {
+        EXPECT_EQ(pm, nullptr);
+    }
+
+    // Copy-constructible non-copy-assignable elements work in Vec and SmallVec.
+    base::Vec<ConstMemberElem> cm_vec;
+    cm_vec.emplace_back(11);
+    cm_vec.emplace_back(22);
+    base::Vec<ConstMemberElem> cm_copy = cm_vec;
+    base::Vec<ConstMemberElem> cm_assigned;
+    cm_assigned = cm_copy;
+    ASSERT_EQ(cm_assigned.size(), 2u);
+    EXPECT_EQ(cm_assigned[0].x, 11);
+    EXPECT_EQ(cm_assigned[1].x, 22);
+
+    base::SmallVec<ConstMemberElem, 2> cm_sv;
+    cm_sv.emplace_back(33);
+    cm_sv.emplace_back(44);
+    cm_sv.emplace_back(55);
+    base::SmallVec<ConstMemberElem, 2> cm_sv_copy = cm_sv;
+    base::SmallVec<ConstMemberElem, 2> cm_sv_assigned;
+    cm_sv_assigned = cm_sv_copy;
+    ASSERT_EQ(cm_sv_assigned.size(), 3u);
+    EXPECT_EQ(cm_sv_assigned[0].x, 33);
+    EXPECT_EQ(cm_sv_assigned[2].x, 55);
 
     auto filled = base::Vec<int>::filled(3, 7);
     EXPECT_EQ(filled, base::Vec<int>::of(7, 7, 7));

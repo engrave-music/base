@@ -19,7 +19,7 @@ struct Vec {
     using iterator = T *;
     using const_iterator = const T *;
 
-    Vec() noexcept = default;
+    constexpr Vec() noexcept = default;
 
     explicit Vec(usize count)
         requires(is_default_constructible_v<T>)
@@ -36,7 +36,7 @@ struct Vec {
         free_guard.dismiss();
     }
 
-    Vec(usize count, const T &val)
+    explicit Vec(usize count, const T &val)
         requires(is_copy_constructible_v<T>)
     {
         if (count == 0) return;
@@ -73,7 +73,7 @@ struct Vec {
         : Vec(s.data(), s.data() + s.size()) {}
 
     Vec(const Vec &other)
-        requires(Copyable<T>)
+        requires(is_copy_constructible_v<T>)
     {
         if (other.size_ == 0) return;
         reserve_exact(other.size_);
@@ -88,7 +88,7 @@ struct Vec {
     }
 
     Vec &operator=(const Vec &other)
-        requires(Copyable<T>)
+        requires(is_copy_constructible_v<T>)
     {
         if (this == &other) return *this;
         assign(other.as_span());
@@ -114,10 +114,9 @@ struct Vec {
         return *this;
     }
 
-    ~Vec() noexcept {
+    constexpr ~Vec() noexcept {
         if (data_) {
-            base::destroy_n(data_, size_);
-            base::free_bytes(data_, cap_ * sizeof(T), alignof(T));
+            destroy_nonempty();
         }
     }
 
@@ -140,41 +139,43 @@ struct Vec {
     }
 
     template <class... Args>
-        requires(sizeof...(Args) >= 1 && (is_constructible_v<T, Args &&> && ...))
+        requires(is_constructible_v<T, Args &&> && ...)
     [[nodiscard]] static Vec of(Args &&...args) {
         Vec v;
-        v.reserve_exact(sizeof...(Args));
-        (v.emplace_back_unchecked(base::forward<Args>(args)), ...);
+        if constexpr (sizeof...(Args) > 0) {
+            v.reserve_exact(sizeof...(Args));
+            (v.emplace_back_unchecked(base::forward<Args>(args)), ...);
+        }
         return v;
     }
 
     [[nodiscard]] static constexpr usize max_size() noexcept { return static_cast<usize>(-1) / sizeof(T); }
 
-    [[nodiscard]] T *data() noexcept { return data_; }
+    [[nodiscard]] constexpr T *data() noexcept { return data_; }
 
-    [[nodiscard]] const T *data() const noexcept { return data_; }
+    [[nodiscard]] constexpr const T *data() const noexcept { return data_; }
 
-    [[nodiscard]] usize size() const noexcept { return size_; }
+    [[nodiscard]] constexpr usize size() const noexcept { return size_; }
 
-    [[nodiscard]] usize capacity() const noexcept { return cap_; }
+    [[nodiscard]] constexpr usize capacity() const noexcept { return cap_; }
 
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
 
-    [[nodiscard]] T *begin() noexcept { return data_; }
+    [[nodiscard]] constexpr T *begin() noexcept { return data_; }
 
-    [[nodiscard]] const T *begin() const noexcept { return data_; }
+    [[nodiscard]] constexpr const T *begin() const noexcept { return data_; }
 
-    [[nodiscard]] T *end() noexcept { return data_ + size_; }
+    [[nodiscard]] constexpr T *end() noexcept { return data_ + size_; }
 
-    [[nodiscard]] const T *end() const noexcept { return data_ + size_; }
+    [[nodiscard]] constexpr const T *end() const noexcept { return data_ + size_; }
 
-    [[nodiscard]] const T *cbegin() const noexcept { return data_; }
+    [[nodiscard]] constexpr const T *cbegin() const noexcept { return data_; }
 
-    [[nodiscard]] const T *cend() const noexcept { return data_ + size_; }
+    [[nodiscard]] constexpr const T *cend() const noexcept { return data_ + size_; }
 
-    [[nodiscard]] Span<T> as_span() noexcept { return Span<T>(data_, size_); }
+    [[nodiscard]] constexpr Span<T> as_span() noexcept { return Span<T>(data_, size_); }
 
-    [[nodiscard]] Span<const T> as_span() const noexcept { return Span<const T>(data_, size_); }
+    [[nodiscard]] constexpr Span<const T> as_span() const noexcept { return Span<const T>(data_, size_); }
 
     [[nodiscard]] T &operator[](usize i) noexcept {
         detail::debug_assert(i < size_);
@@ -519,8 +520,13 @@ struct Vec {
     friend bool operator>=(const Vec &lhs, const Vec &rhs) { return !(lhs < rhs); }
 
 private:
+    void destroy_nonempty() noexcept {
+        base::destroy_n(data_, size_);
+        base::free_bytes(data_, cap_ * sizeof(T), alignof(T));
+    }
+
     static void default_construct_range(T *dst, usize n) {
-        if constexpr (is_trivially_default_constructible_v<T>) {
+        if constexpr (is_arithmetic_v<T> || is_enum_v<T> || is_pointer_v<T> || is_null_pointer_v<T>) {
             base::mem_set(dst, 0, n * sizeof(T));
         } else if constexpr (is_nothrow_default_constructible_v<T>) {
             for (usize i = 0; i < n; ++i) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
 
@@ -53,15 +54,23 @@ struct Array {
         return elems[i];
     }
 
+    [[nodiscard]] constexpr T *get(usize i) noexcept { return i < N ? elems + i : nullptr; }
+
+    [[nodiscard]] constexpr const T *get(usize i) const noexcept { return i < N ? elems + i : nullptr; }
+
+    [[nodiscard]] constexpr Span<T, N> as_span() noexcept { return Span<T, N>(elems); }
+
+    [[nodiscard]] constexpr Span<const T, N> as_span() const noexcept { return Span<const T, N>(elems); }
+
     constexpr void fill(const T &val) {
         for (usize i = 0; i < N; ++i) {
             elems[i] = val;
         }
     }
 
-    constexpr void swap(Array &other) noexcept(noexcept(base::swap(elems[0], other.elems[0]))) {
+    constexpr void swap(Array &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(elems[0], other.elems[0]))) {
         for (usize i = 0; i < N; ++i) {
-            base::swap(elems[i], other.elems[i]);
+            detail::adl_swap_impl::adl_swap(elems[i], other.elems[i]);
         }
     }
 
@@ -116,6 +125,14 @@ struct Array<T, 0> {
     [[nodiscard]] constexpr T *end() noexcept { return nullptr; }
 
     [[nodiscard]] constexpr const T *end() const noexcept { return nullptr; }
+
+    [[nodiscard]] constexpr T *get(usize) noexcept { return nullptr; }
+
+    [[nodiscard]] constexpr const T *get(usize) const noexcept { return nullptr; }
+
+    [[nodiscard]] constexpr Span<T, 0> as_span() noexcept { return Span<T, 0>{}; }
+
+    [[nodiscard]] constexpr Span<const T, 0> as_span() const noexcept { return Span<const T, 0>{}; }
 
     constexpr void fill(const T &) noexcept {}
 

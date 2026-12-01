@@ -103,6 +103,17 @@ TEST(FnRefTest, FreeFunctionsLambdasAndQualifierRebind) {
     base::FnRef<int(int)> f_lam = lam;
     EXPECT_EQ(f_lam(3), 3);
     EXPECT_EQ(f_lam(4), 7);
+
+    // Swap two FnRefs.
+    int other_acc = 100;
+    auto lam2 = [&other_acc](int d) {
+        other_acc += d;
+        return other_acc;
+    };
+    base::FnRef<int(int)> f_lam2 = lam2;
+    base::swap(f_lam, f_lam2);
+    EXPECT_EQ(f_lam(5), 105);
+    EXPECT_EQ(f_lam2(5), 12);
 }
 
 TEST(FnRefTest, MemberPointersViaNontypeBinding) {
@@ -163,10 +174,17 @@ constexpr bool constexpr_algo_checks() {
     if (base::clamp(-5, 0, 10) != 0 || base::clamp(15, 0, 10) != 10 || base::clamp(4, 0, 10) != 4) return false;
 
     base::Array<int, 20> arr = {19, 3, 17, 1, 15, 5, 13, 7, 11, 9, 18, 2, 16, 4, 14, 6, 12, 8, 10, 0};
-    base::sort(arr.begin(), arr.end());
+    base::sort(arr.as_span());
     for (base::usize i = 0; i < arr.size(); ++i) {
         if (arr[i] != static_cast<int>(i)) return false;
     }
+    if (!base::contains(arr.as_span(), 11) || base::contains(arr.as_span(), 99)) return false;
+    if (base::find(arr.as_span(), 7) != &arr[7]) return false;
+    if (base::find_if(arr.as_span(), [](int x) { return x > 18; }) != &arr[19]) return false;
+    base::reverse(arr.as_span());
+    if (arr[0] != 19 || arr[19] != 0) return false;
+    base::stable_sort(arr.as_span());
+    if (arr[0] != 0 || arr[19] != 19) return false;
     base::reverse(arr.begin(), arr.end());
     if (arr[0] != 19 || arr[19] != 0) return false;
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/traits.h"
 #include "base/utility.h"
 
@@ -43,6 +44,10 @@ public:
 
     [[nodiscard]] constexpr const E &&error() const && noexcept { return base::move(err_); }
 
+    constexpr void swap(Unexpected &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(err_, other.err_))) {
+        detail::adl_swap_impl::adl_swap(err_, other.err_);
+    }
+
     template <class E2>
     friend constexpr bool operator==(const Unexpected &lhs, const Unexpected<E2> &rhs) {
         return lhs.err_ == rhs.error();
@@ -59,6 +64,11 @@ private:
 
 template <class E>
 Unexpected(E) -> Unexpected<E>;
+
+template <class E>
+constexpr void swap(Unexpected<E> &lhs, Unexpected<E> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
+    lhs.swap(rhs);
+}
 
 template <class T, class E>
 class Expected;
@@ -283,12 +293,69 @@ public:
     }
 
     template <class... Args>
-        requires(is_nothrow_constructible_v<T, Args...>)
-    constexpr T &emplace(Args &&...args) noexcept {
-        destroy_active();
-        construct_val(base::forward<Args>(args)...);
-        has_val_ = true;
+#if defined(__cpp_exceptions)
+        requires(is_constructible_v<T, Args...> && (is_nothrow_constructible_v<T, Args...> || is_nothrow_move_constructible_v<T>) )
+#else
+        requires(is_constructible_v<T, Args...>)
+#endif
+    constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+        if constexpr (is_nothrow_constructible_v<T, Args...>) {
+            destroy_active();
+            construct_val(base::forward<Args>(args)...);
+            has_val_ = true;
+        } else if constexpr (is_nothrow_move_constructible_v<T>) {
+            T tmp(base::forward<Args>(args)...);
+            destroy_active();
+            construct_val(base::move(tmp));
+            has_val_ = true;
+        } else {
+            destroy_active();
+            construct_val(base::forward<Args>(args)...);
+            has_val_ = true;
+        }
         return storage_.val_;
+    }
+
+    constexpr void swap(Expected &other) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_move_constructible_v<E> &&
+                                                  noexcept(detail::adl_swap_impl::adl_swap(storage_.val_, other.storage_.val_)) &&
+                                                  noexcept(detail::adl_swap_impl::adl_swap(storage_.err_, other.storage_.err_)))
+        requires(is_move_constructible_v<T> && is_move_constructible_v<E> &&
+                 (is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) &&
+                 requires(T &a, T &b, E &c, E &d) {
+                     detail::adl_swap_impl::adl_swap(a, b);
+                     detail::adl_swap_impl::adl_swap(c, d);
+                 })
+    {
+        if (this == base::addressof(other)) return;
+        if (has_val_ && other.has_val_) {
+            detail::adl_swap_impl::adl_swap(storage_.val_, other.storage_.val_);
+        } else if (!has_val_ && !other.has_val_) {
+            detail::adl_swap_impl::adl_swap(storage_.err_, other.storage_.err_);
+        } else if (has_val_) {
+            if constexpr (is_nothrow_move_constructible_v<E>) {
+                E tmp(base::move(other.storage_.err_));
+                base::destroy_at(base::addressof(other.storage_.err_));
+                auto restore = base::make_defer([&]() noexcept { other.construct_err(base::move(tmp)); });
+                other.construct_val(base::move(storage_.val_));
+                restore.dismiss();
+                base::destroy_at(base::addressof(storage_.val_));
+                construct_err(base::move(tmp));
+                has_val_ = false;
+                other.has_val_ = true;
+            } else {
+                T tmp(base::move(storage_.val_));
+                base::destroy_at(base::addressof(storage_.val_));
+                auto restore = base::make_defer([&]() noexcept { construct_val(base::move(tmp)); });
+                construct_err(base::move(other.storage_.err_));
+                restore.dismiss();
+                base::destroy_at(base::addressof(other.storage_.err_));
+                other.construct_val(base::move(tmp));
+                has_val_ = false;
+                other.has_val_ = true;
+            }
+        } else {
+            other.swap(*this);
+        }
     }
 
     [[nodiscard]] constexpr bool has_value() const noexcept { return has_val_; }
@@ -377,6 +444,42 @@ public:
         return has_val_ ? base::move(storage_.val_) : static_cast<T>(base::forward<U>(default_val));
     }
 
+    template <class F>
+        requires(is_copy_constructible_v<T> && Invocable<F, const E &> && is_convertible_v<invoke_result_t<F, const E &>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) const & {
+        return has_val_ ? storage_.val_ : static_cast<T>(base::invoke(base::forward<F>(f), storage_.err_));
+    }
+
+    template <class F>
+        requires(is_copy_constructible_v<T> && !Invocable<F, const E &> && Invocable<F> && is_convertible_v<invoke_result_t<F>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) const & {
+        return has_val_ ? storage_.val_ : static_cast<T>(base::invoke(base::forward<F>(f)));
+    }
+
+    template <class F>
+        requires(is_move_constructible_v<T> && Invocable<F, E &&> && is_convertible_v<invoke_result_t<F, E &&>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) && {
+        return has_val_ ? base::move(storage_.val_) : static_cast<T>(base::invoke(base::forward<F>(f), base::move(storage_.err_)));
+    }
+
+    template <class F>
+        requires(is_move_constructible_v<T> && !Invocable<F, E &&> && Invocable<F> && is_convertible_v<invoke_result_t<F>, T>)
+    [[nodiscard]] constexpr T value_or_else(F &&f) && {
+        return has_val_ ? base::move(storage_.val_) : static_cast<T>(base::invoke(base::forward<F>(f)));
+    }
+
+    [[nodiscard]] constexpr Optional<T> ok() const & noexcept(is_nothrow_copy_constructible_v<T>)
+        requires(is_copy_constructible_v<T>)
+    {
+        return has_val_ ? Optional<T>(in_place, storage_.val_) : nullopt;
+    }
+
+    [[nodiscard]] constexpr Optional<T> ok() && noexcept(is_nothrow_move_constructible_v<T>)
+        requires(is_move_constructible_v<T>)
+    {
+        return has_val_ ? Optional<T>(in_place, base::move(storage_.val_)) : nullopt;
+    }
+
     template <class G = E>
         requires(is_copy_constructible_v<E> && is_convertible_v<G &&, E>)
     [[nodiscard]] constexpr E error_or(G &&default_err) const & {
@@ -387,6 +490,18 @@ public:
         requires(is_move_constructible_v<E> && is_convertible_v<G &&, E>)
     [[nodiscard]] constexpr E error_or(G &&default_err) && {
         return has_val_ ? static_cast<E>(base::forward<G>(default_err)) : base::move(storage_.err_);
+    }
+
+    [[nodiscard]] constexpr Optional<E> err() const & noexcept(is_nothrow_copy_constructible_v<E>)
+        requires(is_copy_constructible_v<E>)
+    {
+        return has_val_ ? nullopt : Optional<E>(in_place, storage_.err_);
+    }
+
+    [[nodiscard]] constexpr Optional<E> err() && noexcept(is_nothrow_move_constructible_v<E>)
+        requires(is_move_constructible_v<E>)
+    {
+        return has_val_ ? nullopt : Optional<E>(in_place, base::move(storage_.err_));
     }
 
     // Monadic operations.
@@ -810,6 +925,26 @@ public:
         has_val_ = true;
     }
 
+    constexpr void swap(Expected &other) noexcept(is_nothrow_move_constructible_v<E> &&
+                                                  noexcept(detail::adl_swap_impl::adl_swap(storage_.err_, other.storage_.err_)))
+        requires(is_move_constructible_v<E> && requires(E &a, E &b) { detail::adl_swap_impl::adl_swap(a, b); })
+    {
+        if (this == base::addressof(other)) return;
+        if (has_val_ && other.has_val_) {
+            return;
+        }
+        if (!has_val_ && !other.has_val_) {
+            detail::adl_swap_impl::adl_swap(storage_.err_, other.storage_.err_);
+        } else if (has_val_) {
+            construct_err(base::move(other.storage_.err_));
+            other.destroy_err();
+            has_val_ = false;
+            other.has_val_ = true;
+        } else {
+            other.swap(*this);
+        }
+    }
+
     [[nodiscard]] constexpr bool has_value() const noexcept { return has_val_; }
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_val_; }
@@ -850,6 +985,18 @@ public:
         requires(is_move_constructible_v<E> && is_convertible_v<G &&, E>)
     [[nodiscard]] constexpr E error_or(G &&default_err) && {
         return has_val_ ? static_cast<E>(base::forward<G>(default_err)) : base::move(storage_.err_);
+    }
+
+    [[nodiscard]] constexpr Optional<E> err() const & noexcept(is_nothrow_copy_constructible_v<E>)
+        requires(is_copy_constructible_v<E>)
+    {
+        return has_val_ ? nullopt : Optional<E>(in_place, storage_.err_);
+    }
+
+    [[nodiscard]] constexpr Optional<E> err() && noexcept(is_nothrow_move_constructible_v<E>)
+        requires(is_move_constructible_v<E>)
+    {
+        return has_val_ ? nullopt : Optional<E>(in_place, base::move(storage_.err_));
     }
 
     // Monadic operations.
@@ -1114,6 +1261,13 @@ template <class T, class E, class G>
 template <class G, class T, class E>
 [[nodiscard]] constexpr bool operator!=(const Unexpected<G> &u, const Expected<T, E> &rhs) {
     return !(u == rhs);
+}
+
+template <class T, class E>
+constexpr void swap(Expected<T, E> &lhs, Expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
+    requires requires { lhs.swap(rhs); }
+{
+    lhs.swap(rhs);
 }
 
 template <class E>

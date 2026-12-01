@@ -38,7 +38,14 @@ static_assert(base::is_trivially_relocatable_v<base::StrBuf>);
 static_assert(base::is_trivially_copyable_v<base::Duration>);
 static_assert(base::is_trivially_copyable_v<base::TimePoint>);
 static_assert(base::is_trivially_copyable_v<base::ThreadId>);
-static_assert(!base::is_trivially_relocatable_v<base::StopToken>);
+static_assert(base::is_trivially_relocatable_v<base::StopToken>);
+static_assert(base::is_trivially_relocatable_v<base::Thread>);
+static_assert(base::is_trivially_relocatable_v<base::UniqueLock<base::Mutex>>);
+static_assert(!base::is_constructible_v<base::StopToken, base::detail::StopState *>);
+#if defined(_WIN32)
+static_assert(sizeof(base::Mutex) == 8);
+static_assert(sizeof(base::CondVar) == 8);
+#endif
 
 // Compile-time duration & time point arithmetic checks.
 constexpr bool constexpr_time_checks() {
@@ -46,7 +53,13 @@ constexpr bool constexpr_time_checks() {
     constexpr auto d2 = base::Duration::us(500'000);
     constexpr auto sum = d1 + d2;
     if (sum.as_ms() != 750 || sum.as_us() != 750'000 || sum.as_ns() != 750'000'000LL) return false;
-    if ((-d1).as_ms() != -250) return false;
+    if (base::Duration::ms(2500).as_s() != 2) return false;
+    if (base::Duration::us(1500).as_ms_f64() != 1.5) return false;
+    if (base::Duration::ns(2500).as_us_f64() != 2.5) return false;
+    if ((-d1).as_ms() != -250 || (-d1).abs() != d1 || d1.abs() != d1) return false;
+    constexpr base::i64 kMinI64 = static_cast<base::i64>(base::u64(1) << 63);
+    constexpr base::i64 kMaxI64 = static_cast<base::i64>((~base::u64(0)) >> 1);
+    if (base::Duration(kMinI64).abs().as_ns() != kMaxI64) return false;
     if ((d1 * 4) != base::Duration::s(1)) return false;
     if ((base::Duration::s(2) / 4) != base::Duration::ms(500)) return false;
     if ((base::Duration::s(2) / base::Duration::ms(500)) != 4) return false;
@@ -212,6 +225,7 @@ TEST(TimeTest, SteadyAndSystemClocks) {
     const base::TimePoint t1 = base::SteadyClock::now();
     EXPECT_GE(t1, t0);
     EXPECT_GE((t1 - t0).as_ms(), 5);
+    EXPECT_GE(t0.elapsed().as_ms(), 5);
 
     // Unix epoch timestamp should be after 2020-01-01 (1577836800s).
     const base::i64 unix_ns = base::SystemClock::now_unix_ns();
@@ -242,6 +256,11 @@ TEST(SyncTest, MutexLockGuardAndUniqueLock) {
         moved.unlock();
         EXPECT_FALSE(moved.owns_lock());
         EXPECT_TRUE(moved.try_lock());
+
+        base::swap(defer, moved);
+        EXPECT_TRUE(defer.owns_lock());
+        EXPECT_FALSE(moved.owns_lock());
+        base::swap(defer, moved);
     }
 
     // AdoptLock and TryToLock.
@@ -399,15 +418,21 @@ TEST(ThreadTest, TrySpawnAndNativeHandle) {
     base::Thread empty;
     EXPECT_EQ(empty.native_handle(), 0u);
 
-    // try_spawn with Fn()
+    // try_spawn with Fn() does not allocate StopState.
     std::atomic<int> result{0};
     auto t1 = base::Thread::try_spawn([&] { result.store(42, std::memory_order_release); });
     ASSERT_TRUE(t1.has_value());
     EXPECT_TRUE(t1->joinable());
     EXPECT_NE(t1->native_handle(), 0u);
-    t1->join();
+    EXPECT_FALSE(t1->get_stop_token().stop_possible());
+    EXPECT_FALSE(t1->request_stop());
+    base::Thread swapped_t;
+    base::swap(swapped_t, *t1);
     EXPECT_FALSE(t1->joinable());
-    EXPECT_EQ(t1->native_handle(), 0u);
+    EXPECT_TRUE(swapped_t.joinable());
+    swapped_t.join();
+    EXPECT_FALSE(swapped_t.joinable());
+    EXPECT_EQ(swapped_t.native_handle(), 0u);
     EXPECT_EQ(result.load(std::memory_order_acquire), 42);
 
     // try_spawn with Fn(StopToken)

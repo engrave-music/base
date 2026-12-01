@@ -350,7 +350,8 @@ static_assert(sizeof(base::Box<IncompleteType>) == sizeof(void *));
 static_assert(!base::is_constructible_v<base::Box<int>, int *>);
 
 static_assert(sizeof(base::UniqueFn<void()>) == 4 * sizeof(void *));
-static_assert(!base::TriviallyRelocatable<base::UniqueFn<void()>>);
+static_assert(base::TriviallyRelocatable<base::UniqueFn<void()>>);
+static_assert(base::TriviallyRelocatable<base::UniqueFn<int(int) const noexcept>>);
 static_assert(!base::Copyable<base::UniqueFn<void()>>);
 static_assert(base::NothrowMovable<base::UniqueFn<void()>>);
 static_assert(!base::is_constructible_v<base::UniqueFn<void()>, base::FnRef<void()>>);
@@ -699,6 +700,55 @@ TEST(UniqueFnTest, InlineSboAndHeapMoveOnlyTargets) {
         heap_moved = nullptr;
         EXPECT_FALSE(heap_moved);
         EXPECT_EQ(alive, 0);
+    }
+    EXPECT_EQ(alive, 0);
+
+    // TriviallyRelocatable non-trivially-destructible move-only targets (Box, String, Vec) live inline in SBO.
+    struct BoxFn {
+        base::Box<LifecycleCounter> payload;
+
+        int operator()() const noexcept { return payload->id; }
+    };
+
+    struct StringFn {
+        base::String s;
+
+        base::usize operator()() const noexcept { return s.size(); }
+    };
+
+    struct VecFn {
+        base::Vec<int> v;
+
+        base::usize operator()() const noexcept { return v.size(); }
+    };
+
+    static_assert(base::TriviallyRelocatable<BoxFn> && sizeof(BoxFn) <= 24);
+    static_assert(base::TriviallyRelocatable<StringFn> && sizeof(StringFn) <= 24);
+    static_assert(base::TriviallyRelocatable<VecFn> && sizeof(VecFn) <= 24);
+
+    {
+        base::UniqueFn<int() const noexcept> f1 = BoxFn{base::make_box<LifecycleCounter>(11, &alive)};
+        base::UniqueFn<int() const noexcept> f2 = BoxFn{base::make_box<LifecycleCounter>(22, &alive)};
+        EXPECT_EQ(alive, 2);
+        EXPECT_EQ(f1(), 11);
+        EXPECT_EQ(f2(), 22);
+
+        base::swap(f1, f2);
+        EXPECT_EQ(f1(), 22);
+        EXPECT_EQ(f2(), 11);
+
+        f1 = base::move(f2);
+        EXPECT_EQ(alive, 1);
+        EXPECT_FALSE(f2);
+        EXPECT_EQ(f1(), 11);
+
+        base::UniqueFn<base::usize() const noexcept> sf = StringFn{base::String("long-heap-string-exceeding-23-bytes")};
+        EXPECT_EQ(sf(), 35u);
+        base::UniqueFn<base::usize() const noexcept> vf = VecFn{base::Vec<int>::of(1, 2, 3, 4)};
+        EXPECT_EQ(vf(), 4u);
+        base::swap(sf, vf);
+        EXPECT_EQ(sf(), 4u);
+        EXPECT_EQ(vf(), 35u);
     }
     EXPECT_EQ(alive, 0);
 }

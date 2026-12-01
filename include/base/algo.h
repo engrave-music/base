@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
 
@@ -67,6 +68,21 @@ template <class It, class Pred>
         if (pred(*first)) return first;
     }
     return last;
+}
+
+template <class T, usize E, class U>
+[[nodiscard]] constexpr T *find(Span<T, E> s, const U &val) {
+    return base::find(s.begin(), s.end(), val);
+}
+
+template <class T, usize E, class Pred>
+[[nodiscard]] constexpr T *find_if(Span<T, E> s, Pred pred) {
+    return base::find_if(s.begin(), s.end(), base::move(pred));
+}
+
+template <class T, usize E, class U>
+[[nodiscard]] constexpr bool contains(Span<T, E> s, const U &val) {
+    return base::find(s.begin(), s.end(), val) != s.end();
 }
 
 template <class It, class Pred>
@@ -191,34 +207,17 @@ constexpr void fill(It first, It last, const T &val) {
     }
 }
 
-namespace detail::adl_swap_impl {
-
-template <class T>
-void swap(T &, T &) = delete;
-
-template <class T>
-concept HasAdlSwap = requires(T &a, T &b) { swap(a, b); };
-
-template <class T>
-    requires(HasAdlSwap<T>)
-constexpr void adl_swap(T &a, T &b) noexcept(noexcept(swap(a, b))) {
-    swap(a, b);
-}
-
-template <class T>
-    requires(!HasAdlSwap<T>)
-constexpr void adl_swap(T &a, T &b) noexcept(noexcept(base::swap(a, b))) {
-    base::swap(a, b);
-}
-
-} // namespace detail::adl_swap_impl
-
 template <class It>
 constexpr void reverse(It first, It last) {
     while (first != last && first != --last) {
         detail::adl_swap_impl::adl_swap(*first, *last);
         ++first;
     }
+}
+
+template <class T, usize E>
+constexpr void reverse(Span<T, E> s) {
+    base::reverse(s.begin(), s.end());
 }
 
 template <class It1, class It2, class Comp>
@@ -235,8 +234,10 @@ template <class It1, class It2>
     return base::lexicographical_compare(first1, last1, first2, last2, Less{});
 }
 
+namespace detail {
+
 template <class It, class Comp>
-constexpr void insertion_sort(It first, It last, Comp comp) {
+constexpr void insertion_sort_impl(It first, It last, Comp &comp) {
     if (first == last) return;
     for (It i = first + 1; i != last; ++i) {
         auto key = base::move(*i);
@@ -247,6 +248,13 @@ constexpr void insertion_sort(It first, It last, Comp comp) {
         }
         *j = base::move(key);
     }
+}
+
+} // namespace detail
+
+template <class It, class Comp>
+constexpr void insertion_sort(It first, It last, Comp comp) {
+    detail::insertion_sort_impl(first, last, comp);
 }
 
 template <class It>
@@ -255,22 +263,6 @@ constexpr void insertion_sort(It first, It last) {
 }
 
 namespace detail {
-
-using base::insertion_sort;
-
-template <class It, class Comp>
-constexpr void insertion_sort_ref(It first, It last, Comp &comp) {
-    if (first == last) return;
-    for (It i = first + 1; i != last; ++i) {
-        auto key = base::move(*i);
-        It j = i;
-        while (j != first && comp(key, *(j - 1))) {
-            *j = base::move(*(j - 1));
-            --j;
-        }
-        *j = base::move(key);
-    }
-}
 
 template <class It, class Comp>
 constexpr void sift_down(It first, isize root, isize count, Comp &comp) {
@@ -346,7 +338,7 @@ constexpr void introsort_loop(It first, It last, int depth_limit, Comp &comp) {
             last = cut;
         }
     }
-    insertion_sort_ref(first, last, comp);
+    insertion_sort_impl(first, last, comp);
 }
 
 template <class It>
@@ -390,7 +382,7 @@ constexpr void inplace_stable_sort_loop(It first, It last, Comp &comp) {
     constexpr isize kInsertionThreshold = 16;
     const isize n = last - first;
     if (n <= kInsertionThreshold) {
-        insertion_sort_ref(first, last, comp);
+        insertion_sort_impl(first, last, comp);
         return;
     }
     It mid = first + n / 2;
@@ -442,6 +434,16 @@ constexpr void sort(It first, It last) {
     base::sort(first, last, Less{});
 }
 
+template <class T, usize E, class Comp>
+constexpr void sort(Span<T, E> s, Comp comp) {
+    base::sort(s.begin(), s.end(), base::move(comp));
+}
+
+template <class T, usize E>
+constexpr void sort(Span<T, E> s) {
+    base::sort(s.begin(), s.end(), Less{});
+}
+
 template <class It, class ScratchIt, class Comp>
 constexpr void stable_sort(It first, It last, ScratchIt scratch, Comp comp) {
     const isize n = last - first;
@@ -449,7 +451,7 @@ constexpr void stable_sort(It first, It last, ScratchIt scratch, Comp comp) {
     constexpr isize kRun = 16;
     for (isize offset = 0; offset < n; offset += kRun) {
         const isize run_end = (offset + kRun < n) ? (offset + kRun) : n;
-        detail::insertion_sort_ref(first + offset, first + run_end, comp);
+        detail::insertion_sort_impl(first + offset, first + run_end, comp);
     }
     if (n <= kRun) return;
 
@@ -488,6 +490,16 @@ constexpr void stable_sort(It first, It last, Comp comp) {
 template <class It>
 constexpr void stable_sort(It first, It last) {
     base::stable_sort(first, last, Less{});
+}
+
+template <class T, usize E, class Comp>
+constexpr void stable_sort(Span<T, E> s, Comp comp) {
+    base::stable_sort(s.begin(), s.end(), base::move(comp));
+}
+
+template <class T, usize E>
+constexpr void stable_sort(Span<T, E> s) {
+    base::stable_sort(s.begin(), s.end(), Less{});
 }
 
 namespace detail {
@@ -573,7 +585,12 @@ template <Integral M, Integral N>
     using U = detail::make_unsigned_t<R>;
     const U ua = static_cast<U>(detail::unsigned_abs(a));
     const U ub = static_cast<U>(detail::unsigned_abs(b));
-    return static_cast<R>(detail::gcd_unsigned(ua, ub));
+    const U g = detail::gcd_unsigned(ua, ub);
+    if constexpr (is_signed_v<R>) {
+        constexpr U kMaxSigned = (~U(0)) >> 1;
+        detail::debug_assert(g <= kMaxSigned);
+    }
+    return static_cast<R>(g);
 }
 
 template <Integral M, Integral N>

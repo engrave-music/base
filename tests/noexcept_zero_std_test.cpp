@@ -1,8 +1,16 @@
-// Deliberately includes ONLY <base/base.h> with ZERO C/C++ standard library
+// Deliberately includes ONLY <base/*.h> with ZERO C/C++ standard library
 // headers and compiles under -fno-exceptions -Wall -Wextra -Wpedantic -Werror.
 #include <base/base.h>
+#include <base/json_reflect.h>
+#include <base/reflect.h>
 
 namespace {
+
+struct ZeroStdDto {
+    base::i32 count = 0;
+    base::String label{};
+    base::Optional<bool> flag{};
+};
 
 struct Accum {
     int total = 0;
@@ -224,8 +232,8 @@ int main() {
     if (jw.view() != "{\"n\":42,\"arr\":[true,\"hi\"]}") return 33;
 
     auto parsed = base::parse_json(jw.view(), {.sort_keys = true});
-    if (!parsed || !parsed->is_sorted_object() || (*parsed)["n"].as_i64() != 42) return 34;
-    if ((*parsed)["arr"][1].as_str() != "hi") return 35;
+    if (!parsed || !parsed->is_sorted_object() || (*parsed)["n"].try_i64() != 42) return 34;
+    if ((*parsed)["arr"][1].try_str() != "hi" || (*parsed)["missing"]["deep"].exists()) return 35;
 
     base::JsonReader jr("  [10, \"ok\"] ");
     if (!jr.begin_array()) return 36;
@@ -240,6 +248,11 @@ int main() {
     if (bad || bad.error().code != base::JsonErrorCode::InvalidNumber) return 40;
     base::String diag = base::format_json_error(bad.error(), "{\"a\":01}");
     if (!diag.contains("InvalidNumber") || !diag.contains("^")) return 41;
+
+    // v0.5.0 smoke checks: reflect.h + json_reflect.h under -fno-exceptions and zero std headers.
+    auto decoded = base::from_json<ZeroStdDto>("{\"count\":7,\"label\":\"ok\"}");
+    if (!decoded || decoded->count != 7 || decoded->label.view() != "ok" || decoded->flag.has_value()) return 42;
+    if (base::to_json(*decoded).view() != "{\"count\":7,\"label\":\"ok\"}") return 43;
 
     return 0;
 }

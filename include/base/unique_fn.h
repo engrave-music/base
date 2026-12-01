@@ -46,16 +46,16 @@ struct UniqueFnBase {
     UniqueFnBase &operator=(UniqueFnBase &&other) noexcept {
         if (this != base::addressof(other)) {
             const Ops *old_ops = ops_;
-            void *old_ptr = nullptr;
+            alignas(k_sbo_align) u8 old_buf[k_sbo_size];
             if (old_ops && old_ops->destroy) {
-                base::mem_copy(&old_ptr, buf_, sizeof(old_ptr));
+                base::mem_copy(old_buf, buf_, k_sbo_size);
             }
             if (other.ops_) {
                 base::mem_copy(buf_, other.buf_, k_sbo_size);
             }
             ops_ = base::exchange(other.ops_, nullptr);
             if (old_ops && old_ops->destroy) {
-                old_ops->destroy(old_ptr);
+                old_ops->destroy(old_buf);
             }
         }
         return *this;
@@ -80,11 +80,20 @@ struct UniqueFnBase {
     void reset() noexcept {
         if (const Ops *ops = base::exchange(ops_, nullptr)) {
             if (ops->destroy) {
-                void *ptr = nullptr;
-                base::mem_copy(&ptr, buf_, sizeof(ptr));
-                ops->destroy(ptr);
+                alignas(k_sbo_align) u8 old_buf[k_sbo_size];
+                base::mem_copy(old_buf, buf_, k_sbo_size);
+                ops->destroy(old_buf);
             }
         }
+    }
+
+    void swap(UniqueFnBase &other) noexcept {
+        if (this == base::addressof(other)) return;
+        alignas(k_sbo_align) u8 tmp[k_sbo_size];
+        if (ops_) base::mem_copy(tmp, buf_, k_sbo_size);
+        if (other.ops_) base::mem_copy(buf_, other.buf_, k_sbo_size);
+        if (ops_) base::mem_copy(other.buf_, tmp, k_sbo_size);
+        base::swap(ops_, other.ops_);
     }
 
     [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
@@ -104,14 +113,14 @@ private:
 
     struct Ops {
         R (*invoke)(InvokeByte *, Args &&...) noexcept(IsNoexcept);
-        void (*destroy)(void *) noexcept;
+        void (*destroy)(u8 *) noexcept;
     };
 
-    // Trivially copyable, trivially move-constructible, and trivially destructible targets are
-    // implicit-lifetime types that relocate via memcpy with no user code running during moves or reset.
+    // Any trivially relocatable target that fits in the inline buffer can live in SBO
+    // (including move-only/owning captures such as Box, String, and Vec), relocating via memcpy
+    // and destroying via the vtable when non-trivially destructible.
     template <class T>
-    static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_trivially_copyable_v<T> &&
-                                        is_trivially_move_constructible_v<T> && is_trivially_destructible_v<T>;
+    static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_trivially_relocatable_v<T>;
 
     template <class T, class Byte>
     static auto *target(Byte *buf) noexcept {
@@ -126,7 +135,14 @@ private:
     }
 
     template <class T>
-    static void destroy_heap(void *ptr) noexcept {
+    static void destroy_inline(u8 *buf) noexcept {
+        base::destroy_at(__builtin_launder(reinterpret_cast<T *>(buf)));
+    }
+
+    template <class T>
+    static void destroy_heap(u8 *buf) noexcept {
+        void *ptr = nullptr;
+        base::mem_copy(&ptr, buf, sizeof(ptr));
         auto *obj = static_cast<T *>(ptr);
         base::destroy_at(obj);
         base::free_bytes(obj, sizeof(T), alignof(T));
@@ -137,7 +153,7 @@ private:
         [](InvokeByte *buf, Args &&...args) noexcept(IsNoexcept) -> R {
             return detail::invoke_r_or_void<R>(*target<T>(buf), base::forward<Args>(args)...);
         },
-        fits_inline<T> ? nullptr : &destroy_heap<T>,
+        fits_inline<T> ? (is_trivially_destructible_v<T> ? nullptr : &destroy_inline<T>) : &destroy_heap<T>,
     };
 
 protected:
@@ -187,6 +203,7 @@ struct UniqueFn<R(Args...)> : detail::UniqueFnBase<R, false, false, Args...> {
     using Base::Base;
     using Base::operator bool;
     using Base::reset;
+    using Base::swap;
 
     UniqueFn() noexcept = default;
     UniqueFn(UniqueFn &&) noexcept = default;
@@ -224,6 +241,7 @@ struct UniqueFn<R(Args...) const> : detail::UniqueFnBase<R, true, false, Args...
     using Base::Base;
     using Base::operator bool;
     using Base::reset;
+    using Base::swap;
 
     UniqueFn() noexcept = default;
     UniqueFn(UniqueFn &&) noexcept = default;
@@ -261,6 +279,7 @@ struct UniqueFn<R(Args...) noexcept> : detail::UniqueFnBase<R, false, true, Args
     using Base::Base;
     using Base::operator bool;
     using Base::reset;
+    using Base::swap;
 
     UniqueFn() noexcept = default;
     UniqueFn(UniqueFn &&) noexcept = default;
@@ -298,6 +317,7 @@ struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true,
     using Base::Base;
     using Base::operator bool;
     using Base::reset;
+    using Base::swap;
 
     UniqueFn() noexcept = default;
     UniqueFn(UniqueFn &&) noexcept = default;
@@ -330,6 +350,11 @@ struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true,
 };
 
 template <class Sig>
-struct IsTriviallyRelocatable<UniqueFn<Sig>> : false_type {};
+inline void swap(UniqueFn<Sig> &lhs, UniqueFn<Sig> &rhs) noexcept {
+    lhs.swap(rhs);
+}
+
+template <class Sig>
+struct IsTriviallyRelocatable<UniqueFn<Sig>> : true_type {};
 
 } // namespace base
