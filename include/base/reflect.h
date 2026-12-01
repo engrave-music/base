@@ -131,6 +131,21 @@ constexpr decltype(auto) forward_member(Member &m) noexcept {
 #pragma clang diagnostic ignored "-Wc++26-extensions"
 #endif
 
+template <class T>
+auto probe_reflectable_members(T &obj) {
+    if constexpr (compute_field_count<T>() == 0) {
+        return true_type{};
+    } else {
+        [[maybe_unused]] auto &[... fields] = obj;
+        constexpr bool no_refs = (!is_reference_v<decltype(fields)> && ...);
+        constexpr bool all_addressable = (requires { __builtin_addressof(fields); } && ...);
+        return bool_constant<no_refs && all_addressable>{};
+    }
+}
+
+template <class T>
+inline constexpr bool reflectable_members_v = decltype(probe_reflectable_members(declval<T &>()))::value;
+
 template <class T, usize I>
 consteval StrView field_name_raw() noexcept {
     const auto &[... fields] = exemplar<T>;
@@ -227,14 +242,17 @@ concept AggregateClass = is_class_v<remove_cvref_t<T>> && !is_union_v<remove_cvr
                          requires { __builtin_structured_binding_size(remove_cvref_t<T>); };
 
 template <class T>
-concept ConstexprExemplar = AggregateClass<T> && detail::is_constexpr_default_init_v<remove_cvref_t<T>>;
+concept ReflectableAggregate = AggregateClass<T> && detail::reflectable_members_v<remove_cvref_t<T>>;
 
 template <class T>
-    requires AggregateClass<T>
+concept ConstexprExemplar = ReflectableAggregate<T> && detail::is_constexpr_default_init_v<remove_cvref_t<T>>;
+
+template <class T>
+    requires ReflectableAggregate<T>
 inline constexpr usize field_count = detail::compute_field_count<remove_cvref_t<T>>();
 
 template <class T, usize I>
-    requires(AggregateClass<T> && I < field_count<T>)
+    requires(ReflectableAggregate<T> && I < field_count<T>)
 using field_type_t = detail::field_type_t<remove_cvref_t<T>, I>;
 
 template <class T, usize I>
@@ -250,13 +268,13 @@ template <class T>
 }
 
 template <usize I, class T>
-    requires(AggregateClass<T> && I < field_count<T>)
+    requires(ReflectableAggregate<T> && I < field_count<T>)
 [[nodiscard]] constexpr decltype(auto) get_field(T &&obj) noexcept {
     return detail::get_field_impl<I>(base::forward<T>(obj));
 }
 
 template <class T, class F>
-    requires AggregateClass<T>
+    requires ReflectableAggregate<T>
 constexpr decltype(auto) visit_fields(T &&obj, F &&fn) {
     return detail::visit_fields_impl(base::forward<T>(obj), base::forward<F>(fn));
 }

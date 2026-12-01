@@ -129,9 +129,12 @@ static_assert(!base::Copyable<base::Vec<base::Box<int>>>);
 static_assert(!base::Copyable<base::SmallVec<base::Box<int>, 4>>);
 static_assert(!base::is_constructible_v<base::String, base::nullptr_t>);
 
-// Constexpr empty default construction and destruction (required for <base/reflect.h> exemplar DTOs).
+// Constexpr empty default construction and destruction (required for <base/reflect.h> exemplar DTOs),
+// plus short-literal constexpr String member defaults.
 struct ConstexprDto {
     base::String s;
+    base::String fmt = "mscz";
+    base::String max_sso = "01234567890123456789012";
     base::Vec<int> v;
     base::SmallVec<int, 4> sv;
     base::Optional<base::String> o;
@@ -141,6 +144,12 @@ inline constexpr ConstexprDto k_constexpr_dto_exemplar{};
 static_assert(k_constexpr_dto_exemplar.s.empty());
 static_assert(!k_constexpr_dto_exemplar.s.is_long());
 static_assert(k_constexpr_dto_exemplar.s.size() == 0);
+static_assert(k_constexpr_dto_exemplar.fmt == "mscz");
+static_assert(!k_constexpr_dto_exemplar.fmt.is_long());
+static_assert(k_constexpr_dto_exemplar.fmt.size() == 4);
+static_assert(k_constexpr_dto_exemplar.max_sso == "01234567890123456789012");
+static_assert(!k_constexpr_dto_exemplar.max_sso.is_long());
+static_assert(k_constexpr_dto_exemplar.max_sso.size() == 23);
 static_assert(k_constexpr_dto_exemplar.v.empty());
 static_assert(k_constexpr_dto_exemplar.v.size() == 0);
 static_assert(k_constexpr_dto_exemplar.sv.empty());

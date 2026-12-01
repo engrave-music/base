@@ -97,7 +97,17 @@ concept HasJsonPushBack = requires(T &j) { j.push_back(1); };
 template <class T>
 concept HasAssignableKeySubscript = requires(T &j) { j["k"] = 1; };
 template <class T>
+concept HasAssignableKeyJsonSubscript = requires(T &j) { j["x"] = base::Json(42); };
+template <class T>
+concept HasAssignableKeyNullptrSubscript = requires(T &j) { j["x"] = nullptr; };
+template <class T>
+concept HasAssignableKeyRefSubscript = requires(T &j) { j["x"] = j["y"]; };
+template <class T>
 concept HasAssignableIndexSubscript = requires(T &j) { j[0] = 1; };
+template <class T>
+concept HasAssignableIndexJsonSubscript = requires(T &j) { j[0] = base::Json(1); };
+template <class T>
+concept HasRvalueRef = requires(T &&j) { base::move(j).ref(); };
 template <class T>
 concept HasTryIntBool = requires(const T &j) { j.template try_int<bool>(); };
 
@@ -112,7 +122,16 @@ static_assert(!HasAsObject<base::Json>);
 static_assert(!HasJsonSet<base::Json>);
 static_assert(!HasJsonPushBack<base::Json>);
 static_assert(!HasAssignableKeySubscript<base::Json>);
+static_assert(!HasAssignableKeyJsonSubscript<base::Json>);
+static_assert(!HasAssignableKeyNullptrSubscript<base::Json>);
+static_assert(!HasAssignableKeyRefSubscript<base::Json>);
 static_assert(!HasAssignableIndexSubscript<base::Json>);
+static_assert(!HasAssignableIndexJsonSubscript<base::Json>);
+static_assert(!HasRvalueRef<base::Json>);
+static_assert(!base::is_constructible_v<base::JsonRef, base::Json &&>);
+static_assert(!base::is_constructible_v<base::JsonRef, const base::Json &&>);
+static_assert(!base::is_convertible_v<base::Json &&, base::JsonRef>);
+static_assert(base::is_copy_assignable_v<base::JsonRef> && base::is_move_assignable_v<base::JsonRef>);
 static_assert(!HasTryIntBool<base::Json>);
 static_assert(!HasTryIntBool<base::JsonRef>);
 
@@ -2449,13 +2468,19 @@ TEST(JsonTableRuntimeTest, DecodeEncodeObjectTextAndDom) {
         base::detail::encode_object(w, desc, &t_obj);
         EXPECT_EQ(w.view(), R"({"type":"sample","id":42,"label":"default_label"})");
 
-        // Encode sorted order + nullable explicit null.
+        // Encode sorted order via desc.sort_output + nullable explicit null.
         t_obj.nullable_state = 1;
         desc.sort_output = true;
         base::JsonWriter ws;
         base::detail::encode_object(ws, desc, &t_obj);
         EXPECT_EQ(ws.view(), R"({"id":42,"label":"default_label","nullable":null,"type":"sample"})");
         desc.sort_output = false;
+
+        // Encode sorted order via JsonWriter::options().sort_keys when desc.sort_output == false.
+        base::JsonWriter ws_opt({.sort_keys = true});
+        EXPECT_TRUE(ws_opt.options().sort_keys);
+        base::detail::encode_object(ws_opt, desc, &t_obj);
+        EXPECT_EQ(ws_opt.view(), R"({"id":42,"label":"default_label","nullable":null,"type":"sample"})");
     }
 
     // kFieldOptional | kFieldEmitNull writes null when empty.
@@ -2720,6 +2745,103 @@ TEST(JsonTableRuntimeTest, DecodeTaggedTextAndDom) {
         EXPECT_FALSE(base::detail::decode_tagged_dom(dom->ref(), "type", tags, base::Optional<base::usize>(2), decode_alt_dom, &dr, derr));
         EXPECT_EQ(derr.code, base::JsonErrorCode::ConstraintViolated);
         EXPECT_EQ(derr.path, "type");
+    }
+
+    // Duplicate tag key: rejected with DuplicateKey at second key offset when !allow_duplicate; last tag wins when allow_duplicate.
+    {
+        auto decode_alt_text_dup = [](base::usize idx, base::JsonReader &sub, void *p, base::JsonDecodeError &err) -> bool {
+            auto *res = static_cast<TaggedResult *>(p);
+            res->alt = idx;
+            auto read_v = [](base::JsonReader &r, void *q, base::JsonDecodeError &) -> bool {
+                return r.read_int(static_cast<TaggedResult *>(q)->val);
+            };
+            const base::detail::JsonFieldDesc f_note[] = {
+                {.name = "pitch", .flags = base::detail::kFieldRequired, .read_text = read_v},
+            };
+            const base::detail::JsonFieldDesc f_rest[] = {
+                {.name = "dur", .flags = base::detail::kFieldRequired, .read_text = read_v},
+            };
+            const base::detail::JsonFieldDesc f_untagged[] = {
+                {.name = "val", .flags = base::detail::kFieldRequired, .read_text = read_v},
+            };
+            base::detail::JsonObjectDesc d{};
+            d.allow_unknown = true;
+            d.allow_duplicate = true;
+            if (idx == 0) {
+                d.fields = f_note;
+            } else if (idx == 1) {
+                d.fields = f_rest;
+            } else {
+                d.fields = f_untagged;
+            }
+            return base::detail::decode_object_text(sub, d, res, err);
+        };
+
+        const base::StrView dup_src = R"(  {"type":"note","dur":8,"type":"rest"})";
+        {
+            TaggedResult tr{};
+            base::JsonReader r(dup_src);
+            base::JsonDecodeError err;
+            EXPECT_FALSE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text_dup, &tr, err,
+                                                          /*allow_duplicate=*/false));
+            EXPECT_EQ(err.code, base::JsonErrorCode::DuplicateKey);
+            EXPECT_EQ(err.path, "type");
+            EXPECT_EQ(dup_src.substr(err.offset, 4), "type");
+            EXPECT_GT(err.offset, 20u);
+        }
+        {
+            TaggedResult tr{};
+            base::JsonReader r(dup_src);
+            base::JsonDecodeError err;
+            ASSERT_TRUE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text_dup, &tr, err,
+                                                         /*allow_duplicate=*/true));
+            EXPECT_EQ(tr.alt, 1u);
+            EXPECT_EQ(tr.val, 8);
+        }
+        // Last-wins transitioning string -> null and null -> string.
+        {
+            const base::StrView to_null = R"({"type":"note","val":5,"type":null})";
+            TaggedResult tr{};
+            base::JsonReader r(to_null);
+            base::JsonDecodeError err;
+            ASSERT_TRUE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text_dup, &tr, err,
+                                                         /*allow_duplicate=*/true));
+            EXPECT_EQ(tr.alt, 2u);
+            EXPECT_EQ(tr.val, 5);
+        }
+        {
+            const base::StrView from_null = R"({"type":null,"pitch":64,"type":"note"})";
+            TaggedResult tr{};
+            base::JsonReader r(from_null);
+            base::JsonDecodeError err;
+            ASSERT_TRUE(base::detail::decode_tagged_text(r, "type", tags, base::Optional<base::usize>(2), decode_alt_text_dup, &tr, err,
+                                                         /*allow_duplicate=*/true));
+            EXPECT_EQ(tr.alt, 0u);
+            EXPECT_EQ(tr.val, 64);
+        }
+
+        // DOM duplicate tag key parity using a raw JsonObject with duplicate "type" entries.
+        base::JsonObject dup_obj;
+        dup_obj.push_back("type", "note");
+        dup_obj.push_back("dur", 12);
+        dup_obj.push_back("type", "rest");
+        const base::Json dup_dom(base::move(dup_obj));
+        {
+            TaggedResult dr{};
+            base::JsonDecodeError derr;
+            EXPECT_FALSE(base::detail::decode_tagged_dom(dup_dom.ref(), "type", tags, base::Optional<base::usize>(2), decode_alt_dom, &dr,
+                                                         derr, /*allow_duplicate=*/false));
+            EXPECT_EQ(derr.code, base::JsonErrorCode::DuplicateKey);
+            EXPECT_EQ(derr.path, "type");
+        }
+        {
+            TaggedResult dr{};
+            base::JsonDecodeError derr;
+            ASSERT_TRUE(base::detail::decode_tagged_dom(dup_dom.ref(), "type", tags, base::Optional<base::usize>(2), decode_alt_dom, &dr,
+                                                        derr, /*allow_duplicate=*/true));
+            EXPECT_EQ(dr.alt, 1u);
+            EXPECT_EQ(dr.val, 12);
+        }
     }
 }
 

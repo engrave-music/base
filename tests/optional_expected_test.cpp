@@ -199,9 +199,7 @@ concept CanEmplace = requires(Exp &e, Args &&...args) { e.emplace(base::forward<
 static_assert(CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
 static_assert(CanEmplace<base::Expected<base::String, int>, const char *>);
 static_assert(CanEmplace<base::Expected<Counter, int>, int>);
-#if defined(__cpp_exceptions)
 static_assert(!CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
-#endif
 
 // Expected assignment is deleted when cross-alternative staging cannot be made exception-safe without try/catch.
 static_assert(!base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);

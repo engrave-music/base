@@ -2555,7 +2555,7 @@ void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
         f.write(w, obj);
     };
 
-    if (desc.sort_output && n > 1) {
+    if ((desc.sort_output || w.options().sort_keys) && n > 1) {
         SmallVec<usize, 32> order;
         order.reserve(n);
         for (usize i = 0; i < n; ++i) {
@@ -2577,7 +2577,8 @@ void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj) {
 }
 
 bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
-                        bool (*decode_alt)(usize idx, JsonReader &sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err) {
+                        bool (*decode_alt)(usize idx, JsonReader &sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err,
+                        bool allow_duplicate) {
     if (r.has_error()) {
         populate_from_reader(r, err);
         return false;
@@ -2619,6 +2620,13 @@ bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags
     usize key_start = 0;
     while (scan.next_object_key_with_offset(first, key, key_start)) {
         if (key.view() == tag_key) {
+            if (found_tag && !allow_duplicate) {
+                err.code = JsonErrorCode::DuplicateKey;
+                err.offset = obj_start + key_start;
+                err.detail.assign("duplicate tag key");
+                err.prepend_field(tag_key);
+                return false;
+            }
             scan.skip_ws();
             tag_val_offset = scan.offset();
             const JsonToken tok = scan.peek();
@@ -2630,6 +2638,7 @@ bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags
                 }
                 found_tag = true;
                 tag_is_null = true;
+                tag_val.clear();
             } else if (tok == JsonToken::String) {
                 if (!scan.read_string(tag_val)) {
                     populate_from_reader(scan, err);
@@ -2645,7 +2654,7 @@ bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags
                 err.prepend_field(tag_key);
                 return false;
             }
-            break;
+            continue;
         }
         if (!scan.skip_value()) {
             populate_from_reader(scan, err);
@@ -2653,7 +2662,7 @@ bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags
             return false;
         }
     }
-    if (!found_tag && scan.has_error()) {
+    if (scan.has_error()) {
         populate_from_reader(scan, err);
         err.offset += obj_start;
         return false;
@@ -2702,7 +2711,8 @@ bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags
 }
 
 bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
-                       bool (*decode_alt)(usize idx, JsonRef sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err) {
+                       bool (*decode_alt)(usize idx, JsonRef sub, void *var, JsonDecodeError &err), void *var, JsonDecodeError &err,
+                       bool allow_duplicate) {
     if (!ref.is_object()) {
         err.code = JsonErrorCode::ExpectedObject;
         err.offset = 0;
@@ -2710,30 +2720,50 @@ bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, O
         return false;
     }
 
-    const Json *tag_node = ref.find(tag_key);
-    usize alt_idx = tags.size();
-    if (!tag_node || tag_node->is_null()) {
-        if (default_idx.has_value()) {
-            alt_idx = *default_idx;
-        } else {
-            err.code = tag_node ? JsonErrorCode::ExpectedString : JsonErrorCode::MissingKey;
+    bool found_tag = false;
+    bool tag_is_null = false;
+    StrView tag_val{};
+    for (const auto &[k, v] : ref.members()) {
+        if (k.view() != tag_key) continue;
+        if (found_tag && !allow_duplicate) {
+            err.code = JsonErrorCode::DuplicateKey;
             err.offset = 0;
-            err.detail.assign(tag_node ? "expected string tag value" : "missing tag key");
+            err.detail.assign("duplicate tag key");
             err.prepend_field(tag_key);
             return false;
         }
-    } else {
-        const Optional<StrView> tv = tag_node->try_str();
-        if (!tv) {
+        if (v.is_null()) {
+            found_tag = true;
+            tag_is_null = true;
+            tag_val = {};
+        } else if (const Optional<StrView> tv = v.try_str()) {
+            found_tag = true;
+            tag_is_null = false;
+            tag_val = *tv;
+        } else {
             err.code = JsonErrorCode::ExpectedString;
             err.offset = 0;
             err.detail.assign("expected string tag value");
             err.prepend_field(tag_key);
             return false;
         }
+    }
+
+    usize alt_idx = tags.size();
+    if (!found_tag || tag_is_null) {
+        if (default_idx.has_value()) {
+            alt_idx = *default_idx;
+        } else {
+            err.code = found_tag ? JsonErrorCode::ExpectedString : JsonErrorCode::MissingKey;
+            err.offset = 0;
+            err.detail.assign(found_tag ? "expected string tag value" : "missing tag key");
+            err.prepend_field(tag_key);
+            return false;
+        }
+    } else {
         for (usize i = 0; i < tags.size(); ++i) {
             if (default_idx.has_value() && *default_idx == i && tags[i].empty()) continue;
-            if (tags[i] == *tv) {
+            if (tags[i] == tag_val) {
                 alt_idx = i;
                 break;
             }

@@ -27,9 +27,9 @@ struct UniqueFnBase {
     UniqueFnBase(nullptr_t) noexcept {}
 
     UniqueFnBase(UniqueFnBase &&other) noexcept {
-        if (other.ops_) {
-            base::mem_copy(buf_, other.buf_, k_sbo_size);
-            ops_ = base::exchange(other.ops_, nullptr);
+        if (const Ops *ops = base::exchange(other.ops_, nullptr)) {
+            ops->relocate(buf_, other.buf_);
+            ops_ = ops;
         }
     }
 
@@ -45,15 +45,15 @@ struct UniqueFnBase {
 
     UniqueFnBase &operator=(UniqueFnBase &&other) noexcept {
         if (this != base::addressof(other)) {
-            const Ops *old_ops = ops_;
+            const Ops *old_ops = base::exchange(ops_, nullptr);
             alignas(k_sbo_align) u8 old_buf[k_sbo_size];
             if (old_ops && old_ops->destroy) {
-                base::mem_copy(old_buf, buf_, k_sbo_size);
+                old_ops->relocate(old_buf, buf_);
             }
-            if (other.ops_) {
-                base::mem_copy(buf_, other.buf_, k_sbo_size);
+            if (const Ops *new_ops = base::exchange(other.ops_, nullptr)) {
+                new_ops->relocate(buf_, other.buf_);
+                ops_ = new_ops;
             }
-            ops_ = base::exchange(other.ops_, nullptr);
             if (old_ops && old_ops->destroy) {
                 old_ops->destroy(old_buf);
             }
@@ -81,7 +81,7 @@ struct UniqueFnBase {
         if (const Ops *ops = base::exchange(ops_, nullptr)) {
             if (ops->destroy) {
                 alignas(k_sbo_align) u8 old_buf[k_sbo_size];
-                base::mem_copy(old_buf, buf_, k_sbo_size);
+                ops->relocate(old_buf, buf_);
                 ops->destroy(old_buf);
             }
         }
@@ -89,11 +89,25 @@ struct UniqueFnBase {
 
     void swap(UniqueFnBase &other) noexcept {
         if (this == base::addressof(other)) return;
+        if (!ops_ && !other.ops_) return;
+        if (!ops_) {
+            const Ops *b_ops = base::exchange(other.ops_, nullptr);
+            b_ops->relocate(buf_, other.buf_);
+            ops_ = b_ops;
+            return;
+        }
+        if (!other.ops_) {
+            other.swap(*this);
+            return;
+        }
         alignas(k_sbo_align) u8 tmp[k_sbo_size];
-        if (ops_) base::mem_copy(tmp, buf_, k_sbo_size);
-        if (other.ops_) base::mem_copy(buf_, other.buf_, k_sbo_size);
-        if (ops_) base::mem_copy(other.buf_, tmp, k_sbo_size);
-        base::swap(ops_, other.ops_);
+        const Ops *a_ops = ops_;
+        const Ops *b_ops = other.ops_;
+        a_ops->relocate(tmp, buf_);
+        b_ops->relocate(buf_, other.buf_);
+        a_ops->relocate(other.buf_, tmp);
+        ops_ = b_ops;
+        other.ops_ = a_ops;
     }
 
     [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
@@ -113,14 +127,15 @@ private:
 
     struct Ops {
         R (*invoke)(InvokeByte *, Args &&...) noexcept(IsNoexcept);
+        void (*relocate)(void *dst, void *src) noexcept;
         void (*destroy)(u8 *) noexcept;
     };
 
-    // Any trivially relocatable target that fits in the inline buffer can live in SBO
-    // (including move-only/owning captures such as Box, String, and Vec), relocating via memcpy
-    // and destroying via the vtable when non-trivially destructible.
+    // Any nothrow-move-constructible target fitting within the 24-byte inline buffer lives in SBO
+    // (including move-only lambdas capturing Box, String, or Vec), relocated via typed move+destroy
+    // (or memcpy for trivially copyable types) and destroyed via the vtable when non-trivial.
     template <class T>
-    static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_trivially_relocatable_v<T>;
+    static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_nothrow_move_constructible_v<T>;
 
     template <class T, class Byte>
     static auto *target(Byte *buf) noexcept {
@@ -133,6 +148,19 @@ private:
             return static_cast<Target *>(ptr);
         }
     }
+
+    template <class T>
+    static void relocate_inline(void *dst, void *src) noexcept {
+        if constexpr (is_trivially_copyable_v<T>) {
+            base::mem_copy(dst, src, sizeof(T));
+        } else {
+            T *src_obj = __builtin_launder(static_cast<T *>(src));
+            base::construct_at(static_cast<T *>(dst), base::move(*src_obj));
+            base::destroy_at(src_obj);
+        }
+    }
+
+    static void relocate_heap(void *dst, void *src) noexcept { base::mem_copy(dst, src, sizeof(void *)); }
 
     template <class T>
     static void destroy_inline(u8 *buf) noexcept {
@@ -153,6 +181,7 @@ private:
         [](InvokeByte *buf, Args &&...args) noexcept(IsNoexcept) -> R {
             return detail::invoke_r_or_void<R>(*target<T>(buf), base::forward<Args>(args)...);
         },
+        fits_inline<T> ? &relocate_inline<T> : &relocate_heap,
         fits_inline<T> ? (is_trivially_destructible_v<T> ? nullptr : &destroy_inline<T>) : &destroy_heap<T>,
     };
 
@@ -355,6 +384,6 @@ inline void swap(UniqueFn<Sig> &lhs, UniqueFn<Sig> &rhs) noexcept {
 }
 
 template <class Sig>
-struct IsTriviallyRelocatable<UniqueFn<Sig>> : true_type {};
+struct IsTriviallyRelocatable<UniqueFn<Sig>> : false_type {};
 
 } // namespace base

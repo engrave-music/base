@@ -28,17 +28,17 @@ struct String {
 
     String(nullptr_t) = delete;
 
-    String(const char *s) {
+    constexpr String(const char *s) {
         if (!s) {
             set_short_empty();
             return;
         }
-        init_from_bytes(s, __builtin_strlen(s));
+        init_from_bytes(s, cstr_len(s));
     }
 
-    String(const char *s, usize n) { init_from_bytes(s, n); }
+    constexpr String(const char *s, usize n) { init_from_bytes(s, n); }
 
-    explicit String(StrView sv) { init_from_bytes(sv.data(), sv.size()); }
+    constexpr explicit String(StrView sv) { init_from_bytes(sv.data(), sv.size()); }
 
     String(usize count, char ch) {
         if (count == 0) {
@@ -389,65 +389,65 @@ struct String {
 
     friend String operator+(char a, const String &b) { return concat_char_front(a, b.view()); }
 
-    friend bool operator==(const String &a, const String &b) noexcept { return a.view() == b.view(); }
+    friend constexpr bool operator==(const String &a, const String &b) noexcept { return a.view() == b.view(); }
 
-    friend bool operator==(const String &a, StrView b) noexcept { return a.view() == b; }
+    friend constexpr bool operator==(const String &a, StrView b) noexcept { return a.view() == b; }
 
-    friend bool operator==(StrView a, const String &b) noexcept { return a == b.view(); }
+    friend constexpr bool operator==(StrView a, const String &b) noexcept { return a == b.view(); }
 
-    friend bool operator==(const String &a, const char *b) noexcept { return a.view() == StrView(b); }
+    friend constexpr bool operator==(const String &a, const char *b) noexcept { return a.view() == StrView(b); }
 
-    friend bool operator==(const char *a, const String &b) noexcept { return StrView(a) == b.view(); }
+    friend constexpr bool operator==(const char *a, const String &b) noexcept { return StrView(a) == b.view(); }
 
-    friend bool operator!=(const String &a, const String &b) noexcept { return !(a == b); }
+    friend constexpr bool operator!=(const String &a, const String &b) noexcept { return !(a == b); }
 
-    friend bool operator!=(const String &a, StrView b) noexcept { return !(a == b); }
+    friend constexpr bool operator!=(const String &a, StrView b) noexcept { return !(a == b); }
 
-    friend bool operator!=(StrView a, const String &b) noexcept { return !(a == b); }
+    friend constexpr bool operator!=(StrView a, const String &b) noexcept { return !(a == b); }
 
-    friend bool operator!=(const String &a, const char *b) noexcept { return !(a == b); }
+    friend constexpr bool operator!=(const String &a, const char *b) noexcept { return !(a == b); }
 
-    friend bool operator!=(const char *a, const String &b) noexcept { return !(a == b); }
+    friend constexpr bool operator!=(const char *a, const String &b) noexcept { return !(a == b); }
 
-    friend bool operator<(const String &a, const String &b) noexcept { return a.view() < b.view(); }
+    friend constexpr bool operator<(const String &a, const String &b) noexcept { return a.view() < b.view(); }
 
-    friend bool operator<(const String &a, StrView b) noexcept { return a.view() < b; }
+    friend constexpr bool operator<(const String &a, StrView b) noexcept { return a.view() < b; }
 
-    friend bool operator<(StrView a, const String &b) noexcept { return a < b.view(); }
+    friend constexpr bool operator<(StrView a, const String &b) noexcept { return a < b.view(); }
 
-    friend bool operator<(const String &a, const char *b) noexcept { return a.view() < StrView(b); }
+    friend constexpr bool operator<(const String &a, const char *b) noexcept { return a.view() < StrView(b); }
 
-    friend bool operator<(const char *a, const String &b) noexcept { return StrView(a) < b.view(); }
+    friend constexpr bool operator<(const char *a, const String &b) noexcept { return StrView(a) < b.view(); }
 
-    friend bool operator<=(const String &a, const String &b) noexcept { return a.view() <= b.view(); }
+    friend constexpr bool operator<=(const String &a, const String &b) noexcept { return a.view() <= b.view(); }
 
-    friend bool operator<=(const String &a, StrView b) noexcept { return a.view() <= b; }
+    friend constexpr bool operator<=(const String &a, StrView b) noexcept { return a.view() <= b; }
 
-    friend bool operator<=(StrView a, const String &b) noexcept { return a <= b.view(); }
+    friend constexpr bool operator<=(StrView a, const String &b) noexcept { return a <= b.view(); }
 
-    friend bool operator<=(const String &a, const char *b) noexcept { return a.view() <= StrView(b); }
+    friend constexpr bool operator<=(const String &a, const char *b) noexcept { return a.view() <= StrView(b); }
 
-    friend bool operator<=(const char *a, const String &b) noexcept { return StrView(a) <= b.view(); }
+    friend constexpr bool operator<=(const char *a, const String &b) noexcept { return StrView(a) <= b.view(); }
 
-    friend bool operator>(const String &a, const String &b) noexcept { return a.view() > b.view(); }
+    friend constexpr bool operator>(const String &a, const String &b) noexcept { return a.view() > b.view(); }
 
-    friend bool operator>(const String &a, StrView b) noexcept { return a.view() > b; }
+    friend constexpr bool operator>(const String &a, StrView b) noexcept { return a.view() > b; }
 
-    friend bool operator>(StrView a, const String &b) noexcept { return a > b.view(); }
+    friend constexpr bool operator>(StrView a, const String &b) noexcept { return a > b.view(); }
 
-    friend bool operator>(const String &a, const char *b) noexcept { return a.view() > StrView(b); }
+    friend constexpr bool operator>(const String &a, const char *b) noexcept { return a.view() > StrView(b); }
 
-    friend bool operator>(const char *a, const String &b) noexcept { return StrView(a) > b.view(); }
+    friend constexpr bool operator>(const char *a, const String &b) noexcept { return StrView(a) > b.view(); }
 
-    friend bool operator>=(const String &a, const String &b) noexcept { return a.view() >= b.view(); }
+    friend constexpr bool operator>=(const String &a, const String &b) noexcept { return a.view() >= b.view(); }
 
-    friend bool operator>=(const String &a, StrView b) noexcept { return a.view() >= b; }
+    friend constexpr bool operator>=(const String &a, StrView b) noexcept { return a.view() >= b; }
 
-    friend bool operator>=(StrView a, const String &b) noexcept { return a >= b.view(); }
+    friend constexpr bool operator>=(StrView a, const String &b) noexcept { return a >= b.view(); }
 
-    friend bool operator>=(const String &a, const char *b) noexcept { return a.view() >= StrView(b); }
+    friend constexpr bool operator>=(const String &a, const char *b) noexcept { return a.view() >= StrView(b); }
 
-    friend bool operator>=(const char *a, const String &b) noexcept { return StrView(a) >= b.view(); }
+    friend constexpr bool operator>=(const char *a, const String &b) noexcept { return StrView(a) >= b.view(); }
 
 private:
     static constexpr usize kMinHeapCap = 32;
@@ -484,12 +484,22 @@ private:
 
     void destroy_long() noexcept { base::free_bytes(rep_.lng.ptr, long_cap() + 1, 1); }
 
-    void set_short_empty() noexcept {
+    static constexpr usize cstr_len(const char *s) noexcept {
+        if consteval {
+            usize n = 0;
+            while (s[n] != '\0') ++n;
+            return n;
+        } else {
+            return __builtin_strlen(s);
+        }
+    }
+
+    constexpr void set_short_empty() noexcept {
         rep_.shrt.buf[0] = '\0';
         rep_.shrt.buf[23] = static_cast<char>(sso_capacity);
     }
 
-    void set_short_len(usize len) noexcept {
+    constexpr void set_short_len(usize len) noexcept {
         rep_.shrt.buf[len] = '\0';
         rep_.shrt.buf[23] = static_cast<char>(sso_capacity - len);
     }
@@ -509,16 +519,26 @@ private:
         }
     }
 
-    void init_from_bytes(const char *s, usize n) {
+    constexpr void init_from_bytes(const char *s, usize n) {
         if (n == 0) {
             set_short_empty();
             return;
         }
         if (n <= sso_capacity) {
-            base::mem_copy(rep_.shrt.buf, s, n);
+            if consteval {
+                for (usize i = 0; i < n; ++i) {
+                    rep_.shrt.buf[i] = s[i];
+                }
+            } else {
+                base::mem_copy(rep_.shrt.buf, s, n);
+            }
             set_short_len(n);
             return;
         }
+        init_long_from_bytes(s, n);
+    }
+
+    void init_long_from_bytes(const char *s, usize n) {
         if (n > max_size()) base::oom_abort();
         const usize cap = n > kMinHeapCap ? n : kMinHeapCap;
         char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));

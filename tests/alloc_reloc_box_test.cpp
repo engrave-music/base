@@ -350,8 +350,8 @@ static_assert(sizeof(base::Box<IncompleteType>) == sizeof(void *));
 static_assert(!base::is_constructible_v<base::Box<int>, int *>);
 
 static_assert(sizeof(base::UniqueFn<void()>) == 4 * sizeof(void *));
-static_assert(base::TriviallyRelocatable<base::UniqueFn<void()>>);
-static_assert(base::TriviallyRelocatable<base::UniqueFn<int(int) const noexcept>>);
+static_assert(!base::TriviallyRelocatable<base::UniqueFn<void()>>);
+static_assert(!base::TriviallyRelocatable<base::UniqueFn<int(int) const noexcept>>);
 static_assert(!base::Copyable<base::UniqueFn<void()>>);
 static_assert(base::NothrowMovable<base::UniqueFn<void()>>);
 static_assert(!base::is_constructible_v<base::UniqueFn<void()>, base::FnRef<void()>>);
@@ -681,27 +681,79 @@ TEST(UniqueFnTest, InlineSboAndHeapMoveOnlyTargets) {
     ASSERT_TRUE(sbo_moved);
     EXPECT_EQ(sbo_moved(5), 15);
 
-    // Move-only heap target with tracked lifetime.
+    // Move-only lambda capturing Box<int> fits inline in SBO and survives move/swap/reset/Vec realloc.
     int alive = 0;
     {
         auto payload = base::make_box<LifecycleCounter>(42, &alive);
         EXPECT_EQ(alive, 1);
-        base::UniqueFn<int()> heap_fn = [p = base::move(payload)]() { return p->id; };
-        ASSERT_TRUE(heap_fn);
-        EXPECT_EQ(heap_fn(), 42);
+        base::UniqueFn<std::uintptr_t()> lambda_fn = [p = base::move(payload)]() -> std::uintptr_t {
+            EXPECT_EQ(p->id, 42);
+            return reinterpret_cast<std::uintptr_t>(&p);
+        };
+        ASSERT_TRUE(lambda_fn);
+        const std::uintptr_t fn_lo = reinterpret_cast<std::uintptr_t>(&lambda_fn);
+        const std::uintptr_t fn_hi = fn_lo + sizeof(lambda_fn);
+        const std::uintptr_t cap_addr = lambda_fn();
+        EXPECT_GE(cap_addr, fn_lo);
+        EXPECT_LT(cap_addr, fn_hi);
         EXPECT_EQ(alive, 1);
 
-        base::UniqueFn<int()> heap_moved;
-        heap_moved = base::move(heap_fn);
-        EXPECT_FALSE(heap_fn);
-        EXPECT_EQ(heap_moved(), 42);
+        base::UniqueFn<std::uintptr_t()> lambda_moved;
+        lambda_moved = base::move(lambda_fn);
+        EXPECT_FALSE(lambda_fn);
+        const std::uintptr_t moved_lo = reinterpret_cast<std::uintptr_t>(&lambda_moved);
+        const std::uintptr_t moved_hi = moved_lo + sizeof(lambda_moved);
+        const std::uintptr_t moved_addr = lambda_moved();
+        EXPECT_GE(moved_addr, moved_lo);
+        EXPECT_LT(moved_addr, moved_hi);
         EXPECT_EQ(alive, 1);
 
-        heap_moved = nullptr;
-        EXPECT_FALSE(heap_moved);
+        base::swap(lambda_fn, lambda_moved);
+        EXPECT_TRUE(lambda_fn);
+        EXPECT_FALSE(lambda_moved);
+        EXPECT_GE(lambda_fn(), fn_lo);
+        EXPECT_LT(lambda_fn(), fn_hi);
+
+        lambda_fn = nullptr;
+        EXPECT_FALSE(lambda_fn);
         EXPECT_EQ(alive, 0);
     }
     EXPECT_EQ(alive, 0);
+
+    // Self-referential inline callable (<= 24B, nothrow movable) must relocate via typed move+dtor, not memcpy.
+    struct SelfRefFn {
+        int val;
+        int *self;
+
+        explicit SelfRefFn(int v) noexcept : val(v), self(&val) {}
+
+        SelfRefFn(SelfRefFn &&o) noexcept : val(o.val), self(&val) { o.val = -1; }
+
+        SelfRefFn(const SelfRefFn &) = delete;
+        SelfRefFn &operator=(const SelfRefFn &) = delete;
+        SelfRefFn &operator=(SelfRefFn &&) = delete;
+
+        ~SelfRefFn() noexcept { EXPECT_EQ(self, &val); }
+
+        int operator()() const noexcept {
+            EXPECT_EQ(self, &val);
+            return val;
+        }
+    };
+
+    static_assert(sizeof(SelfRefFn) <= 24 && base::is_nothrow_move_constructible_v<SelfRefFn>);
+    {
+        base::Vec<base::UniqueFn<int() const noexcept>> fns;
+        for (int i = 0; i < 16; ++i) {
+            fns.emplace_back(SelfRefFn(i + 1));
+        }
+        base::swap(fns[0], fns[15]);
+        EXPECT_EQ(fns[0](), 16);
+        EXPECT_EQ(fns[15](), 1);
+        for (int i = 1; i < 15; ++i) {
+            EXPECT_EQ(fns[static_cast<base::usize>(i)](), i + 1);
+        }
+    }
 
     // TriviallyRelocatable non-trivially-destructible move-only targets (Box, String, Vec) live inline in SBO.
     struct BoxFn {

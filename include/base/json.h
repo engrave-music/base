@@ -424,7 +424,8 @@ struct Json {
 
     [[nodiscard]] bool is_sorted_object() const noexcept { return kind_ == JsonKind::Object && storage_.obj.is_sorted(); }
 
-    [[nodiscard]] JsonRef ref() const noexcept;
+    [[nodiscard]] JsonRef ref() const & noexcept;
+    JsonRef ref() const && = delete;
     [[nodiscard]] JsonRef operator[](StrView key) const noexcept;
     [[nodiscard]] JsonRef operator[](usize index) const noexcept;
 
@@ -618,10 +619,16 @@ struct IsTriviallyRelocatable<Json> : true_type {};
 // Non-owning total read view over an optional Json node; missing/wrong-kind operations safely yield empty/fallback values.
 struct JsonRef {
     constexpr JsonRef() noexcept = default;
+    constexpr JsonRef(const JsonRef &) noexcept = default;
+    constexpr JsonRef(JsonRef &&) noexcept = default;
+    constexpr JsonRef &operator=(const JsonRef &) & noexcept = default;
+    constexpr JsonRef &operator=(JsonRef &&) & noexcept = default;
 
     constexpr JsonRef(nullptr_t) noexcept {}
 
     constexpr JsonRef(const Json &j) noexcept : ptr_(&j) {}
+
+    JsonRef(const Json &&) = delete;
 
     constexpr explicit JsonRef(const Json *p) noexcept : ptr_(p) {}
 
@@ -722,7 +729,7 @@ private:
 static_assert(sizeof(JsonRef) == 8 && alignof(JsonRef) == 8 && is_trivially_copyable_v<JsonRef>,
               "base::JsonRef must be an 8-byte trivially copyable pointer wrapper");
 
-inline JsonRef Json::ref() const noexcept { return JsonRef(*this); }
+inline JsonRef Json::ref() const & noexcept { return JsonRef(*this); }
 
 inline JsonRef Json::operator[](StrView key) const noexcept { return ref()[key]; }
 
@@ -1027,6 +1034,8 @@ struct JsonWriter {
 
     void write_dom(const Json &value);
 
+    [[nodiscard]] JsonWriteOptions options() const noexcept { return opts_; }
+
     [[nodiscard]] StrView view() const noexcept { return out_->view(); }
 
     [[nodiscard]] String take() noexcept {
@@ -1098,10 +1107,10 @@ void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
 
 [[nodiscard]] bool decode_tagged_text(JsonReader &r, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
                                       bool (*decode_alt)(usize idx, JsonReader &sub, void *var, JsonDecodeError &err), void *var,
-                                      JsonDecodeError &err);
+                                      JsonDecodeError &err, bool allow_duplicate = false);
 [[nodiscard]] bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, Optional<usize> default_idx,
                                      bool (*decode_alt)(usize idx, JsonRef sub, void *var, JsonDecodeError &err), void *var,
-                                     JsonDecodeError &err);
+                                     JsonDecodeError &err, bool allow_duplicate = false);
 
 } // namespace detail
 

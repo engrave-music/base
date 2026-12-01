@@ -41,6 +41,20 @@ struct NonConstexprAgg {
     int x = 0;
 };
 
+struct BitFieldStruct {
+    int a : 3 = 0;
+    int b : 5 = 0;
+};
+
+struct RefMemberStruct {
+    int &r;
+};
+
+struct DefaultRefMemberStruct {
+    static inline int global_x = 0;
+    int &r = global_x;
+};
+
 union TestUnion {
     int a;
     double b;
@@ -142,9 +156,18 @@ struct PolicyIgnoreKeys {
     bool operator==(const PolicyIgnoreKeys &) const = default;
 };
 
+struct MergeProbeInner {
+    base::Optional<base::i32> first{};
+    base::Optional<base::i32> second{};
+
+    bool operator==(const MergeProbeInner &) const = default;
+};
+
 struct PolicyDupLastWins {
     base::i32 x = 0;
     base::Vec<base::i32> list{};
+    MergeProbeInner nested{};
+    base::Vec<base::Pair<base::String, base::i32>> kv{};
 
     bool operator==(const PolicyDupLastWins &) const = default;
 };
@@ -155,6 +178,14 @@ struct PolicySorted {
     base::i32 middle = 3;
 
     bool operator==(const PolicySorted &) const = default;
+};
+
+struct PolicyUnsorted {
+    base::i32 zebra = 1;
+    base::i32 alpha = 2;
+    base::i32 middle = 3;
+
+    bool operator==(const PolicyUnsorted &) const = default;
 };
 
 struct PolicyEmitNullAll {
@@ -173,7 +204,8 @@ struct ConstTagEvent {
 
 struct WriteOnlyViewDoc {
     base::StrView key{};
-    base::i32 val = 0;
+    base::Span<const base::i32> vals{};
+    base::i32 tail = 0;
 };
 
 struct ItemCount {
@@ -186,24 +218,16 @@ struct OuterItems {
     bool operator==(const OuterItems &) const = default;
 };
 
-struct SmallInts {
-    base::i8 s8 = 0;
-    base::u8 u8v = 0;
-    base::i32 s32 = 0;
-    base::u32 u32v = 0;
-    base::i64 s64 = 0;
-    base::u64 u64v = 0;
-
-    bool operator==(const SmallInts &) const = default;
-};
-
 enum class Color : base::u8 { Red, Green, Blue };
 
 enum class NoteDur : base::i32 { Whole = 1, Half = 2, Quarter = 4, Eighth = 8 };
 
+enum class BigMask : base::u64 { Zero = 0, AllBits = ~base::u64{0} };
+
 struct EnumHolder {
     Color color = Color::Red;
     NoteDur dur = NoteDur::Quarter;
+    BigMask mask = BigMask::Zero;
 
     bool operator==(const EnumHolder &) const = default;
 };
@@ -221,6 +245,18 @@ struct Dog {
 
 using Pet = std::variant<Cat, Dog>;
 
+struct LastWinsCat {
+    base::String name{};
+    bool operator==(const LastWinsCat &) const = default;
+};
+
+struct LastWinsDog {
+    base::i32 age = 0;
+    bool operator==(const LastWinsDog &) const = default;
+};
+
+using LastWinsPet = std::variant<LastWinsCat, LastWinsDog>;
+
 // Tagged union with const_tag on alternatives.
 struct NoteEvent {
     base::i32 pitch = 60;
@@ -233,6 +269,18 @@ struct RestEvent {
 };
 
 using ScoreEvent = std::variant<NoteEvent, RestEvent>;
+
+struct LastWinsNoteEvent {
+    base::i32 pitch = 60;
+    bool operator==(const LastWinsNoteEvent &) const = default;
+};
+
+struct LastWinsRestEvent {
+    base::i32 duration = 4;
+    bool operator==(const LastWinsRestEvent &) const = default;
+};
+
+using LastWinsScoreEvent = std::variant<LastWinsNoteEvent, LastWinsRestEvent>;
 
 // Tagged union with untagged default alternative.
 struct SpecialOp {
@@ -276,20 +324,7 @@ struct OpEnvelope {
     bool operator==(const OpEnvelope &) const = default;
 };
 
-// Untagged by_kind variants.
-using StrOrInt = std::variant<base::String, base::i32>;
-using StrOrDouble = std::variant<base::String, base::f64>;
-using MultiKind = std::variant<bool, base::i32, base::f64, base::String, base::Vec<base::i32>, Point>;
-
-// KV-map fields via json_kv_map modifier.
-struct KvMapHolder {
-    base::Vec<base::Pair<base::String, base::i32>> base_map{};
-    std::vector<std::pair<std::string, base::i32>> std_map{};
-
-    bool operator==(const KvMapHolder &) const = default;
-};
-
-// Custom JsonCodec leaf type.
+// Custom JsonCodec leaf types.
 struct Fraction {
     base::i32 num = 0;
     base::i32 den = 1;
@@ -300,6 +335,40 @@ struct Fraction {
 struct Meter {
     Fraction signature{};
     bool operator==(const Meter &) const = default;
+};
+
+// Decode-only codecs exercising symmetric read <-> read_dom fallback without write.
+struct TextOnlyLeaf {
+    base::i32 v = 0;
+    bool operator==(const TextOnlyLeaf &) const = default;
+};
+
+struct DomOnlyLeaf {
+    base::i32 v = 0;
+    bool operator==(const DomOnlyLeaf &) const = default;
+};
+
+struct DecodeOnlyEnvelope {
+    TextOnlyLeaf from_text{};
+    DomOnlyLeaf from_dom{};
+
+    bool operator==(const DecodeOnlyEnvelope &) const = default;
+};
+
+// Untagged by_kind variants.
+using StrOrInt = std::variant<base::String, base::i32>;
+using StrOrDouble = std::variant<base::String, base::f64>;
+using FractionOrInt = std::variant<Fraction, base::i32>;
+using MultiKind = std::variant<bool, base::f64, base::String, base::Vec<base::i32>, Point>;
+
+// KV-map fields via json_kv_map modifier (direct, Optional, and JsonNullable).
+struct KvMapHolder {
+    base::Vec<base::Pair<base::String, base::i32>> base_map{};
+    std::vector<std::pair<std::string, base::i32>> std_map{};
+    std::optional<std::vector<std::pair<std::string, base::i32>>> opt_std_map{};
+    base::JsonNullable<base::Vec<base::Pair<base::String, base::i32>>> nullable_base_map{};
+
+    bool operator==(const KvMapHolder &) const = default;
 };
 
 // Constraints & cross-field validate.
@@ -358,6 +427,8 @@ struct JsonMeta<jrt::PolicyIgnoreKeys> {
 template <>
 struct JsonMeta<jrt::PolicyDupLastWins> {
     static constexpr auto duplicate = base::JsonDuplicatePolicy::LastWins;
+    static constexpr auto fields = base::json_fields(base::json_field(&jrt::PolicyDupLastWins::nested, base::json_default),
+                                                     base::json_field(&jrt::PolicyDupLastWins::kv, base::json_default, base::json_kv_map));
 };
 
 template <>
@@ -395,8 +466,22 @@ struct JsonEnum<jrt::NoteDur> {
 };
 
 template <>
+struct JsonEnum<jrt::BigMask> {
+    static constexpr auto table = base::Array{
+        base::Pair{base::u64(0), jrt::BigMask::Zero},
+        base::Pair{~base::u64{0}, jrt::BigMask::AllBits},
+    };
+};
+
+template <>
 struct JsonMeta<jrt::Pet> {
     static constexpr auto tag = base::json_tag("kind", base::Array<base::StrView, 2>{"cat", "dog"});
+};
+
+template <>
+struct JsonMeta<jrt::LastWinsPet> {
+    static constexpr auto tag = base::json_tag("kind", base::Array<base::StrView, 2>{"cat", "dog"});
+    static constexpr auto duplicate = base::JsonDuplicatePolicy::LastWins;
 };
 
 template <>
@@ -415,9 +500,24 @@ struct JsonMeta<jrt::ScoreEvent> {
 };
 
 template <>
+struct JsonMeta<jrt::LastWinsNoteEvent> {
+    static constexpr auto const_tag = base::Pair<base::StrView, base::StrView>{"type", "note"};
+};
+
+template <>
+struct JsonMeta<jrt::LastWinsRestEvent> {
+    static constexpr auto const_tag = base::Pair<base::StrView, base::StrView>{"type", "rest"};
+};
+
+template <>
+struct JsonMeta<jrt::LastWinsScoreEvent> {
+    static constexpr auto tag = base::json_tag("type", base::Array<base::StrView, 2>{"note", "rest"});
+    static constexpr auto duplicate = base::JsonDuplicatePolicy::LastWins;
+};
+
+template <>
 struct JsonMeta<jrt::AnyOp> {
-    static constexpr auto tag = base::json_tag("type", base::Array<base::StrView, 2>{"special", ""});
-    static constexpr base::Optional<base::usize> untagged_index = 1;
+    static constexpr auto tag = base::json_tag("type", base::Array<base::StrView, 2>{"special", ""}, base::usize(1));
 };
 
 template <>
@@ -441,6 +541,11 @@ struct JsonMeta<jrt::StrOrDouble> {
 };
 
 template <>
+struct JsonMeta<jrt::FractionOrInt> {
+    static constexpr bool by_kind = true;
+};
+
+template <>
 struct JsonMeta<jrt::MultiKind> {
     static constexpr bool by_kind = true;
 };
@@ -448,11 +553,15 @@ struct JsonMeta<jrt::MultiKind> {
 template <>
 struct JsonMeta<jrt::KvMapHolder> {
     static constexpr auto fields = base::json_fields(base::json_field(&jrt::KvMapHolder::base_map, base::json_kv_map),
-                                                     base::json_field(&jrt::KvMapHolder::std_map, base::json_kv_map));
+                                                     base::json_field(&jrt::KvMapHolder::std_map, base::json_kv_map),
+                                                     base::json_field(&jrt::KvMapHolder::opt_std_map, base::json_kv_map),
+                                                     base::json_field(&jrt::KvMapHolder::nullable_base_map, base::json_kv_map));
 };
 
 template <>
 struct JsonCodec<jrt::Fraction> {
+    static constexpr auto json_kind_mask = base::JsonKindMask::String;
+
     static bool parse_str(base::StrView sv, jrt::Fraction &out, base::usize err_offset, base::JsonDecodeError &err) {
         const base::usize slash = sv.find('/');
         if (slash == base::StrView::npos || slash == 0 || slash + 1 >= sv.size()) {
@@ -520,14 +629,40 @@ struct JsonCodec<jrt::Fraction> {
 };
 
 template <>
+struct JsonCodec<jrt::TextOnlyLeaf> {
+    static bool read(base::JsonReader &r, jrt::TextOnlyLeaf &out, base::JsonDecodeError &) {
+        base::i32 n = 0;
+        if (!r.read_int(n)) return false;
+        out.v = n * 10;
+        return true;
+    }
+};
+
+template <>
+struct JsonCodec<jrt::DomOnlyLeaf> {
+    static bool read_dom(base::JsonRef ref, jrt::DomOnlyLeaf &out, base::JsonDecodeError &err) {
+        const auto n = ref.try_int<base::i32>();
+        if (!n) {
+            err.code = base::JsonErrorCode::ExpectedInt;
+            err.detail.assign("expected int for DomOnlyLeaf");
+            return false;
+        }
+        out.v = *n + 100;
+        return true;
+    }
+};
+
+template <>
 struct JsonMeta<jrt::ConstrainedConfig> {
     static constexpr auto fields = base::json_fields(
         base::json_field(&jrt::ConstrainedConfig::level, base::json_range(1, 10)),
         base::json_field(&jrt::ConstrainedConfig::gain, base::json_range(-12.5, 12.5)),
         base::json_field(&jrt::ConstrainedConfig::title, base::json_non_empty, base::json_max_chars(4)),
         base::json_field(&jrt::ConstrainedConfig::tags, base::json_non_empty),
-        base::json_field(&jrt::ConstrainedConfig::code, base::json_check([](const base::String &s) -> base::StrView {
-            return s.starts_with("EN-") ? base::StrView{} : base::StrView("code must start with EN-");
+        base::json_field(&jrt::ConstrainedConfig::code, base::json_check([](const base::String &s) -> base::String {
+            if (s.starts_with("EN-")) return base::String{};
+            // Intentionally > 23 bytes to exercise heap-allocated temporary return value lifetime.
+            return base::format("code '{}' must start with EN- prefix (heap-allocated diagnostic)", s.view());
         })),
         base::json_field(&jrt::ConstrainedConfig::even_num, base::json_check([](const base::i32 &v) -> bool { return (v % 2) == 0; })),
         base::json_field(&jrt::ConstrainedConfig::opt_percent, base::json_range(0, 100)),
@@ -548,12 +683,19 @@ struct JsonMeta<jrt::ConstrainedConfig> {
 
 namespace {
 
-// Static reflection checks.
+// Static reflection checks (including negative checks for bit-fields and reference members).
+static_assert(base::reflect::ReflectableAggregate<jrt::EmptyStruct>);
 static_assert(base::reflect::ConstexprExemplar<jrt::EmptyStruct>);
 static_assert(base::reflect::field_count<jrt::EmptyStruct> == 0);
 static_assert(base::reflect::field_names<jrt::EmptyStruct>().empty());
 
 static_assert(!base::reflect::ConstexprExemplar<jrt::NonConstexprAgg>);
+static_assert(!base::reflect::ReflectableAggregate<jrt::BitFieldStruct>);
+static_assert(!base::reflect::ConstexprExemplar<jrt::BitFieldStruct>);
+static_assert(!base::reflect::ReflectableAggregate<jrt::RefMemberStruct>);
+static_assert(!base::reflect::ConstexprExemplar<jrt::RefMemberStruct>);
+static_assert(!base::reflect::ReflectableAggregate<jrt::DefaultRefMemberStruct>);
+static_assert(!base::reflect::ConstexprExemplar<jrt::DefaultRefMemberStruct>);
 static_assert(!base::reflect::AggregateClass<jrt::TestUnion>);
 static_assert(!base::reflect::AggregateClass<int[4]>);
 static_assert(!base::reflect::AggregateClass<int>);
@@ -567,6 +709,13 @@ static_assert(base::reflect::field_index_of(&jrt::NestedStruct::origin) == 1);
 
 static_assert(base::reflect::ConstexprExemplar<jrt::BaseContainersDoc>);
 static_assert(base::reflect::ConstexprExemplar<jrt::StdContainersDoc>);
+
+// by_kind disjointness checks: int and double share JSON Number kind -> rejected!
+static_assert(!base::detail::verify_by_kind_disjoint<std::variant<base::i32, base::f64>>());
+static_assert(base::detail::verify_by_kind_disjoint<jrt::StrOrInt>());
+static_assert(base::detail::verify_by_kind_disjoint<jrt::StrOrDouble>());
+static_assert(base::detail::verify_by_kind_disjoint<jrt::FractionOrInt>());
+static_assert(base::detail::verify_by_kind_disjoint<jrt::MultiKind>());
 
 TEST(ReflectTest, FixedStrAndFieldEnumeration) {
     constexpr base::FixedStr s("hello");
@@ -625,7 +774,8 @@ TEST(ReflectTest, TwoTranslationUnitLinkage) {
     ASSERT_TRUE(dom_back.has_value());
     EXPECT_EQ(*dom_back, orig);
 
-    auto dom_back_tu2 = reflect_link_test::tu2_decode_shared_dom(base::to_json_dom(orig));
+    const base::Json dom_tu1 = base::to_json_dom(orig);
+    auto dom_back_tu2 = reflect_link_test::tu2_decode_shared_dom(dom_tu1);
     ASSERT_TRUE(dom_back_tu2.has_value());
     EXPECT_EQ(*dom_back_tu2, orig);
 }
@@ -732,7 +882,7 @@ TEST(JsonReflectTest, EmptyRecursiveAndNonAggregateStructs) {
     EXPECT_EQ(*priv_dom, *priv_def);
 }
 
-TEST(JsonReflectTest, CamelCaseKeyOverrideDefaultSkipAndEmitNull) {
+TEST(JsonReflectTest, CamelCaseKeyOverrideDefaultSkipEmitNullAndWriteOnlySpan) {
     jrt::CamelAndMods v;
     v.line_order = 3;
     v.default_ = true;
@@ -747,7 +897,6 @@ TEST(JsonReflectTest, CamelCaseKeyOverrideDefaultSkipAndEmitNull) {
     const base::Json dom = base::to_json_dom(v);
     EXPECT_EQ(base::dump_json(dom).view(), wire.view());
 
-    // Decode omitting withDefault, optOmit, optNull -> with_default stays 42, optionals empty, skipped_cache stays 99.
     auto back = base::from_json<jrt::CamelAndMods>("{\"lineOrder\":5,\"default\":false,\"class\":\"a\",\"wireName\":9}");
     ASSERT_TRUE(back.has_value()) << back.error().detail.c_str() << " " << back.error().path.c_str();
     EXPECT_EQ(back->line_order, 5);
@@ -759,24 +908,23 @@ TEST(JsonReflectTest, CamelCaseKeyOverrideDefaultSkipAndEmitNull) {
     EXPECT_FALSE(back->opt_null.has_value());
     EXPECT_EQ(back->skipped_cache, 99);
 
-    // Passing skipped_cache on the wire must be rejected as UnknownKey.
     auto bad_skip =
         base::from_json<jrt::CamelAndMods>("{\"lineOrder\":5,\"default\":false,\"class\":\"a\",\"wireName\":9,\"skippedCache\":1}");
     ASSERT_FALSE(bad_skip.has_value());
     EXPECT_EQ(bad_skip.error().code, base::JsonErrorCode::UnknownKey);
     EXPECT_EQ(bad_skip.error().path.view(), "skippedCache");
 
-    // Malformed present optional must error (not reset!).
     auto bad_opt =
         base::from_json<jrt::CamelAndMods>("{\"lineOrder\":5,\"default\":false,\"class\":\"a\",\"wireName\":9,\"optOmit\":\"nope\"}");
     ASSERT_FALSE(bad_opt.has_value());
     EXPECT_EQ(bad_opt.error().code, base::JsonErrorCode::ExpectedInt);
     EXPECT_EQ(bad_opt.error().path.view(), "optOmit");
 
-    // Write-only StrView field.
-    jrt::WriteOnlyViewDoc wo{"hello", 42};
-    EXPECT_EQ(base::to_json(wo).view(), "{\"key\":\"hello\",\"val\":42}");
-    EXPECT_EQ(base::dump_json(base::to_json_dom(wo)).view(), "{\"key\":\"hello\",\"val\":42}");
+    // Write-only StrView and Span<const i32> fields.
+    const base::i32 raw_nums[3] = {10, 20, 30};
+    jrt::WriteOnlyViewDoc wo{"hello", base::Span<const base::i32>(raw_nums, 3), 42};
+    EXPECT_EQ(base::to_json(wo).view(), "{\"key\":\"hello\",\"vals\":[10,20,30],\"tail\":42}");
+    EXPECT_EQ(base::dump_json(base::to_json_dom(wo)).view(), "{\"key\":\"hello\",\"vals\":[10,20,30],\"tail\":42}");
 }
 
 TEST(JsonReflectTest, PoliciesMissingUnknownIgnoreDuplicateSortedEmitNullConstTag) {
@@ -802,7 +950,7 @@ TEST(JsonReflectTest, PoliciesMissingUnknownIgnoreDuplicateSortedEmitNullConstTa
     EXPECT_EQ(ig_bad.error().path.view(), "other");
     EXPECT_EQ(ig_bad.error().offset, 12u);
 
-    // duplicate = Error (default) vs LastWins.
+    // duplicate = Error (default) vs LastWins (including fresh nested struct replacement + LastWins KV map).
     const base::StrView dup_input = "{\"x\":1,\"x\":2,\"y\":3}";
     auto dup_err = base::from_json<jrt::Point>(dup_input);
     ASSERT_FALSE(dup_err.has_value());
@@ -810,16 +958,28 @@ TEST(JsonReflectTest, PoliciesMissingUnknownIgnoreDuplicateSortedEmitNullConstTa
     EXPECT_EQ(dup_err.error().path.view(), "x");
     EXPECT_EQ(dup_err.error().offset, 8u);
 
-    auto dup_ok = base::from_json<jrt::PolicyDupLastWins>("{\"x\":1,\"list\":[1,2],\"x\":9,\"list\":[3]}");
+    auto dup_ok = base::from_json<jrt::PolicyDupLastWins>(
+        "{\"x\":1,\"list\":[1,2],\"nested\":{\"first\":10},\"nested\":{\"second\":20},\"x\":9,\"list\":[3],\"kv\":{\"a\":1,\"a\":2}}");
     ASSERT_TRUE(dup_ok.has_value());
     EXPECT_EQ(dup_ok->x, 9);
     ASSERT_EQ(dup_ok->list.size(), 1u);
     EXPECT_EQ(dup_ok->list[0], 3);
+    // Fresh local tmp ensures second nested object replaces (does not merge) first!
+    EXPECT_FALSE(dup_ok->nested.first.has_value());
+    ASSERT_TRUE(dup_ok->nested.second.has_value());
+    EXPECT_EQ(*dup_ok->nested.second, 20);
+    ASSERT_EQ(dup_ok->kv.size(), 1u);
+    EXPECT_EQ(dup_ok->kv[0].first.view(), "a");
+    EXPECT_EQ(dup_ok->kv[0].second, 2);
 
-    // order = Sorted.
+    // order = Sorted, and JsonWriteOptions{.sort_keys = true} on unsorted struct.
     jrt::PolicySorted ps{1, 2, 3};
     EXPECT_EQ(base::to_json(ps).view(), "{\"alpha\":2,\"middle\":3,\"zebra\":1}");
     EXPECT_EQ(base::dump_json(base::to_json_dom(ps)).view(), "{\"alpha\":2,\"middle\":3,\"zebra\":1}");
+
+    jrt::PolicyUnsorted pu{1, 2, 3};
+    EXPECT_EQ(base::to_json(pu).view(), "{\"zebra\":1,\"alpha\":2,\"middle\":3}");
+    EXPECT_EQ(base::to_json(pu, {.sort_keys = true}).view(), "{\"alpha\":2,\"middle\":3,\"zebra\":1}");
 
     // emit_null_optionals = true.
     jrt::PolicyEmitNullAll en{};
@@ -852,7 +1012,7 @@ TEST(JsonReflectTest, PoliciesMissingUnknownIgnoreDuplicateSortedEmitNullConstTa
     EXPECT_EQ(ev_wrong_dom.error().path.view(), "type");
 }
 
-TEST(JsonReflectTest, JsonNullableThreeStates) {
+TEST(JsonReflectTest, JsonNullableThreeStatesAndEncapsulation) {
     struct Patch {
         base::JsonNullable<base::i32> a{};
         base::JsonNullable<base::String> b{};
@@ -865,6 +1025,13 @@ TEST(JsonReflectTest, JsonNullableThreeStates) {
     p.b = base::JsonNullable<base::String>::null();
     p.c = base::JsonNullable<base::i32>::of(42);
 
+    EXPECT_EQ(p.a.state(), base::JsonNullable<base::i32>::State::Absent);
+    EXPECT_EQ(p.a.try_value(), nullptr);
+    EXPECT_EQ(p.b.state(), base::JsonNullable<base::String>::State::Null);
+    EXPECT_EQ(p.b.try_value(), nullptr);
+    ASSERT_NE(p.c.try_value(), nullptr);
+    EXPECT_EQ(*p.c.try_value(), 42);
+
     const base::String wire = base::to_json(p);
     EXPECT_EQ(wire.view(), "{\"b\":null,\"c\":42}");
     EXPECT_EQ(base::dump_json(base::to_json_dom(p)).view(), wire.view());
@@ -874,8 +1041,17 @@ TEST(JsonReflectTest, JsonNullableThreeStates) {
     EXPECT_TRUE(back->a.is_absent());
     EXPECT_TRUE(back->b.is_null());
     EXPECT_TRUE(back->c.has_value());
-    EXPECT_EQ(*back->c.value, 42);
+    EXPECT_EQ(back->c.value(), 42);
     EXPECT_EQ(*back, p);
+
+    back->c.set_null();
+    EXPECT_TRUE(back->c.is_null());
+    EXPECT_EQ(back->c.try_value(), nullptr);
+    back->c.emplace(99);
+    EXPECT_TRUE(back->c.has_value());
+    EXPECT_EQ(back->c.value(), 99);
+    back->c.reset();
+    EXPECT_TRUE(back->c.is_absent());
 
     auto back_dom = base::from_json_dom<Patch>(base::to_json_dom(p));
     ASSERT_TRUE(back_dom.has_value());
@@ -888,7 +1064,6 @@ TEST(JsonReflectTest, JsonNullableThreeStates) {
 }
 
 TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
-    // Reject 1.0 and 1e2 for integers (both text and DOM).
     auto f_text = base::from_json<base::i32>("1.0");
     ASSERT_FALSE(f_text.has_value());
     EXPECT_EQ(f_text.error().code, base::JsonErrorCode::ExpectedInt);
@@ -901,8 +1076,6 @@ TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
     ASSERT_FALSE(f_dom.has_value());
     EXPECT_EQ(f_dom.error().code, base::JsonErrorCode::ExpectedInt);
 
-    // Range checks on i8, u8, i32, u32, u64.
-    EXPECT_FALSE(base::from_json<base::u8>("256").has_value());
     EXPECT_EQ(base::from_json<base::u8>("256").error().code, base::JsonErrorCode::NumberOutOfRange);
     EXPECT_EQ(base::from_json<base::u8>("-1").error().code, base::JsonErrorCode::NumberOutOfRange);
     EXPECT_EQ(base::from_json<base::i8>("128").error().code, base::JsonErrorCode::NumberOutOfRange);
@@ -915,7 +1088,6 @@ TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
     EXPECT_EQ(base::from_json_dom<base::u8>(base::Json(-1)).error().code, base::JsonErrorCode::NumberOutOfRange);
     EXPECT_EQ(base::from_json_dom<base::i32>(base::Json(base::i64{2147483648LL})).error().code, base::JsonErrorCode::NumberOutOfRange);
 
-    // Exact nested error path "items[2].count" + exact byte offset!
     const base::StrView nested_json = "{\"items\":[{\"count\":1},{\"count\":2},{\"count\":1.5}]}";
     const base::usize expected_offset = nested_json.find("1.5");
     auto bad_nested = base::from_json<jrt::OuterItems>(nested_json);
@@ -929,7 +1101,6 @@ TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
     EXPECT_EQ(bad_nested_dom.error().code, base::JsonErrorCode::ExpectedInt);
     EXPECT_EQ(bad_nested_dom.error().path.view(), "items[2].count");
 
-    // Fixed Array exact length checks.
     auto arr_ok = base::from_json<base::Array<base::i32, 3>>("[1,2,3]");
     ASSERT_TRUE(arr_ok.has_value());
     EXPECT_EQ((*arr_ok)[2], 3);
@@ -948,10 +1119,10 @@ TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
     EXPECT_EQ(arr_dom_short.error().code, base::JsonErrorCode::ConstraintViolated);
 }
 
-TEST(JsonReflectTest, EnumStringAndInteger) {
-    jrt::EnumHolder h{jrt::Color::Blue, jrt::NoteDur::Eighth};
+TEST(JsonReflectTest, EnumStringSignedAndUnsignedU64Max) {
+    jrt::EnumHolder h{jrt::Color::Blue, jrt::NoteDur::Eighth, jrt::BigMask::AllBits};
     const base::String wire = base::to_json(h);
-    EXPECT_EQ(wire.view(), "{\"color\":\"blue\",\"dur\":8}");
+    EXPECT_EQ(wire.view(), "{\"color\":\"blue\",\"dur\":8,\"mask\":18446744073709551615}");
     EXPECT_EQ(base::dump_json(base::to_json_dom(h)).view(), wire.view());
 
     auto back = base::from_json<jrt::EnumHolder>(wire.view());
@@ -962,23 +1133,28 @@ TEST(JsonReflectTest, EnumStringAndInteger) {
     ASSERT_TRUE(back_dom.has_value());
     EXPECT_EQ(*back_dom, h);
 
-    auto bad_str = base::from_json<jrt::EnumHolder>("{\"color\":\"purple\",\"dur\":4}");
+    auto bad_str = base::from_json<jrt::EnumHolder>("{\"color\":\"purple\",\"dur\":4,\"mask\":0}");
     ASSERT_FALSE(bad_str.has_value());
     EXPECT_EQ(bad_str.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_str.error().path.view(), "color");
 
-    auto bad_int = base::from_json<jrt::EnumHolder>("{\"color\":\"red\",\"dur\":3}");
+    auto bad_int = base::from_json<jrt::EnumHolder>("{\"color\":\"red\",\"dur\":3,\"mask\":0}");
     ASSERT_FALSE(bad_int.has_value());
     EXPECT_EQ(bad_int.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_int.error().path.view(), "dur");
 
-    auto bad_dom_int = base::from_json_dom<jrt::EnumHolder>(*base::parse_json("{\"color\":\"red\",\"dur\":4.0}"));
+    auto bad_u64 = base::from_json<jrt::EnumHolder>("{\"color\":\"red\",\"dur\":4,\"mask\":-1}");
+    ASSERT_FALSE(bad_u64.has_value());
+    EXPECT_EQ(bad_u64.error().code, base::JsonErrorCode::NumberOutOfRange);
+    EXPECT_EQ(bad_u64.error().path.view(), "mask");
+
+    auto bad_dom_int = base::from_json_dom<jrt::EnumHolder>(*base::parse_json("{\"color\":\"red\",\"dur\":4.0,\"mask\":0}"));
     ASSERT_FALSE(bad_dom_int.has_value());
     EXPECT_EQ(bad_dom_int.error().code, base::JsonErrorCode::ExpectedInt);
     EXPECT_EQ(bad_dom_int.error().path.view(), "dur");
 }
 
-TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
+TEST(JsonReflectTest, TaggedVariantsDefaultsAndDuplicateTagPolicy) {
     // Auto-injected tag (no const_tag on Cat/Dog).
     jrt::Pet cat = jrt::Cat{base::String("Mimi")};
     const base::String cat_wire = base::to_json(cat);
@@ -994,6 +1170,41 @@ TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
     ASSERT_TRUE(dog_dom.has_value());
     EXPECT_EQ(dog_dom->index(), 1u);
     EXPECT_EQ(std::get<jrt::Dog>(*dog_dom).age, 6);
+
+    // Duplicate tag with default Error policy fails with DuplicateKey at second tag offset.
+    const base::StrView dup_tag_json = "{\"kind\":\"cat\",\"kind\":\"dog\",\"age\":5}";
+    auto dup_tag_err = base::from_json<jrt::Pet>(dup_tag_json);
+    ASSERT_FALSE(dup_tag_err.has_value());
+    EXPECT_EQ(dup_tag_err.error().code, base::JsonErrorCode::DuplicateKey);
+    EXPECT_EQ(dup_tag_err.error().path.view(), "kind");
+    EXPECT_EQ(dup_tag_err.error().offset, dup_tag_json.rfind("\"kind\"") + 1);
+
+    // Duplicate tag with LastWins policy selects the last tag (plain struct alts + const_tag alts).
+    auto lw_pet = base::from_json<jrt::LastWinsPet>(dup_tag_json);
+    ASSERT_TRUE(lw_pet.has_value()) << lw_pet.error().detail.c_str() << " " << lw_pet.error().path.c_str();
+    EXPECT_EQ(lw_pet->index(), 1u);
+    EXPECT_EQ(std::get<jrt::LastWinsDog>(*lw_pet).age, 5);
+
+    auto lw_score = base::from_json<jrt::LastWinsScoreEvent>("{\"type\":\"note\",\"type\":\"rest\",\"duration\":8}");
+    ASSERT_TRUE(lw_score.has_value()) << lw_score.error().detail.c_str();
+    EXPECT_EQ(lw_score->index(), 1u);
+    EXPECT_EQ(std::get<jrt::LastWinsRestEvent>(*lw_score).duration, 8);
+
+    // Duplicate tag in DOM (unsorted JsonObject with two "kind" entries).
+    base::JsonObject dup_dom_obj;
+    dup_dom_obj.push_back(base::String("kind"), base::Json("cat"));
+    dup_dom_obj.push_back(base::String("kind"), base::Json("dog"));
+    dup_dom_obj.push_back(base::String("age"), base::Json(4));
+    base::Json dup_dom(base::move(dup_dom_obj));
+
+    auto dup_dom_err = base::from_json_dom<jrt::Pet>(dup_dom);
+    ASSERT_FALSE(dup_dom_err.has_value());
+    EXPECT_EQ(dup_dom_err.error().code, base::JsonErrorCode::DuplicateKey);
+
+    auto dup_dom_lw = base::from_json_dom<jrt::LastWinsPet>(dup_dom);
+    ASSERT_TRUE(dup_dom_lw.has_value());
+    EXPECT_EQ(dup_dom_lw->index(), 1u);
+    EXPECT_EQ(std::get<jrt::LastWinsDog>(*dup_dom_lw).age, 4);
 
     // Const-tag alternatives (no duplicate "type" key).
     jrt::ScoreEvent note = jrt::NoteEvent{64};
@@ -1015,7 +1226,6 @@ TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
     ASSERT_TRUE(env_back.has_value());
     EXPECT_EQ(*env_back, env);
 
-    // Explicit null tag also routes to untagged_index (PlainOp).
     auto env_null_tag = base::from_json<jrt::OpEnvelope>("{\"ops\":[{\"type\":null,\"count\":9}]}");
     ASSERT_TRUE(env_null_tag.has_value());
     ASSERT_EQ(env_null_tag->ops.size(), 1u);
@@ -1026,7 +1236,7 @@ TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
     ASSERT_TRUE(env_null_dom.has_value());
     EXPECT_EQ(std::get<jrt::PlainOp>(env_null_dom->ops[0]).count, 9);
 
-    // Inner error inside tagged variant must report outer byte offset + full path!
+    // Inner error inside tagged variant must report outer byte offset + full path.
     const base::StrView bad_env_wire = "{\"ops\":[{\"type\":\"special\",\"code\":\"ok\"},{\"count\":\"bad\"}]}";
     const base::usize bad_offset = bad_env_wire.find("\"bad\"");
     auto bad_env = base::from_json<jrt::OpEnvelope>(bad_env_wire);
@@ -1035,13 +1245,12 @@ TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
     EXPECT_EQ(bad_env.error().path.view(), "ops[1].count");
     EXPECT_EQ(bad_env.error().offset, bad_offset);
 
-    // Unknown tag fails cleanly.
     auto bad_tag = base::from_json<jrt::Pet>("{\"kind\":\"bird\",\"name\":\"Tweety\"}");
     ASSERT_FALSE(bad_tag.has_value());
     EXPECT_EQ(bad_tag.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_tag.error().path.view(), "kind");
 
-    // 3-arg json_tag with non-empty default tag: absent, null, or "a" all decode to DefaultAltA; to_json emits "type":"a".
+    // 3-arg json_tag with non-empty default tag.
     auto def_absent = base::from_json<jrt::DefaultTaggedUnion>("{\"name\":\"x\"}");
     ASSERT_TRUE(def_absent.has_value());
     EXPECT_EQ(def_absent->index(), 0u);
@@ -1065,7 +1274,6 @@ TEST(JsonReflectTest, TaggedVariantsAndUntaggedDefaultWithOuterOffset) {
 }
 
 TEST(JsonReflectTest, UntaggedByKindVariantsTextAndDom) {
-    // variant<String, i32>
     jrt::StrOrInt s_val = base::String("hello");
     jrt::StrOrInt i_val = base::i32{42};
     EXPECT_EQ(base::to_json(s_val).view(), "\"hello\"");
@@ -1081,41 +1289,48 @@ TEST(JsonReflectTest, UntaggedByKindVariantsTextAndDom) {
     EXPECT_EQ(i_back->index(), 1u);
     EXPECT_EQ(std::get<base::i32>(*i_back), 42);
 
+    // Non-integer JSON number into variant<String, i32> fails with ExpectedInt.
+    auto frac_err = base::from_json<jrt::StrOrInt>("1.5");
+    ASSERT_FALSE(frac_err.has_value());
+    EXPECT_EQ(frac_err.error().code, base::JsonErrorCode::ExpectedInt);
+
     auto bad_kind = base::from_json<jrt::StrOrInt>("true");
     ASSERT_FALSE(bad_kind.has_value());
     EXPECT_EQ(bad_kind.error().code, base::JsonErrorCode::ConstraintViolated);
 
-    // MultiKind: bool / i32 / f64 / String / Vec<i32> / Point.
-    const base::Json d_int = base::to_json_dom(jrt::MultiKind{base::i32{7}});
-    EXPECT_TRUE(d_int.is_int());
-    auto d_int_back = base::from_json_dom<jrt::MultiKind>(d_int);
-    ASSERT_TRUE(d_int_back.has_value());
-    EXPECT_EQ(d_int_back->index(), 1u);
-    EXPECT_EQ(std::get<base::i32>(*d_int_back), 7);
+    // Custom JsonCodec with public JsonKindMask::String inside by_kind variant.
+    auto frac_ok = base::from_json<jrt::FractionOrInt>("\"3/4\"");
+    ASSERT_TRUE(frac_ok.has_value());
+    EXPECT_EQ(frac_ok->index(), 0u);
+    EXPECT_EQ(std::get<jrt::Fraction>(*frac_ok), (jrt::Fraction{3, 4}));
+    auto frac_num = base::from_json<jrt::FractionOrInt>("7");
+    ASSERT_TRUE(frac_num.has_value());
+    EXPECT_EQ(frac_num->index(), 1u);
+    EXPECT_EQ(std::get<base::i32>(*frac_num), 7);
 
-    // f64(2.0) preserves JsonKind::Double in DOM and decodes back to f64!
+    // MultiKind: bool / f64 / String / Vec<i32> / Point.
     const base::Json d_dbl = base::to_json_dom(jrt::MultiKind{base::f64{2.0}});
     EXPECT_TRUE(d_dbl.is_double());
     auto d_dbl_back = base::from_json_dom<jrt::MultiKind>(d_dbl);
     ASSERT_TRUE(d_dbl_back.has_value());
-    EXPECT_EQ(d_dbl_back->index(), 2u);
+    EXPECT_EQ(d_dbl_back->index(), 1u);
     EXPECT_DOUBLE_EQ(std::get<base::f64>(*d_dbl_back), 2.0);
 
     auto t_dbl = base::from_json<jrt::MultiKind>("2.5");
     ASSERT_TRUE(t_dbl.has_value());
-    EXPECT_EQ(t_dbl->index(), 2u);
+    EXPECT_EQ(t_dbl->index(), 1u);
     EXPECT_DOUBLE_EQ(std::get<base::f64>(*t_dbl), 2.5);
 
     auto t_arr = base::from_json<jrt::MultiKind>("[1,2]");
     ASSERT_TRUE(t_arr.has_value());
-    EXPECT_EQ(t_arr->index(), 4u);
+    EXPECT_EQ(t_arr->index(), 3u);
 
     auto t_obj = base::from_json<jrt::MultiKind>("{\"x\":3,\"y\":4}");
     ASSERT_TRUE(t_obj.has_value());
-    EXPECT_EQ(t_obj->index(), 5u);
+    EXPECT_EQ(t_obj->index(), 4u);
     EXPECT_EQ(std::get<jrt::Point>(*t_obj), (jrt::Point{3, 4}));
 
-    // variant<String, f64> (no int alt): integer token 42 decodes into f64 on both text and DOM.
+    // variant<String, f64>: integer token 42 decodes into f64 on both text and DOM.
     auto sd_text = base::from_json<jrt::StrOrDouble>("42");
     ASSERT_TRUE(sd_text.has_value());
     EXPECT_EQ(sd_text->index(), 1u);
@@ -1127,20 +1342,45 @@ TEST(JsonReflectTest, UntaggedByKindVariantsTextAndDom) {
     EXPECT_DOUBLE_EQ(std::get<base::f64>(*sd_dom), 42.0);
 }
 
-TEST(JsonReflectTest, KvMapModifierAndCustomCodec) {
+TEST(JsonReflectTest, KvMapOptionalNullableDuplicatesAndCodecFallbacks) {
     jrt::KvMapHolder kv;
     kv.base_map.push_back({base::String("second"), 2});
     kv.base_map.push_back({base::String("first"), 1});
     kv.std_map.push_back({"b", 20});
     kv.std_map.push_back({"a", 10});
+    kv.opt_std_map.emplace(std::vector<std::pair<std::string, base::i32>>{{"z", 9}, {"a", 1}});
+    base::Vec<base::Pair<base::String, base::i32>> nvec;
+    nvec.push_back({base::String("k"), 5});
+    kv.nullable_base_map.emplace(base::move(nvec));
 
     const base::String wire = base::to_json(kv);
-    EXPECT_EQ(wire.view(), "{\"base_map\":{\"second\":2,\"first\":1},\"std_map\":{\"b\":20,\"a\":10}}");
+    EXPECT_EQ(wire.view(), "{\"base_map\":{\"second\":2,\"first\":1},\"std_map\":{\"b\":20,\"a\":10},"
+                           "\"opt_std_map\":{\"z\":9,\"a\":1},\"nullable_base_map\":{\"k\":5}}");
     EXPECT_EQ(base::dump_json(base::to_json_dom(kv)).view(), wire.view());
 
     auto back = base::from_json<jrt::KvMapHolder>(wire.view());
     ASSERT_TRUE(back.has_value());
     EXPECT_EQ(*back, kv);
+
+    auto back_dom = base::from_json_dom<jrt::KvMapHolder>(base::to_json_dom(kv));
+    ASSERT_TRUE(back_dom.has_value());
+    EXPECT_EQ(*back_dom, kv);
+
+    // Optional & JsonNullable KV maps absent / null.
+    auto kv_absent_null = base::from_json<jrt::KvMapHolder>("{\"base_map\":{},\"std_map\":{},\"nullable_base_map\":null}");
+    ASSERT_TRUE(kv_absent_null.has_value());
+    EXPECT_FALSE(kv_absent_null->opt_std_map.has_value());
+    EXPECT_TRUE(kv_absent_null->nullable_base_map.is_null());
+    EXPECT_EQ(base::to_json(*kv_absent_null).view(), "{\"base_map\":{},\"std_map\":{},\"nullable_base_map\":null}");
+    EXPECT_EQ(base::dump_json(base::to_json_dom(*kv_absent_null)).view(), "{\"base_map\":{},\"std_map\":{},\"nullable_base_map\":null}");
+
+    // Duplicate key in KV map rejected with DuplicateKey + exact key byte offset!
+    const base::StrView dup_kv_json = "{\"base_map\":{\"dup\":1,\"dup\":2},\"std_map\":{}}";
+    auto dup_kv = base::from_json<jrt::KvMapHolder>(dup_kv_json);
+    ASSERT_FALSE(dup_kv.has_value());
+    EXPECT_EQ(dup_kv.error().code, base::JsonErrorCode::DuplicateKey);
+    EXPECT_EQ(dup_kv.error().path.view(), "base_map.dup");
+    EXPECT_EQ(dup_kv.error().offset, dup_kv_json.rfind("\"dup\"") + 1);
 
     auto bad_kv = base::from_json<jrt::KvMapHolder>("{\"base_map\":{\"ok\":1,\"bad\":\"nope\"},\"std_map\":{}}");
     ASSERT_FALSE(bad_kv.has_value());
@@ -1164,14 +1404,26 @@ TEST(JsonReflectTest, KvMapModifierAndCustomCodec) {
     ASSERT_FALSE(meter_bad.has_value());
     EXPECT_EQ(meter_bad.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(meter_bad.error().path.view(), "signature");
+
+    // Symmetric decode-only JsonCodec fallbacks (read-only text AND read-only DOM, without write!).
+    const base::StrView dec_only_json = "{\"from_text\":7,\"from_dom\":5}";
+    auto dec_text = base::from_json<jrt::DecodeOnlyEnvelope>(dec_only_json);
+    ASSERT_TRUE(dec_text.has_value());
+    EXPECT_EQ(dec_text->from_text.v, 70);
+    EXPECT_EQ(dec_text->from_dom.v, 105);
+
+    auto dec_dom = base::from_json_dom<jrt::DecodeOnlyEnvelope>(*base::parse_json(dec_only_json));
+    ASSERT_TRUE(dec_dom.has_value());
+    EXPECT_EQ(dec_dom->from_text.v, 70);
+    EXPECT_EQ(dec_dom->from_dom.v, 105);
 }
 
-TEST(JsonReflectTest, ConstraintsAndValidateHook) {
+TEST(JsonReflectTest, ConstraintsBoundsHeapCheckAndValidateHook) {
     // "caf\xC3\xA9" = 5 UTF-8 bytes, 4 Unicode codepoints (passes max_chars(4)).
     // "\xF0\x9F\x8E\xB5\xF0\x9F\x8E\xB6" = 8 UTF-8 bytes, 2 codepoints (passes max_chars(2)).
     const base::StrView valid_json = "{\"min_val\":2,\"max_val\":10,\"level\":10,\"gain\":-12.5,"
                                      "\"title\":\"caf\xC3\xA9\",\"tags\":[1],\"code\":\"EN-42\",\"even_num\":8,"
-                                     "\"opt_percent\":100,\"opt_note\":\"\xF0\x9F\x8E\xB5\xF0\x9F\x8E\xB6\"}";
+                                     "\"opt_percent\":100,\"opt_note\":\"\xF0\x9F\x8E\xB5\xF0\x9F\x8E\xB6\",\"nullable_rank\":5}";
 
     auto ok = base::from_json<jrt::ConstrainedConfig>(valid_json);
     ASSERT_TRUE(ok.has_value()) << ok.error().detail.c_str() << " at " << ok.error().path.c_str();
@@ -1188,33 +1440,36 @@ TEST(JsonReflectTest, ConstraintsAndValidateHook) {
         "\"title\":\"ok\",\"tags\":[9],\"code\":\"EN-0\",\"even_num\":0,\"opt_percent\":null,\"nullable_rank\":null}";
     EXPECT_TRUE(base::from_json<jrt::ConstrainedConfig>(null_opts).has_value());
 
-    // JsonNullable engaged out of range fails constraint.
+    // JsonNullable engaged out of range fails constraint with actual bounds in detail.
     auto bad_nullable = base::from_json<jrt::ConstrainedConfig>("{\"min_val\":1,\"max_val\":2,\"level\":5,\"gain\":0,\"title\":\"ok\","
                                                                 "\"tags\":[1],\"code\":\"EN-1\",\"even_num\":2,\"nullable_rank\":9}");
     ASSERT_FALSE(bad_nullable.has_value());
     EXPECT_EQ(bad_nullable.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_nullable.error().path.view(), "nullable_rank");
+    EXPECT_EQ(bad_nullable.error().detail.view(), "expected 1..5");
 
-    // json_range failure (unsigned).
+    // json_range failure includes actual bounds.
     auto bad_level = base::from_json<jrt::ConstrainedConfig>(
         "{\"min_val\":1,\"max_val\":2,\"level\":11,\"gain\":0,\"title\":\"ok\",\"tags\":[1],\"code\":\"EN-1\",\"even_num\":2}");
     ASSERT_FALSE(bad_level.has_value());
     EXPECT_EQ(bad_level.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_level.error().path.view(), "level");
+    EXPECT_EQ(bad_level.error().detail.view(), "expected 1..10");
 
-    // json_range failure (optional engaged out of range).
     auto bad_opt_pct = base::from_json<jrt::ConstrainedConfig>("{\"min_val\":1,\"max_val\":2,\"level\":5,\"gain\":0,\"title\":\"ok\","
                                                                "\"tags\":[1],\"code\":\"EN-1\",\"even_num\":2,\"opt_percent\":101}");
     ASSERT_FALSE(bad_opt_pct.has_value());
     EXPECT_EQ(bad_opt_pct.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_opt_pct.error().path.view(), "opt_percent");
+    EXPECT_EQ(bad_opt_pct.error().detail.view(), "expected 0..100");
 
-    // json_max_chars UTF-8 codepoint failure (5 codepoints > 4).
+    // json_max_chars UTF-8 codepoint failure includes actual limit.
     auto bad_chars = base::from_json<jrt::ConstrainedConfig>(
         "{\"min_val\":1,\"max_val\":2,\"level\":5,\"gain\":0,\"title\":\"caf\xC3\xA9!\",\"tags\":[1],\"code\":\"EN-1\",\"even_num\":2}");
     ASSERT_FALSE(bad_chars.has_value());
     EXPECT_EQ(bad_chars.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_chars.error().path.view(), "title");
+    EXPECT_EQ(bad_chars.error().detail.view(), "expected at most 4 Unicode characters");
 
     // json_non_empty failure on sequence.
     auto bad_empty = base::from_json<jrt::ConstrainedConfig>(
@@ -1223,13 +1478,13 @@ TEST(JsonReflectTest, ConstraintsAndValidateHook) {
     EXPECT_EQ(bad_empty.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_empty.error().path.view(), "tags");
 
-    // json_check StrView-returning lambda (verifies custom error detail).
+    // json_check returning a heap-allocated temporary base::String (no dangling StrView!).
     auto bad_code = base::from_json<jrt::ConstrainedConfig>(
         "{\"min_val\":1,\"max_val\":2,\"level\":5,\"gain\":0,\"title\":\"ok\",\"tags\":[1],\"code\":\"XX-1\",\"even_num\":2}");
     ASSERT_FALSE(bad_code.has_value());
     EXPECT_EQ(bad_code.error().code, base::JsonErrorCode::ConstraintViolated);
     EXPECT_EQ(bad_code.error().path.view(), "code");
-    EXPECT_EQ(bad_code.error().detail.view(), "code must start with EN-");
+    EXPECT_EQ(bad_code.error().detail.view(), "code 'XX-1' must start with EN- prefix (heap-allocated diagnostic)");
 
     // json_check bool-returning lambda.
     auto bad_even = base::from_json<jrt::ConstrainedConfig>(

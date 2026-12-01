@@ -293,24 +293,16 @@ public:
     }
 
     template <class... Args>
-#if defined(__cpp_exceptions)
         requires(is_constructible_v<T, Args...> && (is_nothrow_constructible_v<T, Args...> || is_nothrow_move_constructible_v<T>) )
-#else
-        requires(is_constructible_v<T, Args...>)
-#endif
     constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
         if constexpr (is_nothrow_constructible_v<T, Args...>) {
             destroy_active();
             construct_val(base::forward<Args>(args)...);
             has_val_ = true;
-        } else if constexpr (is_nothrow_move_constructible_v<T>) {
+        } else {
             T tmp(base::forward<Args>(args)...);
             destroy_active();
             construct_val(base::move(tmp));
-            has_val_ = true;
-        } else {
-            destroy_active();
-            construct_val(base::forward<Args>(args)...);
             has_val_ = true;
         }
         return storage_.val_;
