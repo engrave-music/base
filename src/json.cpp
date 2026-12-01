@@ -411,8 +411,10 @@ constexpr Pow5Entry kPow5Table[667] = {
 };
 
 // Exact rounding-mode-independent Eisel-Lemire float conversion from (mantissa, exp10, has_minus).
+// Uses a single 64x64->128 multiply on the ~99% non-tie path and falls through inline to the exact
+// second multiply only when low bits near the rounding boundary could carry, keeping callers leaf-clean.
 // Returns false on ambiguous/subnormal/extreme cases so the caller falls back to std::from_chars.
-inline bool eisel_lemire_f64(u64 mantissa, i64 exp10, bool has_minus, f64 &out) noexcept {
+[[gnu::always_inline]] inline bool eisel_lemire_f64(u64 mantissa, i64 exp10, bool has_minus, f64 &out) noexcept {
     if (mantissa == 0) {
         out = has_minus ? -0.0 : 0.0;
         return true;
@@ -422,28 +424,35 @@ inline bool eisel_lemire_f64(u64 mantissa, i64 exp10, bool has_minus, f64 &out) 
         out = has_minus ? -d : d;
         return true;
     }
-    if (exp10 < kPow5MinQ || exp10 > 308) return false;
+    if (exp10 < kPow5MinQ || exp10 > 308) [[unlikely]]
+        return false;
 
     const i32 lz = __builtin_clzll(mantissa);
     const u64 wn = mantissa << lz;
     const Pow5Entry pe = kPow5Table[static_cast<usize>(exp10 - kPow5MinQ)];
-    const u128 full = static_cast<u128>(wn) * pe.hi + ((static_cast<u128>(wn) * pe.lo) >> 64);
-    const u32 upperbit = static_cast<u32>(full >> 127);
+    u128 full = static_cast<u128>(wn) * pe.hi;
+    u64 u = static_cast<u64>(full >> 64);
+    if (((u + 2ULL) & 0x1FFULL) <= 2ULL) [[unlikely]] {
+        full += (static_cast<u128>(wn) * pe.lo) >> 64;
+        u = static_cast<u64>(full >> 64);
+        const u64 lo = static_cast<u64>(full);
+        const u32 ub = static_cast<u32>(u >> 63);
+        const u32 rs = 10u + ub;
+        const u64 half_u = u64{1} << (rs - 1u);
+        const u64 rem_u = u & ((u64{1} << rs) - 1u);
+        // Equivalent to 128-bit `rem <= half && rem + 2u > half` (ambiguous tie -> from_chars).
+        if ((rem_u == half_u && lo == 0ULL) || (rem_u == half_u - 1ULL && lo == ~0ULL)) [[unlikely]] {
+            return false;
+        }
+    }
+    const u32 upperbit = static_cast<u32>(u >> 63);
     const i32 e5 = static_cast<i32>((152170LL * exp10) >> 16);
     i32 ieee_exp = e5 + static_cast<i32>(exp10) + 1086 + static_cast<i32>(upperbit) - lz;
-    if (ieee_exp <= 0 || ieee_exp >= 2047) return false;
-
-    const u32 shift = 74u + upperbit;
-    const u128 half = u128{1} << (shift - 1u);
-    const u128 mask = (u128{1} << shift) - 1u;
-    const u128 rem = full & mask;
-    u64 m = static_cast<u64>(full >> shift);
-    if (rem > half) {
-        ++m;
-    } else if (rem + 2u > half) {
+    if (ieee_exp <= 0 || ieee_exp >= 2047) [[unlikely]]
         return false;
-    }
-    if (m == (u64{1} << 53)) {
+    const u32 rshift = 10u + upperbit;
+    u64 m = (u >> rshift) + ((u >> (rshift - 1u)) & 1ULL);
+    if (m == (u64{1} << 53)) [[unlikely]] {
         m >>= 1;
         ++ieee_exp;
         if (ieee_exp >= 2047) return false;
@@ -1605,6 +1614,850 @@ bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noex
     return false;
 }
 
+// --- Bounded interior-window parsing helpers ---
+
+namespace {
+
+struct ByteLut {
+    u8 t[256]{};
+
+    constexpr u8 operator[](u8 i) const noexcept { return t[i]; }
+};
+
+// Matches scan_number_fast's exact non-continuing-number boundary rule (',', ']', '}', or <= 0x20).
+constexpr ByteLut kNumFastDelim = []() consteval {
+    ByteLut lut{};
+    for (usize i = 0; i <= 0x20u; ++i) lut.t[i] = 1;
+    lut.t[static_cast<u8>(',')] = 1;
+    lut.t[static_cast<u8>(']')] = 1;
+    lut.t[static_cast<u8>('}')] = 1;
+    return lut;
+}();
+
+// Valid first byte immediately following ',' in an array (non-ws, not ']', not ',').
+constexpr ByteLut kValidAfterArrayComma = []() consteval {
+    ByteLut lut{};
+    for (usize i = 0x21u; i < 256u; ++i) lut.t[i] = 1;
+    lut.t[static_cast<u8>(',')] = 0;
+    lut.t[static_cast<u8>(']')] = 0;
+    return lut;
+}();
+
+constexpr u64 kPow10U64[16] = {
+    1ULL,
+    10ULL,
+    100ULL,
+    1000ULL,
+    10000ULL,
+    100000ULL,
+    1000000ULL,
+    10000000ULL,
+    100000000ULL,
+    1000000000ULL,
+    10000000000ULL,
+    100000000000ULL,
+    1000000000000ULL,
+    10000000000000ULL,
+    100000000000000ULL,
+    1000000000000000ULL,
+};
+
+inline u32 load_u32_unaligned(const char *p) noexcept {
+    u32 w = 0;
+    __builtin_memcpy(&w, p, 4);
+    return w;
+}
+
+// Inline bounded equality check over [a, a+len) and [b, b+len) without calling CRT memcmp for short wire keys.
+[[gnu::always_inline]] inline bool eq_bytes_fast(const char *a, const char *b, usize len) noexcept {
+    if (len <= 16) [[likely]] {
+        if (len >= 8) {
+            return (load_u64_unaligned(a) == load_u64_unaligned(b)) && (load_u64_unaligned(a + len - 8) == load_u64_unaligned(b + len - 8));
+        }
+        if (len >= 4) {
+            return (load_u32_unaligned(a) == load_u32_unaligned(b)) && (load_u32_unaligned(a + len - 4) == load_u32_unaligned(b + len - 4));
+        }
+        for (usize i = 0; i < len; ++i) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+    return __builtin_memcmp(a, b, len) == 0;
+}
+
+#if !defined(__SSE2__)
+// Converts ASCII '0'..'9' bytes to 0..9 via XOR 0x30.
+constexpr u64 swar_digit_xor(u64 w) noexcept { return w ^ 0x3030303030303030ULL; }
+
+// Zero iff all 8 bytes of d = swar_digit_xor(w) are 0..9; otherwise (ctzll(mask) >> 3) is the exact
+// index of the first non-digit. Carry-free through all leading digits (0x00..0x09 + 0x06 <= 0x0F).
+constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x0606060606060606ULL)) & 0xF0F0F0F0F0F0F0F0ULL; }
+
+// Parses the lowest n digits (1 <= n <= 8) of d = swar_digit_xor(w) where bytes [0..n-1] are in 0..9.
+[[gnu::always_inline]] inline u64 parse_n_digits_from_d(u64 d, u32 n) noexcept {
+    u64 val = d << ((8u - n) * 8u);
+    val = (val * 2561ULL) >> 8;
+    val = ((val & 0x00FF00FF00FF00FFULL) * 6553601ULL) >> 16;
+    return ((val & 0x0000FFFF0000FFFFULL) * 42949672960001ULL) >> 32;
+}
+#endif
+
+[[gnu::noinline]] void skip_ws_ptr_slow(const char *&cur, const char *end) noexcept {
+    const char *p = cur;
+    if (p >= end || !is_ws(*p)) return;
+    ++p;
+#if defined(__SSE2__)
+    if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
+        const __m128i v_sp = _mm_set1_epi8(' ');
+        const __m128i v_tb = _mm_set1_epi8('\t');
+        const __m128i v_nl = _mm_set1_epi8('\n');
+        const __m128i v_cr = _mm_set1_epi8('\r');
+        while (end - p >= 16) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+            const __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_nl)),
+                                            _mm_or_si128(_mm_cmpeq_epi8(v, v_tb), _mm_cmpeq_epi8(v, v_cr)));
+            const unsigned not_ws = static_cast<unsigned>(~_mm_movemask_epi8(ws)) & 0xFFFFu;
+            if (not_ws != 0) {
+                cur = p + static_cast<usize>(__builtin_ctz(not_ws));
+                return;
+            }
+            p += 16;
+        }
+    }
+#elif defined(__aarch64__)
+    if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
+        const uint8x16_t v_sp = vdupq_n_u8(' ');
+        const uint8x16_t v_tb = vdupq_n_u8('\t');
+        const uint8x16_t v_nl = vdupq_n_u8('\n');
+        const uint8x16_t v_cr = vdupq_n_u8('\r');
+        while (end - p >= 16) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const u8 *>(p));
+            const uint8x16_t ws = vorrq_u8(vorrq_u8(vceqq_u8(v, v_sp), vceqq_u8(v, v_nl)), vorrq_u8(vceqq_u8(v, v_tb), vceqq_u8(v, v_cr)));
+            if (vminvq_u8(ws) == 0) break;
+            p += 16;
+        }
+    }
+#endif
+    while (p < end) {
+        if (static_cast<u8>(*p) > 0x20u) break;
+        if (end - p >= 8 && load_u64_unaligned(p) == kRepeatSpace) {
+            p += 8;
+            continue;
+        }
+        if (!is_ws(*p)) break;
+        ++p;
+    }
+    cur = p;
+}
+
+inline void skip_ws_ptr(const char *&cur, const char *end) noexcept {
+    if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
+        skip_ws_ptr_slow(cur, end);
+    }
+}
+
+// Precondition: end - cur >= 17, *cur == '"', and detail::StringBufAccess::is_short(out).
+// Reads at most cur[1..16]; leaves cur and out untouched on fallback.
+[[gnu::always_inline]] inline bool try_parse_sso_string_interior(const char *&cur, String &out) noexcept {
+    const char *const content = cur + 1;
+    const u64 w0 = load_u64_unaligned(content);
+    const u64 s0 = swar_string_stop(w0);
+    if (s0 != 0) {
+        const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
+        if (content[len] == '"') [[likely]] {
+            detail::StringBufAccess::assign_sso_u64(out, w0, len);
+            cur = content + len + 1;
+            return true;
+        }
+        return false;
+    }
+    const u64 w1 = load_u64_unaligned(content + 8);
+    const u64 s1 = swar_string_stop(w1);
+    if (s1 != 0) {
+        const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
+        if (content[8 + len1] == '"') [[likely]] {
+            detail::StringBufAccess::assign_sso_u64x2(out, w0, w1, 8 + len1);
+            cur = content + 8 + len1 + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Precondition: end - cur >= 17 and *cur == '"'. Reads at most cur[1..16]; leaves cur and opt untouched on fallback.
+[[gnu::always_inline]] inline bool try_parse_opt_sso_string_interior(const char *&cur, Optional<String> &opt) noexcept {
+    const char *const content = cur + 1;
+    const u64 w0 = load_u64_unaligned(content);
+    const u64 s0 = swar_string_stop(w0);
+    if (s0 != 0) {
+        const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
+        if (content[len] == '"') [[likely]] {
+            String &s = opt.emplace();
+            detail::StringBufAccess::assign_sso_u64(s, w0, len);
+            cur = content + len + 1;
+            return true;
+        }
+        return false;
+    }
+    const u64 w1 = load_u64_unaligned(content + 8);
+    const u64 s1 = swar_string_stop(w1);
+    if (s1 != 0) {
+        const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
+        if (content[8 + len1] == '"') [[likely]] {
+            String &s = opt.emplace();
+            detail::StringBufAccess::assign_sso_u64x2(s, w0, w1, 8 + len1);
+            cur = content + 8 + len1 + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Precondition: end - cur >= 12 ('-' + 10 digits + 1 delimiter). Max byte read: cur[11].
+[[gnu::always_inline]] inline bool try_parse_i32_interior(const char *&cur, i32 &out) noexcept {
+    const char *q = cur;
+    const bool neg = (*q == '-');
+    q += neg;
+    const u8 d0 = static_cast<u8>(*q - '0');
+    if (d0 >= 10u) [[unlikely]]
+        return false;
+    u64 mag = d0;
+    ++q;
+    if (d0 == 0) {
+        if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+            return false;
+    } else {
+        u8 d = static_cast<u8>(*q - '0');
+        if (d < 10u) {
+            mag = mag * 10ULL + d;
+            ++q;
+            d = static_cast<u8>(*q - '0');
+            if (d < 10u) {
+                mag = mag * 10ULL + d;
+                ++q;
+                d = static_cast<u8>(*q - '0');
+                if (d < 10u) {
+                    mag = mag * 10ULL + d;
+                    ++q;
+                    const char *const lim = cur + neg + 10;
+                    while (q < lim) {
+                        d = static_cast<u8>(*q - '0');
+                        if (d >= 10u) break;
+                        mag = mag * 10ULL + d;
+                        ++q;
+                    }
+                }
+            }
+        }
+    }
+    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+        return false;
+    if (mag > (0x7FFFFFFFULL + static_cast<u64>(neg))) [[unlikely]]
+        return false;
+    cur = q;
+    const u32 umag = static_cast<u32>(mag);
+    out = static_cast<i32>((umag ^ (0u - static_cast<u32>(neg))) + static_cast<u32>(neg));
+    return true;
+}
+
+// Precondition: end - cur >= 11 (10 digits + 1 delimiter). Max byte read: cur[10].
+[[gnu::always_inline]] inline bool try_parse_u32_interior(const char *&cur, u32 &out) noexcept {
+    const char *q = cur;
+    const u8 d0 = static_cast<u8>(*q - '0');
+    if (d0 >= 10u) [[unlikely]]
+        return false;
+    u64 mag = d0;
+    ++q;
+    if (d0 == 0) {
+        if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+            return false;
+    } else {
+        u8 d = static_cast<u8>(*q - '0');
+        if (d < 10u) {
+            mag = mag * 10ULL + d;
+            ++q;
+            d = static_cast<u8>(*q - '0');
+            if (d < 10u) {
+                mag = mag * 10ULL + d;
+                ++q;
+                d = static_cast<u8>(*q - '0');
+                if (d < 10u) {
+                    mag = mag * 10ULL + d;
+                    ++q;
+                    const char *const lim = cur + 10;
+                    while (q < lim) {
+                        d = static_cast<u8>(*q - '0');
+                        if (d >= 10u) break;
+                        mag = mag * 10ULL + d;
+                        ++q;
+                    }
+                }
+            }
+        }
+    }
+    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+        return false;
+    if (mag > 0xFFFFFFFFULL) [[unlikely]]
+        return false;
+    cur = q;
+    out = static_cast<u32>(mag);
+    return true;
+}
+
+#if defined(__SSE2__)
+// Converts 8 decimal digits (bytes 0..7 in 0..9, right-aligned) in low 64 bits of v into u32 (0..99999999).
+[[gnu::always_inline]] inline u32 parse_8_digits_sse2(u64 d_aligned) noexcept {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i t16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(static_cast<long long>(d_aligned)), zero);
+    const __m128i p32 = _mm_madd_epi16(t16, _mm_set1_epi32(0x0001000A));
+    const __m128i q32 = _mm_madd_epi16(_mm_packs_epi32(p32, p32), _mm_set1_epi32(0x00010064));
+    const __m128i v32 = _mm_madd_epi16(_mm_packs_epi32(q32, q32), _mm_set1_epi32(0x00012710));
+    return static_cast<u32>(_mm_cvtsi128_si32(v32));
+}
+
+// Converts two 8-digit blocks simultaneously in SSE2: low 8 bytes of dvec (exact 8 digits) and
+// right-aligned hi_aligned (rem digits in 1..7), returning lo_val * 10^rem + hi_val.
+[[gnu::always_inline]] inline u64 parse_9_to_15_digits_sse2(__m128i dvec, u32 rem) noexcept {
+    const __m128i zero = _mm_setzero_si128();
+    const u64 hi = static_cast<u64>(_mm_cvtsi128_si64(_mm_srli_si128(dvec, 8))) << ((8u - rem) * 8u);
+    const __m128i lo16 = _mm_unpacklo_epi8(dvec, zero);
+    const __m128i hi16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(static_cast<long long>(hi)), zero);
+    const __m128i mul10 = _mm_set1_epi32(0x0001000A);
+    const __m128i all_p = _mm_packs_epi32(_mm_madd_epi16(lo16, mul10), _mm_madd_epi16(hi16, mul10));
+    const __m128i all_q = _mm_madd_epi16(all_p, _mm_set1_epi32(0x00010064));
+    const __m128i both = _mm_madd_epi16(_mm_packs_epi32(all_q, all_q), _mm_set1_epi32(0x00012710));
+    const u64 packed = static_cast<u64>(_mm_cvtsi128_si64(both));
+    const u64 lo_val = static_cast<u32>(packed);
+    const u64 hi_val = packed >> 32;
+    return lo_val * kPow10U64[rem] + hi_val;
+}
+#endif
+
+// Precondition: end - cur >= 21 (hoisted int64 interior window). Max byte read: cur[16] (cur[neg..neg+15] + delim).
+// Parses 1..15 digits in one 16-byte SSE2 digit-span scan + parallel SSE2 pmaddwd reduction (or 2x 8B SWAR fallback);
+// >=16 digits fall back cleanly to Slow::run for exact INT64_MIN/MAX overflow handling.
+[[gnu::always_inline]] inline bool try_parse_i64_interior(const char *&cur, i64 &out) noexcept {
+    const char *q = cur;
+    const bool neg = (*q == '-');
+    q += neg; // end - q >= 20
+#if defined(__SSE2__)
+    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[neg..neg+15]
+    // Unsigned (byte - '0') >= 10 <=> signed (byte + (128 - '0')) > -119.
+    const __m128i is_nondig =
+        _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
+    const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
+    if (non_dig == 0u) [[unlikely]]
+        return false;                                        // >= 16 digits -> fallback
+    const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
+    if (nd == 0u) [[unlikely]]
+        return false;
+    if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0') && nd > 1u) [[unlikely]]
+        return false;
+    const char *const stop = q + nd; // stop <= cur + neg + 15 <= cur + 16 < end
+    if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
+        return false;
+    const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
+    u64 mag;
+    if (nd <= 8u) {
+        const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
+        mag = parse_8_digits_sse2(lo);
+    } else {
+        mag = parse_9_to_15_digits_sse2(dvec, nd - 8u);
+    }
+    cur = stop;
+    out = neg ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
+    return true;
+#else
+    const u64 d0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg..neg+7]
+    const u64 m0 = swar_nondigit_mask_from_d(d0);
+    u64 mag = 0;
+    if (m0 != 0) {
+        const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
+        if (nd0 == 0) [[unlikely]]
+            return false;
+        if (static_cast<u8>(d0) == 0u && nd0 > 1u) [[unlikely]]
+            return false;
+        mag = parse_n_digits_from_d(d0, nd0);
+        q += nd0;
+    } else {
+        if (static_cast<u8>(d0) == 0u) [[unlikely]]
+            return false;
+        mag = parse_n_digits_from_d(d0, 8u);
+        q += 8;                                               // 8 digits, end - q >= 12
+        const u64 d1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg+8..neg+15]
+        const u64 m1 = swar_nondigit_mask_from_d(d1);
+        if (m1 == 0) [[unlikely]]
+            return false;                                           // >= 16 digits -> fallback
+        const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
+        if (nd1 != 0) {
+            mag = mag * kPow10U64[nd1] + parse_n_digits_from_d(d1, nd1);
+            q += nd1;
+        }
+    }
+    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+        return false;
+    cur = q;
+    out = neg ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
+    return true;
+#endif
+}
+
+// Precondition: end - cur >= 21 (hoisted uint64 interior window). Max byte read: cur[15] (cur[0..15] + delim).
+[[gnu::always_inline]] inline bool try_parse_u64_interior(const char *&cur, u64 &out) noexcept {
+    const char *q = cur;
+#if defined(__SSE2__)
+    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[0..15]
+    const __m128i is_nondig =
+        _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
+    const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
+    if (non_dig == 0u) [[unlikely]]
+        return false;                                        // >= 16 digits -> fallback
+    const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
+    if (nd == 0u) [[unlikely]]
+        return false;
+    if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0') && nd > 1u) [[unlikely]]
+        return false;
+    const char *const stop = q + nd; // stop <= cur + 15 < end
+    if (!kNumFastDelim[static_cast<u8>(*stop)]) [[unlikely]]
+        return false;
+    const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
+    u64 mag;
+    if (nd <= 8u) {
+        const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
+        mag = parse_8_digits_sse2(lo);
+    } else {
+        mag = parse_9_to_15_digits_sse2(dvec, nd - 8u);
+    }
+    cur = stop;
+    out = mag;
+    return true;
+#else
+    const u64 d0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[0..7]
+    const u64 m0 = swar_nondigit_mask_from_d(d0);
+    u64 mag = 0;
+    if (m0 != 0) {
+        const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
+        if (nd0 == 0) [[unlikely]]
+            return false;
+        if (static_cast<u8>(d0) == 0u && nd0 > 1u) [[unlikely]]
+            return false;
+        mag = parse_n_digits_from_d(d0, nd0);
+        q += nd0;
+    } else {
+        if (static_cast<u8>(d0) == 0u) [[unlikely]]
+            return false;
+        mag = parse_n_digits_from_d(d0, 8u);
+        q += 8;                                               // 8 digits, end - q >= 13
+        const u64 d1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[8..15]
+        const u64 m1 = swar_nondigit_mask_from_d(d1);
+        if (m1 == 0) [[unlikely]]
+            return false;                                           // >= 16 digits -> fallback
+        const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
+        if (nd1 != 0) {
+            mag = mag * kPow10U64[nd1] + parse_n_digits_from_d(d1, nd1);
+            q += nd1;
+        }
+    }
+    if (!kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+        return false;
+    cur = q;
+    out = mag;
+    return true;
+#endif
+}
+
+// Precondition: end - cur >= 24.
+// Dedicated pointer-based f64 parser with SSE2/SWAR fractional parsing and pure-integer Eisel-Lemire conversion.
+// Every sub-step past the initial integer scan explicitly checks remaining slack (end - q >= 16 / >= 8 / >= 5 / q < end).
+// Returns false leaving cur untouched on any fallback case (near EOF, >19 digits, >=4 exp digits, subnormal/ambiguous, or syntax error).
+[[gnu::always_inline]] inline bool try_parse_f64_interior(const char *&cur, const char *end, f64 &out) noexcept {
+    const char *q = cur;
+    const bool neg = (*q == '-');
+    q += neg; // end - q >= 23
+    const u8 d0 = static_cast<u8>(*q - '0');
+    if (d0 >= 10u) [[unlikely]]
+        return false;
+
+    u64 mantissa = 0;
+    i32 total_digits = 0;
+    i64 exp10 = 0;
+
+    if (d0 == 0) {
+        ++q; // end - q >= 22
+        if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+            return false;
+    } else {
+        mantissa = d0;
+        ++q; // end - q >= 22
+        total_digits = 1;
+        u8 d = static_cast<u8>(*q - '0');
+        if (d < 10u) {
+            mantissa = mantissa * 10ULL + d;
+            ++q;
+            total_digits = 2;
+            d = static_cast<u8>(*q - '0');
+            if (d < 10u) {
+                mantissa = mantissa * 10ULL + d;
+                ++q;
+                total_digits = 3;
+                d = static_cast<u8>(*q - '0');
+                if (d < 10u) {
+                    mantissa = mantissa * 10ULL + d;
+                    ++q;
+                    total_digits = 4;
+                    // Up to 15 more integer digits (total <= 19); reads at most cur[neg+19] <= cur[20] < end.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+                    while (total_digits < 19 && (d = static_cast<u8>(*q - '0')) < 10u) {
+                        mantissa = mantissa * 10ULL + d;
+                        ++q;
+                        ++total_digits;
+                    }
+                    if (total_digits == 19 && static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+                        return false;
+                }
+            }
+        }
+    }
+
+    // Invariant: q <= cur + neg + 19 <= cur + 20, so end - q >= 4.
+    if (*q == '.') {
+        ++q; // end - q >= 3
+        const u8 f0 = static_cast<u8>(*q - '0');
+        if (f0 >= 10u) [[unlikely]]
+            return false;
+        if (static_cast<u8>(q[1] - '0') >= 10u) {
+            if (total_digits >= 19) [[unlikely]]
+                return false;
+            mantissa = mantissa * 10ULL + f0;
+            exp10 = -1;
+            ++q;
+            goto after_frac;
+        }
+#if defined(__SSE2__)
+        if (total_digits <= 4 && end - q >= 16) [[likely]] {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads q[0..15] < end
+            const __m128i is_nondig =
+                _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
+            const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
+            if (non_dig != 0u) [[likely]] {
+                const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 2..15 (q[0], q[1] are digits)
+                const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
+                u64 frac;
+                if (nd <= 8u) {
+                    const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
+                    frac = parse_8_digits_sse2(lo);
+                } else {
+                    frac = parse_9_to_15_digits_sse2(dvec, nd - 8u);
+                }
+                mantissa = mantissa * kPow10U64[nd] + frac; // total_digits + nd <= 19 < 2^64
+                exp10 = -static_cast<i64>(nd);
+                q += nd;
+                goto after_frac;
+            }
+        }
+#else
+        if (total_digits <= 11 && end - q >= 8) [[likely]] {
+            const u64 dw0 = swar_digit_xor(load_u64_unaligned(q));
+            const u64 m0 = swar_nondigit_mask_from_d(dw0);
+            if (m0 != 0) {
+                const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 2..7
+                mantissa = mantissa * kPow10U64[nd0] + parse_n_digits_from_d(dw0, nd0);
+                exp10 = -static_cast<i64>(nd0);
+                q += nd0;
+                goto after_frac;
+            }
+            mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(dw0, 8u);
+            total_digits += 8;
+            exp10 = -8;
+            q += 8;
+            if (total_digits <= 11 && end - q >= 8) {
+                const u64 dw1 = swar_digit_xor(load_u64_unaligned(q));
+                const u64 m1 = swar_nondigit_mask_from_d(dw1);
+                if (m1 != 0) {
+                    const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
+                    if (nd1 != 0) {
+                        mantissa = mantissa * kPow10U64[nd1] + parse_n_digits_from_d(dw1, nd1);
+                        exp10 -= static_cast<i64>(nd1);
+                        q += nd1;
+                    }
+                    goto after_frac;
+                }
+                mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(dw1, 8u);
+                total_digits += 8;
+                exp10 = -16;
+                q += 8;
+            }
+        }
+#endif
+        while (q < end) {
+            const u8 d = static_cast<u8>(*q - '0');
+            if (d >= 10u) break;
+            if (total_digits >= 19) [[unlikely]]
+                return false;
+            mantissa = mantissa * 10ULL + d;
+            ++total_digits;
+            --exp10;
+            ++q;
+        }
+    }
+
+after_frac:
+    if (q < end) {
+        if (*q == 'e' || *q == 'E') {
+            ++q;
+            // Require >= 5 bytes for optional sign + up to 3 exponent digits + 1 non-digit stop check.
+            if (end - q < 5) [[unlikely]]
+                return false;
+            const bool exp_neg = (*q == '-');
+            q += (exp_neg || (*q == '+')); // end - q >= 4
+            const u8 e0 = static_cast<u8>(*q - '0');
+            if (e0 >= 10u) [[unlikely]]
+                return false;
+            i64 exp_val = e0;
+            ++q; // end - q >= 3
+            u8 ed = static_cast<u8>(*q - '0');
+            if (ed < 10u) {
+                exp_val = exp_val * 10 + ed;
+                ++q; // end - q >= 2
+                ed = static_cast<u8>(*q - '0');
+                if (ed < 10u) {
+                    exp_val = exp_val * 10 + ed;
+                    ++q; // end - q >= 1
+                    if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+                        return false;
+                }
+            }
+            exp10 += exp_neg ? -exp_val : exp_val;
+        }
+        if (q < end && !kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+            return false;
+    }
+
+    if (!eisel_lemire_f64(mantissa, exp10, neg, out)) [[unlikely]]
+        return false;
+    cur = q;
+    return true;
+}
+
+struct FastDomNumber {
+    enum class Kind : u8 { None = 0, Int, Double };
+    Kind kind = Kind::None;
+
+    union {
+        i64 i;
+        f64 d;
+    } val{};
+};
+
+// Precondition: end - cur >= 24.
+// Unified interior-window DOM number parser: returns Int directly on integer delimiter (<=15 digits),
+// or continues seamlessly into SSE2/SWAR fractional scan + exponent + Eisel-Lemire for Double.
+[[gnu::always_inline]] inline FastDomNumber try_parse_dom_number_interior(const char *&cur, const char *end) noexcept {
+    FastDomNumber res{};
+    const char *q = cur;
+    const bool neg = (*q == '-');
+    q += neg; // end - q >= 23
+    u64 mantissa = 0;
+    i32 total_digits = 0;
+
+#if defined(__SSE2__)
+    {
+        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads cur[neg..neg+15]
+        const __m128i is_nondig =
+            _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
+        const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
+        if (non_dig == 0u) [[unlikely]]
+            return res;                                          // >= 16 integer digits -> fallback
+        const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 0..15
+        if (nd == 0u) [[unlikely]]
+            return res;
+        if (static_cast<u8>(_mm_cvtsi128_si32(chunk)) == static_cast<u8>('0')) {
+            if (nd > 1u) [[unlikely]]
+                return res;
+            q += 1;
+        } else {
+            const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
+            if (nd <= 8u) {
+                const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
+                mantissa = parse_8_digits_sse2(lo);
+            } else {
+                mantissa = parse_9_to_15_digits_sse2(dvec, nd - 8u);
+            }
+            total_digits = static_cast<i32>(nd);
+            q += nd;
+        }
+    }
+#else
+    const u64 dw0 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg..neg+7]
+    const u64 m0 = swar_nondigit_mask_from_d(dw0);
+    if (m0 != 0) {
+        const u32 nd0 = static_cast<u32>(__builtin_ctzll(m0)) >> 3; // 0..7
+        if (nd0 == 0) [[unlikely]]
+            return res;
+        if (static_cast<u8>(dw0) == 0u) {
+            if (nd0 > 1u) [[unlikely]]
+                return res;
+            q += 1;
+        } else {
+            mantissa = parse_n_digits_from_d(dw0, nd0);
+            total_digits = static_cast<i32>(nd0);
+            q += nd0;
+        }
+    } else {
+        if (static_cast<u8>(dw0) == 0u) [[unlikely]]
+            return res;
+        mantissa = parse_n_digits_from_d(dw0, 8u);
+        total_digits = 8;
+        q += 8;                                                // end - q >= 15
+        const u64 dw1 = swar_digit_xor(load_u64_unaligned(q)); // reads cur[neg+8..neg+15]
+        const u64 m1 = swar_nondigit_mask_from_d(dw1);
+        if (m1 == 0) [[unlikely]]
+            return res;                                             // >= 16 integer digits -> fallback
+        const u32 nd1 = static_cast<u32>(__builtin_ctzll(m1)) >> 3; // 0..7
+        if (nd1 != 0) {
+            mantissa = mantissa * kPow10U64[nd1] + parse_n_digits_from_d(dw1, nd1);
+            total_digits += static_cast<i32>(nd1);
+            q += nd1;
+        }
+    }
+#endif
+
+    // Invariant: q <= cur + neg + 15 <= cur + 16, so end - q >= 8.
+    const char next_ch = *q;
+    if (kNumFastDelim[static_cast<u8>(next_ch)]) {
+        // total_digits <= 15 => mantissa <= 999,999,999,999,999 < INT64_MAX; always fits in Int.
+        cur = q;
+        res.kind = FastDomNumber::Kind::Int;
+        res.val.i = neg ? static_cast<i64>(0ULL - mantissa) : static_cast<i64>(mantissa);
+        return res;
+    }
+
+    i64 exp10 = 0;
+    if (next_ch == '.') {
+        ++q; // end - q >= 7
+        const u8 f0 = static_cast<u8>(*q - '0');
+        if (f0 >= 10u) [[unlikely]]
+            return res;
+        if (static_cast<u8>(q[1] - '0') >= 10u) {
+            mantissa = mantissa * 10ULL + f0;
+            exp10 = -1;
+            ++q;
+            goto dom_after_frac;
+        }
+#if defined(__SSE2__)
+        if (total_digits <= 4 && end - q >= 16) [[likely]] {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); // reads q[0..15] < end
+            const __m128i is_nondig =
+                _mm_cmpgt_epi8(_mm_add_epi8(chunk, _mm_set1_epi8(static_cast<char>(128 - '0'))), _mm_set1_epi8(static_cast<char>(-119)));
+            const unsigned non_dig = static_cast<unsigned>(_mm_movemask_epi8(is_nondig));
+            if (non_dig != 0u) [[likely]] {
+                const u32 nd = static_cast<u32>(__builtin_ctz(non_dig)); // 2..15
+                const __m128i dvec = _mm_sub_epi8(chunk, _mm_set1_epi8('0'));
+                u64 frac;
+                if (nd <= 8u) {
+                    const u64 lo = static_cast<u64>(_mm_cvtsi128_si64(dvec)) << ((8u - nd) * 8u);
+                    frac = parse_8_digits_sse2(lo);
+                } else {
+                    frac = parse_9_to_15_digits_sse2(dvec, nd - 8u);
+                }
+                mantissa = mantissa * kPow10U64[nd] + frac;
+                exp10 = -static_cast<i64>(nd);
+                q += nd;
+                goto dom_after_frac;
+            }
+        }
+#else
+        if (total_digits <= 11 && end - q >= 8) [[likely]] {
+            const u64 fw0 = swar_digit_xor(load_u64_unaligned(q));
+            const u64 fm0 = swar_nondigit_mask_from_d(fw0);
+            if (fm0 != 0) {
+                const u32 nd0 = static_cast<u32>(__builtin_ctzll(fm0)) >> 3; // 2..7
+                mantissa = mantissa * kPow10U64[nd0] + parse_n_digits_from_d(fw0, nd0);
+                exp10 = -static_cast<i64>(nd0);
+                q += nd0;
+                goto dom_after_frac;
+            }
+            mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(fw0, 8u);
+            total_digits += 8;
+            exp10 = -8;
+            q += 8;
+            if (total_digits <= 11 && end - q >= 8) {
+                const u64 fw1 = swar_digit_xor(load_u64_unaligned(q));
+                const u64 fm1 = swar_nondigit_mask_from_d(fw1);
+                if (fm1 != 0) {
+                    const u32 nd1 = static_cast<u32>(__builtin_ctzll(fm1)) >> 3; // 0..7
+                    if (nd1 != 0) {
+                        mantissa = mantissa * kPow10U64[nd1] + parse_n_digits_from_d(fw1, nd1);
+                        exp10 -= static_cast<i64>(nd1);
+                        q += nd1;
+                    }
+                    goto dom_after_frac;
+                }
+                mantissa = mantissa * 100000000ULL + parse_n_digits_from_d(fw1, 8u);
+                total_digits += 8;
+                exp10 = -16;
+                q += 8;
+            }
+        }
+#endif
+        while (q < end) {
+            const u8 d = static_cast<u8>(*q - '0');
+            if (d >= 10u) break;
+            if (total_digits >= 19) [[unlikely]]
+                return res;
+            mantissa = mantissa * 10ULL + d;
+            ++total_digits;
+            --exp10;
+            ++q;
+        }
+    } else if (next_ch != 'e' && next_ch != 'E') {
+        return res;
+    }
+
+dom_after_frac:
+    if (q < end) {
+        if (*q == 'e' || *q == 'E') {
+            ++q;
+            if (end - q < 5) [[unlikely]]
+                return res;
+            const bool exp_neg = (*q == '-');
+            q += (exp_neg || (*q == '+')); // end - q >= 4
+            const u8 e0 = static_cast<u8>(*q - '0');
+            if (e0 >= 10u) [[unlikely]]
+                return res;
+            i64 exp_val = e0;
+            ++q; // end - q >= 3
+            u8 ed = static_cast<u8>(*q - '0');
+            if (ed < 10u) {
+                exp_val = exp_val * 10 + ed;
+                ++q; // end - q >= 2
+                ed = static_cast<u8>(*q - '0');
+                if (ed < 10u) {
+                    exp_val = exp_val * 10 + ed;
+                    ++q; // end - q >= 1
+                    if (static_cast<u8>(*q - '0') < 10u) [[unlikely]]
+                        return res;
+                }
+            }
+            exp10 += exp_neg ? -exp_val : exp_val;
+        }
+        if (q < end && !kNumFastDelim[static_cast<u8>(*q)]) [[unlikely]]
+            return res;
+    }
+
+    f64 dv = 0.0;
+    if (!eisel_lemire_f64(mantissa, exp10, neg, dv)) [[unlikely]]
+        return res;
+    cur = q;
+    res.kind = FastDomNumber::Kind::Double;
+    res.val.d = dv;
+    return res;
+}
+
+} // namespace
+
 // --- JsonReader ---
 
 JsonReader::JsonReader(StrView input, JsonReadOptions opts) noexcept : input_(input), opts_(opts) {
@@ -1616,52 +2469,10 @@ JsonReader::JsonReader(StrView input, JsonReadOptions opts) noexcept : input_(in
 
 void JsonReader::skip_ws() noexcept {
     const char *const p = input_.data();
-    const usize n = input_.size();
-    usize i = pos_;
-    if (i >= n || static_cast<u8>(p[i]) > 0x20u || !is_ws(p[i])) return;
-    ++i;
-#if defined(__SSE2__)
-    if (i + 16 <= n && static_cast<u8>(p[i]) <= 0x20u) {
-        const __m128i v_sp = _mm_set1_epi8(' ');
-        const __m128i v_tb = _mm_set1_epi8('\t');
-        const __m128i v_nl = _mm_set1_epi8('\n');
-        const __m128i v_cr = _mm_set1_epi8('\r');
-        while (i + 16 <= n) {
-            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
-            const __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_nl)),
-                                            _mm_or_si128(_mm_cmpeq_epi8(v, v_tb), _mm_cmpeq_epi8(v, v_cr)));
-            const unsigned not_ws = static_cast<unsigned>(~_mm_movemask_epi8(ws)) & 0xFFFFu;
-            if (not_ws != 0) {
-                pos_ = i + static_cast<usize>(__builtin_ctz(not_ws));
-                return;
-            }
-            i += 16;
-        }
-    }
-#elif defined(__aarch64__)
-    if (i + 16 <= n && static_cast<u8>(p[i]) <= 0x20u) {
-        const uint8x16_t v_sp = vdupq_n_u8(' ');
-        const uint8x16_t v_tb = vdupq_n_u8('\t');
-        const uint8x16_t v_nl = vdupq_n_u8('\n');
-        const uint8x16_t v_cr = vdupq_n_u8('\r');
-        while (i + 16 <= n) {
-            const uint8x16_t v = vld1q_u8(reinterpret_cast<const u8 *>(p + i));
-            const uint8x16_t ws = vorrq_u8(vorrq_u8(vceqq_u8(v, v_sp), vceqq_u8(v, v_nl)), vorrq_u8(vceqq_u8(v, v_tb), vceqq_u8(v, v_cr)));
-            if (vminvq_u8(ws) == 0) break;
-            i += 16;
-        }
-    }
-#endif
-    while (i < n) {
-        if (static_cast<u8>(p[i]) > 0x20u) break;
-        if (i + 8 <= n && load_u64_unaligned(p + i) == kRepeatSpace) {
-            i += 8;
-            continue;
-        }
-        if (!is_ws(p[i])) break;
-        ++i;
-    }
-    pos_ = i;
+    const char *cur = p + pos_;
+    const char *const end = p + input_.size();
+    skip_ws_ptr(cur, end);
+    pos_ = static_cast<usize>(cur - p);
 }
 
 bool JsonReader::expect_eof() noexcept {
@@ -1716,37 +2527,61 @@ bool JsonReader::match_literal(StrView lit, JsonErrorCode wrong_start, StrView e
 bool JsonReader::read_null() noexcept { return match_literal("null", JsonErrorCode::ExpectedNull, "expected null"); }
 
 bool JsonReader::read_bool(bool &out) noexcept {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    if (pos_ >= n) {
-        fail_here(JsonErrorCode::UnexpectedEof, "expected boolean");
-        return false;
-    }
-    if (p[pos_] == 't') {
-        if (pos_ + 4 <= n && __builtin_memcmp(p + pos_, "true", 4) == 0) [[likely]] {
-            pos_ += 4;
-            out = true;
-            return true;
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (n - i >= 5) [[likely]] {
+            const char c = p[i];
+            if (c == 't' && __builtin_memcmp(p + i, "true", 4) == 0) {
+                pos_ = i + 4;
+                out = true;
+                return true;
+            }
+            if (c == 'f' && __builtin_memcmp(p + i, "false", 5) == 0) {
+                pos_ = i + 5;
+                out = false;
+                return true;
+            }
         }
-        if (!match_literal("true", JsonErrorCode::ExpectedBool, "expected boolean")) return false;
-        out = true;
-        return true;
     }
-    if (p[pos_] == 'f') {
-        if (pos_ + 5 <= n && __builtin_memcmp(p + pos_, "false", 5) == 0) [[likely]] {
-            pos_ += 5;
-            out = false;
-            return true;
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, bool &out_v) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (r.pos_ >= n) {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "expected boolean");
+                return false;
+            }
+            if (p[r.pos_] == 't') {
+                if (n - r.pos_ >= 4 && __builtin_memcmp(p + r.pos_, "true", 4) == 0) [[likely]] {
+                    r.pos_ += 4;
+                    out_v = true;
+                    return true;
+                }
+                if (!r.match_literal("true", JsonErrorCode::ExpectedBool, "expected boolean")) return false;
+                out_v = true;
+                return true;
+            }
+            if (p[r.pos_] == 'f') {
+                if (n - r.pos_ >= 5 && __builtin_memcmp(p + r.pos_, "false", 5) == 0) [[likely]] {
+                    r.pos_ += 5;
+                    out_v = false;
+                    return true;
+                }
+                if (!r.match_literal("false", JsonErrorCode::ExpectedBool, "expected boolean")) return false;
+                out_v = false;
+                return true;
+            }
+            r.fail_here(JsonErrorCode::ExpectedBool, "expected boolean");
+            return false;
         }
-        if (!match_literal("false", JsonErrorCode::ExpectedBool, "expected boolean")) return false;
-        out = false;
-        return true;
-    }
-    fail_here(JsonErrorCode::ExpectedBool, "expected boolean");
-    return false;
+    };
+
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) noexcept {
@@ -1987,208 +2822,176 @@ bool JsonReader::parse_f64_span(const NumberSpan &span, f64 &out) noexcept {
 }
 
 bool JsonReader::read_i64(i64 &out) noexcept {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    usize i = pos_;
-    if (i >= n) [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedEof, "expected number");
-        return false;
-    }
-
-    const usize start = i;
-    bool has_minus = false;
-    if (p[i] == '-') {
-        has_minus = true;
-        ++i;
-        if (i >= n || !is_digit(p[i])) [[unlikely]] {
-            pos_ = i;
-            fail(JsonErrorCode::InvalidNumber, start, "expected digit after '-'");
-            return false;
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (n - i >= 21) [[likely]] {
+            const char *cur = p + i;
+            if (try_parse_i64_interior(cur, out)) [[likely]] {
+                pos_ = static_cast<usize>(cur - p);
+                return true;
+            }
         }
     }
 
-    const char c0 = p[i];
-    if (is_digit(c0)) [[likely]] {
-        u64 mag = 0;
-        bool overflow = false;
-        if (c0 == '0') {
-            ++i;
-            if (i < n && is_digit(p[i])) [[unlikely]] {
-                pos_ = i;
-                fail(JsonErrorCode::InvalidNumber, start, "leading zero in number");
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, i64 &out_v) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (n - r.pos_ >= 21) {
+                const char *cur = p + r.pos_;
+                if (try_parse_i64_interior(cur, out_v)) {
+                    r.pos_ = static_cast<usize>(cur - p);
+                    return true;
+                }
+            }
+            ParsedNumber num{};
+            if (!r.scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
+            if (num.span.has_frac || num.span.has_exp) {
+                r.fail(JsonErrorCode::ExpectedInt, num.span.start, "expected integer");
                 return false;
             }
-        } else {
-            const usize int_start = i;
-            mag = static_cast<u64>(c0 - '0');
-            ++i;
-            if (i < n && is_digit(p[i])) {
-                if (i + 8 <= n) {
-                    u64 chunk = 0;
-                    if (parse_8_digits_swar(p + i, chunk)) {
-                        mag = mag * 100000000ULL + chunk;
-                        i += 8;
-                        if (i + 8 <= n && parse_8_digits_swar(p + i, chunk)) {
-                            mag = mag * 100000000ULL + chunk;
-                            i += 8;
-                        }
-                    }
-                }
-                while (i < n && is_digit(p[i])) {
-                    const u64 d = static_cast<u64>(p[i] - '0');
-                    if ((i - int_start) < 19) {
-                        mag = mag * 10ULL + d;
-                    } else {
-                        constexpr u64 kMaxDiv10 = 1844674407370955161ULL;
-                        constexpr u64 kMaxMod10 = 5ULL;
-                        if (mag > kMaxDiv10 || (mag == kMaxDiv10 && d > kMaxMod10)) {
-                            overflow = true;
-                        } else {
-                            mag = mag * 10ULL + d;
-                        }
-                    }
-                    ++i;
-                }
-            }
-        }
-        // Fast valid delimiter check (99.99% of JSON integers end with ',', ']', '}', whitespace, or EOF).
-        if (i >= n || p[i] == ',' || p[i] == ']' || p[i] == '}' || static_cast<u8>(p[i]) <= 0x20u) [[likely]] {
-            pos_ = i;
             constexpr u64 kI64Max = 0x7FFFFFFFFFFFFFFFULL;
             constexpr u64 kI64MinMag = 0x8000000000000000ULL;
-            if (overflow || (has_minus ? (mag > kI64MinMag) : (mag > kI64Max))) [[unlikely]] {
-                fail(JsonErrorCode::NumberOutOfRange, start, "integer out of i64 range");
+            if (num.mag_overflow || (num.span.has_minus ? (num.mag > kI64MinMag) : (num.mag > kI64Max))) {
+                r.fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of i64 range");
                 return false;
             }
-            out = has_minus ? static_cast<i64>(0ULL - mag) : static_cast<i64>(mag);
+            out_v = num.span.has_minus ? static_cast<i64>(0ULL - num.mag) : static_cast<i64>(num.mag);
             return true;
         }
-    }
+    };
 
-    // Slow path for non-integer tokens, floats (1.0 / 1e2), or malformed numbers.
-    ParsedNumber num{};
-    if (!scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
-    if (num.span.has_frac || num.span.has_exp) {
-        fail(JsonErrorCode::ExpectedInt, num.span.start, "expected integer");
-        return false;
-    }
-    constexpr u64 kI64Max = 0x7FFFFFFFFFFFFFFFULL;
-    constexpr u64 kI64MinMag = 0x8000000000000000ULL;
-    if (num.mag_overflow || (num.span.has_minus ? (num.mag > kI64MinMag) : (num.mag > kI64Max))) {
-        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of i64 range");
-        return false;
-    }
-    out = num.span.has_minus ? static_cast<i64>(0ULL - num.mag) : static_cast<i64>(num.mag);
-    return true;
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::read_u64(u64 &out) noexcept {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    usize i = pos_;
-    if (i < n && is_digit(p[i])) [[likely]] {
-        const usize start = i;
-        u64 mag = 0;
-        bool overflow = false;
-        if (p[i] == '0') {
-            ++i;
-            if (i < n && is_digit(p[i])) [[unlikely]] {
-                pos_ = i;
-                fail(JsonErrorCode::InvalidNumber, start, "leading zero in number");
-                return false;
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (n - i >= 21) [[likely]] {
+            const char *cur = p + i;
+            if (try_parse_u64_interior(cur, out)) [[likely]] {
+                pos_ = static_cast<usize>(cur - p);
+                return true;
             }
-        } else {
-            const usize int_start = i;
-            mag = static_cast<u64>(p[i] - '0');
-            ++i;
-            if (i < n && is_digit(p[i])) {
-                if (i + 8 <= n) {
-                    u64 chunk = 0;
-                    if (parse_8_digits_swar(p + i, chunk)) {
-                        mag = mag * 100000000ULL + chunk;
-                        i += 8;
-                        if (i + 8 <= n && parse_8_digits_swar(p + i, chunk)) {
-                            mag = mag * 100000000ULL + chunk;
-                            i += 8;
-                        }
-                    }
-                }
-                while (i < n && is_digit(p[i])) {
-                    const u64 d = static_cast<u64>(p[i] - '0');
-                    if ((i - int_start) < 19) {
-                        mag = mag * 10ULL + d;
-                    } else {
-                        constexpr u64 kMaxDiv10 = 1844674407370955161ULL;
-                        constexpr u64 kMaxMod10 = 5ULL;
-                        if (mag > kMaxDiv10 || (mag == kMaxDiv10 && d > kMaxMod10)) {
-                            overflow = true;
-                        } else {
-                            mag = mag * 10ULL + d;
-                        }
-                    }
-                    ++i;
-                }
-            }
-        }
-        if (i >= n || p[i] == ',' || p[i] == ']' || p[i] == '}' || static_cast<u8>(p[i]) <= 0x20u) [[likely]] {
-            pos_ = i;
-            if (overflow) [[unlikely]] {
-                fail(JsonErrorCode::NumberOutOfRange, start, "integer out of u64 range");
-                return false;
-            }
-            out = mag;
-            return true;
         }
     }
 
-    ParsedNumber num{};
-    if (!scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
-    if (num.span.has_frac || num.span.has_exp) {
-        fail(JsonErrorCode::ExpectedInt, num.span.start, "expected unsigned integer");
-        return false;
-    }
-    if (num.span.has_minus) {
-        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "negative integer out of u64 range");
-        return false;
-    }
-    if (num.mag_overflow) {
-        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of u64 range");
-        return false;
-    }
-    out = num.mag;
-    return true;
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, u64 &out_v) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (n - r.pos_ >= 21) {
+                const char *cur = p + r.pos_;
+                if (try_parse_u64_interior(cur, out_v)) {
+                    r.pos_ = static_cast<usize>(cur - p);
+                    return true;
+                }
+            }
+            ParsedNumber num{};
+            if (!r.scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
+            if (num.span.has_frac || num.span.has_exp) {
+                r.fail(JsonErrorCode::ExpectedInt, num.span.start, "expected unsigned integer");
+                return false;
+            }
+            if (num.span.has_minus) {
+                r.fail(JsonErrorCode::NumberOutOfRange, num.span.start, "negative integer out of u64 range");
+                return false;
+            }
+            if (num.mag_overflow) {
+                r.fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of u64 range");
+                return false;
+            }
+            out_v = num.mag;
+            return true;
+        }
+    };
+
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::read_int(int &out) noexcept {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    const usize start = pos_;
-    i64 val = 0;
-    if (!read_i64(val)) return false;
-    if (val < static_cast<i64>(std::numeric_limits<int>::min()) || val > static_cast<i64>(std::numeric_limits<int>::max())) [[unlikely]] {
-        fail(JsonErrorCode::NumberOutOfRange, start, "integer out of int range");
-        return false;
+    if constexpr (sizeof(int) == 4) {
+        if (!has_error()) [[likely]] {
+            const char *const p = input_.data();
+            const usize n = input_.size();
+            const usize i = pos_;
+            if (n - i >= 12) [[likely]] {
+                const char *cur = p + i;
+                i32 val = 0;
+                if (try_parse_i32_interior(cur, val)) [[likely]] {
+                    pos_ = static_cast<usize>(cur - p);
+                    out = static_cast<int>(val);
+                    return true;
+                }
+            }
+        }
     }
-    out = static_cast<int>(val);
-    return true;
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, int &out_v) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            const usize start = r.pos_;
+            i64 val = 0;
+            if (!r.read_i64(val)) return false;
+            if (val < static_cast<i64>(std::numeric_limits<int>::min()) || val > static_cast<i64>(std::numeric_limits<int>::max()))
+                [[unlikely]] {
+                r.fail(JsonErrorCode::NumberOutOfRange, start, "integer out of int range");
+                return false;
+            }
+            out_v = static_cast<int>(val);
+            return true;
+        }
+    };
+
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::read_f64(f64 &out) noexcept {
-    ParsedNumber num{};
-    if (!scan_number_fast(num, JsonErrorCode::ExpectedNumber)) return false;
-    if (!num.f_truncated && eisel_lemire_f64(num.f_mantissa, num.f_exp10, num.span.has_minus, out)) [[likely]] {
-        return true;
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (n - i >= 24) [[likely]] {
+            const char *cur = p + i;
+            if (try_parse_f64_interior(cur, p + n, out)) [[likely]] {
+                pos_ = static_cast<usize>(cur - p);
+                return true;
+            }
+        }
     }
-    return parse_f64_span(num.span, out);
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, f64 &out_v) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (n - r.pos_ >= 24) {
+                const char *cur = p + r.pos_;
+                if (try_parse_f64_interior(cur, p + n, out_v)) {
+                    r.pos_ = static_cast<usize>(cur - p);
+                    return true;
+                }
+            }
+            ParsedNumber num{};
+            if (!r.scan_number_fast(num, JsonErrorCode::ExpectedNumber)) return false;
+            if (!num.f_truncated && eisel_lemire_f64(num.f_mantissa, num.f_exp10, num.span.has_minus, out_v)) [[likely]] {
+                return true;
+            }
+            return r.parse_f64_span(num.span, out_v);
+        }
+    };
+
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::parse_hex4(usize esc_pos, u32 &out) noexcept {
@@ -2296,148 +3099,150 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
 }
 
 bool JsonReader::read_string(String &out) {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    if (pos_ >= n) [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedEof, "expected string");
-        return false;
-    }
-    if (p[pos_] != '"') [[unlikely]] {
-        fail_here(JsonErrorCode::ExpectedString, "expected string");
-        return false;
-    }
-
-    const usize quote_pos = pos_;
-    ++pos_;
-    const usize content_start = pos_;
-
-    // Register-SWAR fast path for short (<= 15-byte) unescaped ASCII strings directly into SSO.
-    if (detail::StringBufAccess::is_short(out) && content_start + 8 <= n) [[likely]] {
-        const u64 w0 = load_u64_unaligned(p + content_start);
-        const u64 s0 = swar_string_stop(w0);
-        if (s0 != 0) {
-            const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
-            if (p[content_start + len] == '"') [[likely]] {
-                detail::StringBufAccess::assign_sso_u64(out, w0, len);
-                pos_ = content_start + len + 1;
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (detail::StringBufAccess::is_short(out) && n - i >= 17 && p[i] == '"') [[likely]] {
+            const char *cur = p + i;
+            if (try_parse_sso_string_interior(cur, out)) [[likely]] {
+                pos_ = static_cast<usize>(cur - p);
                 return true;
             }
-        } else if (content_start + 16 <= n) {
-            const u64 w1 = load_u64_unaligned(p + content_start + 8);
-            const u64 s1 = swar_string_stop(w1);
-            if (s1 != 0) {
-                const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
-                if (p[content_start + 8 + len1] == '"') [[likely]] {
-                    detail::StringBufAccess::assign_sso_u64x2(out, w0, w1, 8 + len1);
-                    pos_ = content_start + 8 + len1 + 1;
+        }
+    }
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, String &out_s) {
+            if (r.has_error()) [[unlikely]]
+                return false;
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (r.pos_ < n && static_cast<u8>(p[r.pos_]) <= 0x20u) r.skip_ws();
+            if (r.pos_ >= n) [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "expected string");
+                return false;
+            }
+            if (p[r.pos_] != '"') [[unlikely]] {
+                r.fail_here(JsonErrorCode::ExpectedString, "expected string");
+                return false;
+            }
+
+            if (detail::StringBufAccess::is_short(out_s) && n - r.pos_ >= 17) [[likely]] {
+                const char *cur = p + r.pos_;
+                if (try_parse_sso_string_interior(cur, out_s)) [[likely]] {
+                    r.pos_ = static_cast<usize>(cur - p);
                     return true;
                 }
             }
-        }
-    }
 
-    // Single-pass scan validates UTF-8 and control characters inline; escape-free strings copy once.
-    if (!scan_string_chunk(quote_pos)) return false;
-    if (p[pos_] == '"') [[likely]] {
-        const usize len = pos_ - content_start;
-        ++pos_;
-        if (detail::StringBufAccess::is_short(out) && len <= String::sso_capacity) [[likely]] {
-            detail::StringBufAccess::assign_sso_memmove(out, p + content_start, len);
-        } else {
-            out.assign(p + content_start, len);
-        }
-        return true;
-    }
+            const usize quote_pos = r.pos_;
+            ++r.pos_;
+            const usize content_start = r.pos_;
 
-    // Slow path: decode escape sequences into a stack staging buffer before flushing to out.
-    out.clear();
-    char stage[512];
-    char *dst = stage;
-    char *const stage_end = stage + sizeof(stage);
-    auto flush_stage = [&]() {
-        if (dst > stage) {
-            out.append(stage, static_cast<usize>(dst - stage));
-            dst = stage;
-        }
-    };
-    auto append_chunk = [&](const char *src, usize len) {
-        if (len == 0) return;
-        if (static_cast<usize>(stage_end - dst) >= len) {
-            __builtin_memcpy(dst, src, len);
-            dst += len;
-        } else {
-            flush_stage();
-            out.append(src, len);
-        }
-    };
-
-    usize chunk_start = content_start;
-    for (;;) {
-        if (pos_ > chunk_start) {
-            append_chunk(p + chunk_start, pos_ - chunk_start);
-        }
-
-        if (p[pos_] == '"') {
-            ++pos_;
-            if (out.empty()) {
-                const usize len = static_cast<usize>(dst - stage);
-                if (detail::StringBufAccess::is_short(out) && len <= String::sso_capacity) {
-                    detail::StringBufAccess::assign_sso_memmove(out, stage, len);
+            // Single-pass scan validates UTF-8 and control characters inline; escape-free strings copy once.
+            if (!r.scan_string_chunk(quote_pos)) return false;
+            if (p[r.pos_] == '"') [[likely]] {
+                const usize len = r.pos_ - content_start;
+                ++r.pos_;
+                if (detail::StringBufAccess::is_short(out_s) && len <= String::sso_capacity) [[likely]] {
+                    detail::StringBufAccess::assign_sso_memmove(out_s, p + content_start, len);
                 } else {
-                    out.assign(stage, len);
+                    out_s.assign(p + content_start, len);
                 }
-            } else {
-                flush_stage();
+                return true;
             }
-            return true;
-        }
 
-        const usize esc_pos = pos_;
-        ++pos_;
-        if (pos_ >= n) [[unlikely]] {
-            fail(JsonErrorCode::UnexpectedEof, esc_pos, "unterminated escape sequence");
-            return false;
-        }
-        const u8 esc = static_cast<u8>(p[pos_++]);
-        const u8 simple = kSimpleUnescape[esc];
-        if (simple != 0) {
-            if (dst == stage_end) flush_stage();
-            *dst++ = static_cast<char>(simple);
-        } else if (esc == 'u') {
-            u32 cp = 0;
-            if (!parse_hex4(esc_pos, cp)) return false;
+            // Slow path: decode escape sequences into a stack staging buffer before flushing to out_s.
+            out_s.clear();
+            char stage[512];
+            char *dst = stage;
+            char *const stage_end = stage + sizeof(stage);
+            auto flush_stage = [&]() {
+                if (dst > stage) {
+                    out_s.append(stage, static_cast<usize>(dst - stage));
+                    dst = stage;
+                }
+            };
+            auto append_chunk = [&](const char *src, usize len) {
+                if (len == 0) return;
+                if (static_cast<usize>(stage_end - dst) >= len) {
+                    __builtin_memcpy(dst, src, len);
+                    dst += len;
+                } else {
+                    flush_stage();
+                    out_s.append(src, len);
+                }
+            };
 
-            if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                if (pos_ + 2 > n || p[pos_] != '\\' || p[pos_ + 1] != 'u') [[unlikely]] {
-                    fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired high surrogate");
+            usize chunk_start = content_start;
+            for (;;) {
+                if (r.pos_ > chunk_start) {
+                    append_chunk(p + chunk_start, r.pos_ - chunk_start);
+                }
+
+                if (p[r.pos_] == '"') {
+                    ++r.pos_;
+                    if (out_s.empty()) {
+                        const usize len = static_cast<usize>(dst - stage);
+                        if (detail::StringBufAccess::is_short(out_s) && len <= String::sso_capacity) {
+                            detail::StringBufAccess::assign_sso_memmove(out_s, stage, len);
+                        } else {
+                            out_s.assign(stage, len);
+                        }
+                    } else {
+                        flush_stage();
+                    }
+                    return true;
+                }
+
+                const usize esc_pos = r.pos_;
+                ++r.pos_;
+                if (r.pos_ >= n) [[unlikely]] {
+                    r.fail(JsonErrorCode::UnexpectedEof, esc_pos, "unterminated escape sequence");
                     return false;
                 }
-                const usize low_esc_pos = pos_;
-                pos_ += 2;
-                u32 low = 0;
-                if (!parse_hex4(low_esc_pos, low)) return false;
-                if (low < 0xDC00u || low > 0xDFFFu) [[unlikely]] {
-                    fail(JsonErrorCode::InvalidSurrogate, esc_pos, "high surrogate not followed by low surrogate");
+                const u8 esc = static_cast<u8>(p[r.pos_++]);
+                const u8 simple = kSimpleUnescape[esc];
+                if (simple != 0) {
+                    if (dst == stage_end) flush_stage();
+                    *dst++ = static_cast<char>(simple);
+                } else if (esc == 'u') {
+                    u32 cp = 0;
+                    if (!r.parse_hex4(esc_pos, cp)) return false;
+
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (r.pos_ + 2 > n || p[r.pos_] != '\\' || p[r.pos_ + 1] != 'u') [[unlikely]] {
+                            r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired high surrogate");
+                            return false;
+                        }
+                        const usize low_esc_pos = r.pos_;
+                        r.pos_ += 2;
+                        u32 low = 0;
+                        if (!r.parse_hex4(low_esc_pos, low)) return false;
+                        if (low < 0xDC00u || low > 0xDFFFu) [[unlikely]] {
+                            r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "high surrogate not followed by low surrogate");
+                            return false;
+                        }
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) [[unlikely]] {
+                        r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired low surrogate");
+                        return false;
+                    }
+                    if (static_cast<usize>(stage_end - dst) < 4) flush_stage();
+                    dst = write_utf8_codepoint_to(dst, cp);
+                } else {
+                    r.fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence");
                     return false;
                 }
-                cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
-            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) [[unlikely]] {
-                fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired low surrogate");
-                return false;
-            }
-            if (static_cast<usize>(stage_end - dst) < 4) flush_stage();
-            dst = write_utf8_codepoint_to(dst, cp);
-        } else {
-            fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence");
-            return false;
-        }
 
-        chunk_start = pos_;
-        if (!scan_string_chunk(quote_pos)) return false;
-    }
+                chunk_start = r.pos_;
+                if (!r.scan_string_chunk(quote_pos)) return false;
+            }
+        }
+    };
+
+    return Slow::run(*this, out);
 }
 
 bool JsonReader::skip_string() noexcept {
@@ -2500,112 +3305,191 @@ bool JsonReader::skip_string() noexcept {
 }
 
 bool JsonReader::begin_array() noexcept {
-    if (has_error()) return false;
-    skip_ws();
-    if (pos_ >= input_.size()) {
-        fail_here(JsonErrorCode::UnexpectedEof, "expected '['");
-        return false;
-    }
-    if (input_[pos_] != '[') {
-        fail_here(JsonErrorCode::ExpectedArray, "expected '['");
-        return false;
-    }
-    if (depth_ >= opts_.max_depth) {
-        fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
-        return false;
-    }
-    ++depth_;
-    ++pos_;
-    return true;
-}
-
-bool JsonReader::next_array_elem(bool &first) noexcept {
-    if (has_error()) [[unlikely]]
-        return false;
-    const char *const p = input_.data();
-    const usize n = input_.size();
-    if (!first && pos_ + 1 < n && p[pos_] == ',') [[likely]] {
-        const char next = p[pos_ + 1];
-        if (static_cast<u8>(next) > 0x20u && next != ']' && next != ',') [[likely]] {
-            ++pos_;
+    if (!has_error()) [[likely]] {
+        const usize i = pos_;
+        if (i < input_.size() && input_.data()[i] == '[' && depth_ < opts_.max_depth) [[likely]] {
+            ++depth_;
+            pos_ = i + 1;
             return true;
         }
     }
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    if (pos_ >= n) [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
-        return false;
-    }
-    if (p[pos_] == ']') {
-        ++pos_;
-        if (depth_ > 0) --depth_;
-        first = false;
-        return false;
-    }
-    if (first) {
-        if (p[pos_] == ',') [[unlikely]] {
-            fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
-            return false;
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            if (r.pos_ >= r.input_.size()) {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "expected '['");
+                return false;
+            }
+            if (r.input_[r.pos_] != '[') {
+                r.fail_here(JsonErrorCode::ExpectedArray, "expected '['");
+                return false;
+            }
+            if (r.depth_ >= r.opts_.max_depth) {
+                r.fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
+                return false;
+            }
+            ++r.depth_;
+            ++r.pos_;
+            return true;
         }
-        first = false;
-        return true;
+    };
+
+    return Slow::run(*this);
+}
+
+bool JsonReader::next_array_elem(bool &first) noexcept {
+    if (!has_error() && !first) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (n - i >= 2 && p[i] == ',' && kValidAfterArrayComma[static_cast<u8>(p[i + 1])]) [[likely]] {
+            pos_ = i + 1;
+            return true;
+        }
     }
-    if (p[pos_] != ',') [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
-        return false;
-    }
-    ++pos_;
-    if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) skip_ws();
-    if (pos_ >= n) [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
-        return false;
-    }
-    if (p[pos_] == ']') [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
-        return false;
-    }
-    if (p[pos_] == ',') [[unlikely]] {
-        fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
-        return false;
-    }
-    return true;
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, bool &first_v) noexcept {
+            if (r.has_error()) [[unlikely]]
+                return false;
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            const char *cur = p + r.pos_;
+            const char *const end = p + n;
+            skip_ws_ptr(cur, end);
+            r.pos_ = static_cast<usize>(cur - p);
+            if (cur >= end) [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+                return false;
+            }
+            if (*cur == ']') {
+                ++r.pos_;
+                if (r.depth_ > 0) --r.depth_;
+                first_v = false;
+                return false;
+            }
+            if (first_v) {
+                if (*cur == ',') [[unlikely]] {
+                    r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
+                    return false;
+                }
+                first_v = false;
+                return true;
+            }
+            if (*cur != ',') [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
+                return false;
+            }
+            ++cur;
+            skip_ws_ptr(cur, end);
+            r.pos_ = static_cast<usize>(cur - p);
+            if (cur >= end) [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
+                return false;
+            }
+            if (*cur == ']') [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
+                return false;
+            }
+            if (*cur == ',') [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
+                return false;
+            }
+            return true;
+        }
+    };
+
+    return Slow::run(*this, first);
 }
 
 bool JsonReader::begin_object() noexcept {
-    if (has_error()) return false;
-    skip_ws();
-    if (pos_ >= input_.size()) {
-        fail_here(JsonErrorCode::UnexpectedEof, "expected '{'");
-        return false;
+    if (!has_error()) [[likely]] {
+        const usize i = pos_;
+        if (i < input_.size() && input_.data()[i] == '{' && depth_ < opts_.max_depth) [[likely]] {
+            ++depth_;
+            pos_ = i + 1;
+            return true;
+        }
     }
-    if (input_[pos_] != '{') {
-        fail_here(JsonErrorCode::ExpectedObject, "expected '{'");
-        return false;
-    }
-    if (depth_ >= opts_.max_depth) {
-        fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
-        return false;
-    }
-    ++depth_;
-    ++pos_;
-    return true;
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r) noexcept {
+            if (r.has_error()) return false;
+            r.skip_ws();
+            if (r.pos_ >= r.input_.size()) {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "expected '{'");
+                return false;
+            }
+            if (r.input_[r.pos_] != '{') {
+                r.fail_here(JsonErrorCode::ExpectedObject, "expected '{'");
+                return false;
+            }
+            if (r.depth_ >= r.opts_.max_depth) {
+                r.fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
+                return false;
+            }
+            ++r.depth_;
+            ++r.pos_;
+            return true;
+        }
+    };
+
+    return Slow::run(*this);
 }
 
 bool JsonReader::next_object_key(bool &first, String &key) {
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        const usize i = pos_;
+        if (i < n) [[likely]] {
+            const char c = p[i];
+            if (c == '}') {
+                pos_ = i + 1;
+                if (depth_ > 0) --depth_;
+                first = false;
+                return false;
+            }
+            const char *cur = p + i;
+            if (!first) {
+                if (c == ',' && n - i >= 19 && cur[1] == '"' && detail::StringBufAccess::is_short(key)) [[likely]] {
+                    const char *q = cur + 1;
+                    if (try_parse_sso_string_interior(q, key) && *q == ':') [[likely]] {
+                        pos_ = static_cast<usize>(q - p) + 1;
+                        return true;
+                    }
+                }
+            } else if (c == '"' && n - i >= 18 && detail::StringBufAccess::is_short(key)) [[likely]] {
+                const char *q = cur;
+                if (try_parse_sso_string_interior(q, key) && *q == ':') [[likely]] {
+                    first = false;
+                    pos_ = static_cast<usize>(q - p) + 1;
+                    return true;
+                }
+            }
+        }
+    }
     usize ignored_start = 0;
     return next_object_key_with_offset(first, key, ignored_start);
 }
 
 bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &key_start) {
     key_start = 0;
-    if (has_error()) return false;
-    skip_ws();
-    if (pos_ >= input_.size()) {
+    if (has_error()) [[unlikely]]
+        return false;
+    const char *const p = input_.data();
+    const char *cur = p + pos_;
+    const char *const end = p + input_.size();
+    skip_ws_ptr(cur, end);
+    if (cur >= end) [[unlikely]] {
+        pos_ = static_cast<usize>(cur - p);
         fail_here(JsonErrorCode::UnexpectedEof, "unterminated object");
         return false;
     }
-    if (input_[pos_] == '}') {
-        ++pos_;
+    if (*cur == '}') {
+        pos_ = static_cast<usize>(cur - p) + 1;
         if (depth_ > 0) --depth_;
         first = false;
         return false;
@@ -2613,33 +3497,63 @@ bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &ke
     if (first) {
         first = false;
     } else {
-        if (input_[pos_] != ',') {
+        if (*cur != ',') [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
             fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or '}' in object");
             return false;
         }
-        ++pos_;
-        skip_ws();
-        if (pos_ >= input_.size()) {
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
             fail_here(JsonErrorCode::UnexpectedEof, "unterminated object after ','");
             return false;
         }
-        if (input_[pos_] == '}') {
+        if (*cur == '}') [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
             fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in object");
             return false;
         }
     }
-    if (input_[pos_] != '"') {
+    if (*cur != '"') [[unlikely]] {
+        pos_ = static_cast<usize>(cur - p);
         fail_here(JsonErrorCode::ExpectedString, "expected object key string");
         return false;
     }
-    key_start = pos_ + 1;
+    key_start = static_cast<usize>(cur - p) + 1;
+    // Fast path for <=15B unescaped ASCII key immediately followed by ':' (17B string + 1B ':' = 18B).
+    if (detail::StringBufAccess::is_short(key) && end - cur >= 18) [[likely]] {
+        const char *q = cur;
+        if (try_parse_sso_string_interior(q, key)) [[likely]] {
+            if (*q == ':') [[likely]] {
+                pos_ = static_cast<usize>(q - p) + 1;
+                return true;
+            }
+            cur = q;
+            skip_ws_ptr(cur, end);
+            pos_ = static_cast<usize>(cur - p);
+            if (cur >= end) [[unlikely]] {
+                fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
+                return false;
+            }
+            if (*cur != ':') [[unlikely]] {
+                fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
+                return false;
+            }
+            ++pos_;
+            return true;
+        }
+    }
+    pos_ = static_cast<usize>(cur - p);
     if (!read_string(key)) return false;
-    skip_ws();
-    if (pos_ >= input_.size()) {
+    cur = p + pos_;
+    skip_ws_ptr(cur, end);
+    pos_ = static_cast<usize>(cur - p);
+    if (cur >= end) [[unlikely]] {
         fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
         return false;
     }
-    if (input_[pos_] != ':') {
+    if (*cur != ':') [[unlikely]] {
         fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
         return false;
     }
@@ -2772,14 +3686,24 @@ bool JsonReader::read_raw_value(StrView &out) noexcept {
 }
 
 bool JsonReader::read_dom(Json &out) {
-    if (has_error()) return false;
-    skip_ws();
-    if (pos_ >= input_.size()) {
+    if (has_error()) [[unlikely]]
+        return false;
+    const char *const p = input_.data();
+    const char *cur = p + pos_;
+    const char *const end = p + input_.size();
+    skip_ws_ptr(cur, end);
+    pos_ = static_cast<usize>(cur - p);
+    if (cur >= end) [[unlikely]] {
         fail_here(JsonErrorCode::UnexpectedEof, "expected JSON value");
         return false;
     }
-    const char c = input_[pos_];
+    const char c = *cur;
     if (c == 'n') {
+        if (end - cur >= 4 && __builtin_memcmp(cur, "null", 4) == 0) [[likely]] {
+            pos_ = static_cast<usize>(cur - p) + 4;
+            out = Json(nullptr);
+            return true;
+        }
         if (!read_null()) return false;
         out = Json(nullptr);
         return true;
@@ -2792,11 +3716,28 @@ bool JsonReader::read_dom(Json &out) {
     }
     if (c == '"') {
         String s;
+        if (end - cur >= 17 && try_parse_sso_string_interior(cur, s)) [[likely]] {
+            pos_ = static_cast<usize>(cur - p);
+            out = Json(base::move(s));
+            return true;
+        }
         if (!read_string(s)) return false;
         out = Json(base::move(s));
         return true;
     }
     if (c == '-' || is_digit(c)) {
+        if (end - cur >= 24) [[likely]] {
+            const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
+            if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
+                pos_ = static_cast<usize>(cur - p);
+                if (dn.kind == FastDomNumber::Kind::Int) {
+                    out = Json(dn.val.i);
+                } else {
+                    out = Json(dn.val.d);
+                }
+                return true;
+            }
+        }
         ParsedNumber num{};
         if (!scan_number_fast(num, JsonErrorCode::InvalidNumber)) return false;
         if (!num.span.has_frac && !num.span.has_exp && !num.mag_overflow) {
@@ -2826,29 +3767,268 @@ bool JsonReader::read_dom(Json &out) {
         return true;
     }
     if (c == '[') {
-        if (!begin_array()) return false;
-        JsonArray arr;
-        bool first = true;
-        while (next_array_elem(first)) {
-            Json elem;
-            if (!read_dom(elem)) return false;
-            arr.push_back(base::move(elem));
+        if (depth_ >= opts_.max_depth) [[unlikely]] {
+            fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
+            return false;
         }
-        if (has_error()) return false;
+        ++depth_;
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+            return false;
+        }
+        JsonArray arr;
+        if (*cur == ']') {
+            pos_ = static_cast<usize>(cur - p) + 1;
+            if (depth_ > 0) --depth_;
+            out = Json(base::move(arr));
+            return true;
+        }
+        if (*cur == ',') [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
+            return false;
+        }
+        for (;;) {
+            const char ch = *cur;
+            if (ch == '-' || is_digit(ch)) {
+                if (end - cur >= 24) [[likely]] {
+                    const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
+                    if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
+                        if (dn.kind == FastDomNumber::Kind::Int) {
+                            base::ignore = arr.emplace_back(dn.val.i);
+                        } else {
+                            base::ignore = arr.emplace_back(dn.val.d);
+                        }
+                        goto dom_arr_sep;
+                    }
+                }
+            } else if (ch == '"') {
+                if (end - cur >= 17) [[likely]] {
+                    String s;
+                    if (try_parse_sso_string_interior(cur, s)) [[likely]] {
+                        base::ignore = arr.emplace_back(base::move(s));
+                        goto dom_arr_sep;
+                    }
+                }
+            } else if (ch == 't') {
+                if (end - cur >= 4 && __builtin_memcmp(cur, "true", 4) == 0) [[likely]] {
+                    cur += 4;
+                    base::ignore = arr.emplace_back(true);
+                    goto dom_arr_sep;
+                }
+            } else if (ch == 'f') {
+                if (end - cur >= 5 && __builtin_memcmp(cur, "false", 5) == 0) [[likely]] {
+                    cur += 5;
+                    base::ignore = arr.emplace_back(false);
+                    goto dom_arr_sep;
+                }
+            } else if (ch == 'n') {
+                if (end - cur >= 4 && __builtin_memcmp(cur, "null", 4) == 0) [[likely]] {
+                    cur += 4;
+                    base::ignore = arr.emplace_back(nullptr);
+                    goto dom_arr_sep;
+                }
+            }
+            {
+                pos_ = static_cast<usize>(cur - p);
+                Json &slot = arr.emplace_back();
+                if (!read_dom(slot)) return false;
+                cur = p + pos_;
+            }
+        dom_arr_sep:
+            if (end - cur >= 2 && *cur == ',' && kValidAfterArrayComma[static_cast<u8>(cur[1])]) [[likely]] {
+                ++cur;
+                continue;
+            }
+            skip_ws_ptr(cur, end);
+            if (cur >= end) [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+                return false;
+            }
+            if (*cur == ']') {
+                pos_ = static_cast<usize>(cur - p) + 1;
+                if (depth_ > 0) --depth_;
+                break;
+            }
+            if (*cur != ',') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
+                return false;
+            }
+            ++cur;
+            skip_ws_ptr(cur, end);
+            if (cur >= end) [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
+                return false;
+            }
+            if (*cur == ']') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
+                return false;
+            }
+            if (*cur == ',') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
+                return false;
+            }
+        }
         out = Json(base::move(arr));
         return true;
     }
     if (c == '{') {
-        if (!begin_object()) return false;
-        JsonObject obj;
-        String key;
-        bool first = true;
-        while (next_object_key(first, key)) {
-            Json val;
-            if (!read_dom(val)) return false;
-            obj.push_back(base::move(key), base::move(val));
+        if (depth_ >= opts_.max_depth) [[unlikely]] {
+            fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
+            return false;
         }
-        if (has_error()) return false;
+        ++depth_;
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedEof, "unterminated object");
+            return false;
+        }
+        JsonObject obj;
+        if (*cur == '}') {
+            pos_ = static_cast<usize>(cur - p) + 1;
+            if (depth_ > 0) --depth_;
+            if (opts_.sort_keys) obj.sort_keys();
+            out = Json(base::move(obj));
+            return true;
+        }
+        String key;
+        for (;;) {
+            if (*cur != '"') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::ExpectedString, "expected object key string");
+                return false;
+            }
+            if (detail::StringBufAccess::is_short(key) && end - cur >= 18 && try_parse_sso_string_interior(cur, key)) [[likely]] {
+                if (*cur == ':') [[likely]] {
+                    ++cur;
+                } else {
+                    skip_ws_ptr(cur, end);
+                    if (cur >= end) [[unlikely]] {
+                        pos_ = static_cast<usize>(cur - p);
+                        fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
+                        return false;
+                    }
+                    if (*cur != ':') [[unlikely]] {
+                        pos_ = static_cast<usize>(cur - p);
+                        fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
+                        return false;
+                    }
+                    ++cur;
+                }
+            } else {
+                pos_ = static_cast<usize>(cur - p);
+                if (!read_string(key)) return false;
+                cur = p + pos_;
+                skip_ws_ptr(cur, end);
+                if (cur >= end) [[unlikely]] {
+                    pos_ = static_cast<usize>(cur - p);
+                    fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
+                    return false;
+                }
+                if (*cur != ':') [[unlikely]] {
+                    pos_ = static_cast<usize>(cur - p);
+                    fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
+                    return false;
+                }
+                ++cur;
+            }
+            skip_ws_ptr(cur, end);
+            if (cur >= end) [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedEof, "expected JSON value");
+                return false;
+            }
+            const char ch = *cur;
+            if (ch == '-' || is_digit(ch)) {
+                if (end - cur >= 24) [[likely]] {
+                    const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
+                    if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
+                        if (dn.kind == FastDomNumber::Kind::Int) {
+                            obj.push_back(base::move(key), Json(dn.val.i));
+                        } else {
+                            obj.push_back(base::move(key), Json(dn.val.d));
+                        }
+                        goto dom_obj_sep;
+                    }
+                }
+            } else if (ch == '"') {
+                if (end - cur >= 17) [[likely]] {
+                    String s;
+                    if (try_parse_sso_string_interior(cur, s)) [[likely]] {
+                        obj.push_back(base::move(key), Json(base::move(s)));
+                        goto dom_obj_sep;
+                    }
+                }
+            } else if (ch == 't') {
+                if (end - cur >= 4 && __builtin_memcmp(cur, "true", 4) == 0) [[likely]] {
+                    cur += 4;
+                    obj.push_back(base::move(key), Json(true));
+                    goto dom_obj_sep;
+                }
+            } else if (ch == 'f') {
+                if (end - cur >= 5 && __builtin_memcmp(cur, "false", 5) == 0) [[likely]] {
+                    cur += 5;
+                    obj.push_back(base::move(key), Json(false));
+                    goto dom_obj_sep;
+                }
+            } else if (ch == 'n') {
+                if (end - cur >= 4 && __builtin_memcmp(cur, "null", 4) == 0) [[likely]] {
+                    cur += 4;
+                    obj.push_back(base::move(key), Json(nullptr));
+                    goto dom_obj_sep;
+                }
+            }
+            {
+                pos_ = static_cast<usize>(cur - p);
+                Json val;
+                if (!read_dom(val)) return false;
+                obj.push_back(base::move(key), base::move(val));
+                cur = p + pos_;
+            }
+        dom_obj_sep:
+            if (end - cur >= 2 && *cur == ',' && cur[1] == '"') [[likely]] {
+                ++cur;
+                continue;
+            }
+            skip_ws_ptr(cur, end);
+            if (cur >= end) [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedEof, "unterminated object");
+                return false;
+            }
+            if (*cur == '}') {
+                pos_ = static_cast<usize>(cur - p) + 1;
+                if (depth_ > 0) --depth_;
+                break;
+            }
+            if (*cur != ',') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or '}' in object");
+                return false;
+            }
+            ++cur;
+            skip_ws_ptr(cur, end);
+            if (cur >= end) [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedEof, "unterminated object after ','");
+                return false;
+            }
+            if (*cur == '}') [[unlikely]] {
+                pos_ = static_cast<usize>(cur - p);
+                fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in object");
+                return false;
+            }
+        }
         if (opts_.sort_keys) {
             obj.sort_keys();
         } else {
@@ -3580,8 +4760,14 @@ struct JsonFastAccess {
         return true;
     }
 
+    template <class T, class FastElemFn, class SlowElemFn>
+    static bool decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem, SlowElemFn &&slow_elem);
+    static bool decode_vec_nested_text(JsonReader &r, const char *&cur_io, const char *end, const JsonFieldDesc &f, void *member,
+                                       JsonDecodeError &err);
+    static bool decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err);
     template <bool Wide>
-    static bool decode_object_text_body(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start);
+    static bool decode_object_text_body(JsonReader &r, const char *&cur_io, const char *end, const JsonObjectDesc &desc, void *obj,
+                                        JsonDecodeError &err, usize obj_start);
     static bool decode_object_text_impl(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
     static bool decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err);
     template <bool Compact>
@@ -3868,110 +5054,6 @@ inline bool decode_text_opt(JsonReader &r, Optional<T> &opt, ReadFn &&read_elem)
     return true;
 }
 
-template <class T, class ReadFn>
-inline bool decode_text_vec(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, ReadFn &&read_elem) {
-    vec.clear();
-    if (!r.begin_array()) return false;
-    bool afirst = true;
-    usize idx = 0;
-    while (r.next_array_elem(afirst)) {
-        T &elem = vec.emplace_back();
-        if (!read_elem(elem)) {
-            if (!err) populate_from_reader(r, err);
-            err.prepend_index(idx);
-            return false;
-        }
-        ++idx;
-    }
-    return !r.has_error();
-}
-
-bool decode_direct_text_field(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
-    unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
-    switch (f.kind) {
-        case JsonFieldKind::Bool: return r.read_bool(*reinterpret_cast<bool *>(member));
-        case JsonFieldKind::I32: return r.read_int(*reinterpret_cast<i32 *>(member));
-        case JsonFieldKind::I64: return r.read_i64(*reinterpret_cast<i64 *>(member));
-        case JsonFieldKind::U32: return decode_text_u32(r, *reinterpret_cast<u32 *>(member), err);
-        case JsonFieldKind::U64: return r.read_u64(*reinterpret_cast<u64 *>(member));
-        case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
-        case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
-        case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
-        case JsonFieldKind::OptBool:
-            return decode_text_opt(r, *reinterpret_cast<Optional<bool> *>(member), [&](bool &v) { return r.read_bool(v); });
-        case JsonFieldKind::OptI32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<i32> *>(member), [&](i32 &v) { return r.read_int(v); });
-        case JsonFieldKind::OptI64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<i64> *>(member), [&](i64 &v) { return r.read_i64(v); });
-        case JsonFieldKind::OptU32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<u32> *>(member), [&](u32 &v) { return decode_text_u32(r, v, err); });
-        case JsonFieldKind::OptU64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<u64> *>(member), [&](u64 &v) { return r.read_u64(v); });
-        case JsonFieldKind::OptF32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<f32> *>(member), [&](f32 &v) { return decode_text_f32(r, v, err); });
-        case JsonFieldKind::OptF64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<f64> *>(member), [&](f64 &v) { return decode_text_f64(r, v, err); });
-        case JsonFieldKind::OptBaseString: {
-            auto &opt = *reinterpret_cast<Optional<String> *>(member);
-            JsonFastAccess::skip_ws_fast(r);
-            const StrView in = r.input();
-            if (r.offset() < in.size() && in[r.offset()] == 'n') {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
-            String &s = opt.emplace();
-            if (!r.read_string(s)) {
-                opt.reset();
-                return false;
-            }
-            return true;
-        }
-        case JsonFieldKind::VecI32:
-            return decode_text_vec(r, *reinterpret_cast<Vec<i32> *>(member), err, [&](i32 &v) { return r.read_int(v); });
-        case JsonFieldKind::VecI64:
-            return decode_text_vec(r, *reinterpret_cast<Vec<i64> *>(member), err, [&](i64 &v) { return r.read_i64(v); });
-        case JsonFieldKind::VecF64:
-            return decode_text_vec(r, *reinterpret_cast<Vec<f64> *>(member), err, [&](f64 &v) { return decode_text_f64(r, v, err); });
-        case JsonFieldKind::VecBaseString:
-            return decode_text_vec(r, *reinterpret_cast<Vec<String> *>(member), err, [&](String &v) { return r.read_string(v); });
-        case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_text_impl(r, *f.sub.ptr, member, err);
-        case JsonFieldKind::OptNestedObject: {
-            JsonFastAccess::skip_ws_fast(r);
-            const StrView in = r.input();
-            if (r.offset() < in.size() && in[r.offset()] == 'n') {
-                if (!r.read_null()) return false;
-                f.mutate_fn(member, true);
-                return true;
-            }
-            void *inner = f.mutate_fn(member, false);
-            if (!JsonFastAccess::decode_object_text_impl(r, *f.sub.ptr, inner, err)) {
-                f.mutate_fn(member, true);
-                return false;
-            }
-            return true;
-        }
-        case JsonFieldKind::VecNestedObject: {
-            f.mutate_fn(member, true);
-            if (!r.begin_array()) return false;
-            const JsonObjectDesc &elem_desc = *f.sub.fn();
-            bool afirst = true;
-            usize idx = 0;
-            while (r.next_array_elem(afirst)) {
-                void *elem = f.mutate_fn(member, false);
-                if (!JsonFastAccess::decode_object_text_impl(r, elem_desc, elem, err)) {
-                    err.prepend_index(idx);
-                    return false;
-                }
-                ++idx;
-            }
-            return !r.has_error();
-        }
-        case JsonFieldKind::Custom: base::unreachable();
-    }
-    return false;
-}
-
 inline bool decode_dom_bool(JsonRef ref, bool &out, JsonDecodeError &err) {
     if (const Optional<bool> v = ref.try_bool()) {
         out = *v;
@@ -4155,15 +5237,368 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
 
 } // namespace
 
-template <bool Wide>
-bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err, usize obj_start) {
+template <class T, class FastElemFn, class SlowElemFn>
+bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem,
+                                          SlowElemFn &&slow_elem) {
+    vec.clear();
+    if (r.has_error()) [[unlikely]]
+        return false;
     const char *const p = r.input_.data();
-    const usize input_n = r.input_.size();
+    const char *cur = p + r.pos_;
+    const char *const end = p + r.input_.size();
+    skip_ws_ptr(cur, end);
+    if (cur >= end || *cur != '[' || r.depth_ >= r.opts_.max_depth) [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        return r.begin_array();
+    }
+    ++r.depth_;
+    ++cur;
+    skip_ws_ptr(cur, end);
+    if (cur >= end) [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+        return false;
+    }
+    if (*cur == ']') {
+        r.pos_ = static_cast<usize>(cur - p) + 1;
+        if (r.depth_ > 0) --r.depth_;
+        return true;
+    }
+    if (*cur == ',') [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
+        return false;
+    }
+
+    usize idx = 0;
+    for (;;) {
+        if (!fast_elem(cur, end, vec)) {
+            r.pos_ = static_cast<usize>(cur - p);
+            T &elem = vec.emplace_back();
+            if (!slow_elem(elem)) {
+                if (!err) populate_from_reader(r, err);
+                err.prepend_index(idx);
+                return false;
+            }
+            cur = p + r.pos_;
+        }
+        ++idx;
+        if (end - cur >= 2 && *cur == ',' && kValidAfterArrayComma[static_cast<u8>(cur[1])]) [[likely]] {
+            ++cur;
+            continue;
+        }
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+            return false;
+        }
+        if (*cur == ']') {
+            r.pos_ = static_cast<usize>(cur - p) + 1;
+            if (r.depth_ > 0) --r.depth_;
+            return true;
+        }
+        if (*cur != ',') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
+            return false;
+        }
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
+            return false;
+        }
+        if (*cur == ']') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
+            return false;
+        }
+        if (*cur == ',') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
+            return false;
+        }
+    }
+}
+
+bool JsonFastAccess::decode_vec_nested_text(JsonReader &r, const char *&cur_io, const char *end, const JsonFieldDesc &f, void *member,
+                                            JsonDecodeError &err) {
+    f.mutate_fn(member, true);
+    if (r.has_error()) [[unlikely]]
+        return false;
+    const char *const p = r.input_.data();
+    const char *cur = cur_io;
+    skip_ws_ptr(cur, end);
+    if (cur >= end || *cur != '[' || r.depth_ >= r.opts_.max_depth) [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        return r.begin_array();
+    }
+    ++r.depth_;
+    ++cur;
+    skip_ws_ptr(cur, end);
+    if (cur >= end) [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+        return false;
+    }
+    if (*cur == ']') {
+        ++cur;
+        if (r.depth_ > 0) --r.depth_;
+        cur_io = cur;
+        return true;
+    }
+    if (*cur == ',') [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
+        r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
+        return false;
+    }
+
+    const JsonObjectDesc &elem_desc = *f.sub.fn();
+    const bool elem_wide = elem_desc.fields.size() > 64;
+    usize idx = 0;
+    for (;;) {
+        void *elem = f.mutate_fn(member, false);
+        if (!elem_wide && cur < end && *cur == '{' && r.depth_ < r.opts_.max_depth) [[likely]] {
+            const usize elem_start = static_cast<usize>(cur - p);
+            ++r.depth_;
+            ++cur;
+            cur_io = cur;
+            if (!decode_object_text_body<false>(r, cur_io, end, elem_desc, elem, err, elem_start)) [[unlikely]] {
+                err.prepend_index(idx);
+                return false;
+            }
+            cur = cur_io;
+        } else {
+            r.pos_ = static_cast<usize>(cur - p);
+            if (!decode_object_text_impl(r, elem_desc, elem, err)) {
+                err.prepend_index(idx);
+                return false;
+            }
+            cur = p + r.pos_;
+        }
+        ++idx;
+        if (end - cur >= 2 && *cur == ',' && cur[1] == '{') [[likely]] {
+            ++cur;
+            continue;
+        }
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
+            return false;
+        }
+        if (*cur == ']') {
+            ++cur;
+            if (r.depth_ > 0) --r.depth_;
+            cur_io = cur;
+            return true;
+        }
+        if (*cur != ',') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or ']' in array");
+            return false;
+        }
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array after ','");
+            return false;
+        }
+        if (*cur == ']') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in array");
+            return false;
+        }
+        if (*cur == ',') [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
+            r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' in array");
+            return false;
+        }
+    }
+}
+
+bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
+    unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
+    switch (f.kind) {
+        case JsonFieldKind::Bool: return r.read_bool(*reinterpret_cast<bool *>(member));
+        case JsonFieldKind::I32: return r.read_int(*reinterpret_cast<i32 *>(member));
+        case JsonFieldKind::I64: return r.read_i64(*reinterpret_cast<i64 *>(member));
+        case JsonFieldKind::U32: return decode_text_u32(r, *reinterpret_cast<u32 *>(member), err);
+        case JsonFieldKind::U64: return r.read_u64(*reinterpret_cast<u64 *>(member));
+        case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
+        case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
+        case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
+        case JsonFieldKind::OptBool:
+            return decode_text_opt(r, *reinterpret_cast<Optional<bool> *>(member), [&](bool &v) { return r.read_bool(v); });
+        case JsonFieldKind::OptI32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<i32> *>(member), [&](i32 &v) { return r.read_int(v); });
+        case JsonFieldKind::OptI64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<i64> *>(member), [&](i64 &v) { return r.read_i64(v); });
+        case JsonFieldKind::OptU32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<u32> *>(member), [&](u32 &v) { return decode_text_u32(r, v, err); });
+        case JsonFieldKind::OptU64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<u64> *>(member), [&](u64 &v) { return r.read_u64(v); });
+        case JsonFieldKind::OptF32:
+            return decode_text_opt(r, *reinterpret_cast<Optional<f32> *>(member), [&](f32 &v) { return decode_text_f32(r, v, err); });
+        case JsonFieldKind::OptF64:
+            return decode_text_opt(r, *reinterpret_cast<Optional<f64> *>(member), [&](f64 &v) { return decode_text_f64(r, v, err); });
+        case JsonFieldKind::OptBaseString: {
+            auto &opt = *reinterpret_cast<Optional<String> *>(member);
+            skip_ws_fast(r);
+            const StrView in = r.input();
+            if (r.offset() < in.size() && in[r.offset()] == 'n') {
+                if (!r.read_null()) return false;
+                opt.reset();
+                return true;
+            }
+            String &s = opt.emplace();
+            if (!r.read_string(s)) {
+                opt.reset();
+                return false;
+            }
+            return true;
+        }
+        case JsonFieldKind::VecI32:
+            return decode_vec_text_fast(
+                r, *reinterpret_cast<Vec<i32> *>(member), err,
+                [](const char *&cur, const char *end, Vec<i32> &vec) noexcept -> bool {
+                    i32 v = 0;
+                    if (end - cur >= 12 && try_parse_i32_interior(cur, v)) [[likely]] {
+                        vec.push_back(v);
+                        return true;
+                    }
+                    return false;
+                },
+                [&](i32 &v) { return r.read_int(v); });
+        case JsonFieldKind::VecI64:
+            return decode_vec_text_fast(
+                r, *reinterpret_cast<Vec<i64> *>(member), err,
+                [](const char *&cur, const char *end, Vec<i64> &vec) noexcept -> bool {
+                    i64 v = 0;
+                    if (end - cur >= 21 && try_parse_i64_interior(cur, v)) [[likely]] {
+                        vec.push_back(v);
+                        return true;
+                    }
+                    return false;
+                },
+                [&](i64 &v) { return r.read_i64(v); });
+        case JsonFieldKind::VecF64:
+            return decode_vec_text_fast(
+                r, *reinterpret_cast<Vec<f64> *>(member), err,
+                [](const char *&cur, const char *end, Vec<f64> &vec) noexcept -> bool {
+                    f64 v = 0.0;
+                    if (end - cur >= 24 && try_parse_f64_interior(cur, end, v)) [[likely]] {
+                        vec.push_back(v);
+                        return true;
+                    }
+                    return false;
+                },
+                [&](f64 &v) { return decode_text_f64(r, v, err); });
+        case JsonFieldKind::VecBaseString:
+            return decode_vec_text_fast(
+                r, *reinterpret_cast<Vec<String> *>(member), err,
+                [](const char *&cur, const char *end, Vec<String> &vec) -> bool {
+                    if (end - cur >= 17 && *cur == '"') [[likely]] {
+                        String s;
+                        if (try_parse_sso_string_interior(cur, s)) [[likely]] {
+                            vec.push_back(base::move(s));
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                [&](String &v) { return r.read_string(v); });
+        case JsonFieldKind::NestedObject: return decode_object_text_impl(r, *f.sub.ptr, member, err);
+        case JsonFieldKind::OptNestedObject: {
+            skip_ws_fast(r);
+            const StrView in = r.input();
+            if (r.offset() < in.size() && in[r.offset()] == 'n') {
+                if (!r.read_null()) return false;
+                f.mutate_fn(member, true);
+                return true;
+            }
+            void *inner = f.mutate_fn(member, false);
+            if (!decode_object_text_impl(r, *f.sub.ptr, inner, err)) {
+                f.mutate_fn(member, true);
+                return false;
+            }
+            return true;
+        }
+        case JsonFieldKind::VecNestedObject: {
+            const char *const p = r.input_.data();
+            const char *cur = p + r.pos_;
+            const char *const end = p + r.input_.size();
+            const bool ok = decode_vec_nested_text(r, cur, end, f, member, err);
+            if (ok) r.pos_ = static_cast<usize>(cur - p);
+            return ok;
+        }
+        case JsonFieldKind::Custom: base::unreachable();
+    }
+    return false;
+}
+
+template <bool Wide>
+bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io, const char *end, const JsonObjectDesc &desc, void *obj,
+                                             JsonDecodeError &err, usize obj_start) {
+    const char *const p = r.input_.data();
+    const char *cur = cur_io;
     const JsonFieldDesc *const fields = desc.fields.data();
     const usize n = desc.fields.size();
 
+    // Return code from out-of-line fallback key lookup: 0 = end of object (or error), 1 = skipped unknown key (continue), 2 = found field.
+    struct KeyFallback {
+        [[gnu::noinline]] static int run(JsonReader &reader, const JsonObjectDesc &d, bool &first_v, usize &hint_v, usize &found_v,
+                                         usize &key_start_v, JsonDecodeError &e) {
+            String scratch_key;
+            StrView key_view{};
+            if (!next_object_key_view(reader, first_v, key_view, scratch_key, key_start_v)) return 0;
+            found_v = find_field_with_hint(d.fields, key_view, hint_v);
+            if (found_v == d.fields.size()) {
+                if (d.allow_unknown || is_ignored_key(d.ignored_keys, key_view)) {
+                    if (!reader.skip_value()) {
+                        populate_from_reader(reader, e);
+                        e.prepend_field(key_view);
+                        return -1;
+                    }
+                    return 1;
+                }
+                e.code = JsonErrorCode::UnknownKey;
+                e.offset = key_start_v;
+                e.detail.assign("unknown key");
+                e.prepend_field(key_view);
+                return -1;
+            }
+            return 2;
+        }
+    };
+
+    struct ConstTagCheck {
+        [[gnu::noinline]] static bool run(JsonReader &reader, const JsonFieldDesc &fd, JsonDecodeError &e) {
+            skip_ws_fast(reader);
+            const usize val_start = reader.pos_;
+            String scratch_val;
+            StrView actual_view{};
+            if (!read_string_view(reader, actual_view, scratch_val)) {
+                populate_from_reader(reader, e);
+                e.prepend_field(fd.name);
+                return false;
+            }
+            if (actual_view != fd.const_value) {
+                e.code = JsonErrorCode::ConstraintViolated;
+                e.offset = val_start;
+                e.detail.assign("constant tag mismatch");
+                e.prepend_field(fd.name);
+                return false;
+            }
+            return true;
+        }
+    };
+
     u64 seen_inline = 0;
-    SmallVec<u64, 4> seen_words;
+    conditional_t<Wide, SmallVec<u64, 4>, u8> seen_words{};
     if constexpr (Wide) {
         seen_words.resize((n + 63) / 64, 0);
     }
@@ -4190,29 +5625,29 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         usize key_start = 0;
 
         if constexpr (!Wide) {
-            if (r.pos_ < input_n && static_cast<u8>(p[r.pos_]) <= 0x20u) [[unlikely]] {
-                r.skip_ws();
+            if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
+                skip_ws_ptr_slow(cur, end);
             }
-            if (r.pos_ < input_n && p[r.pos_] == '}') {
-                ++r.pos_;
+            if (cur < end && *cur == '}') {
+                ++cur;
                 if (r.depth_ > 0) --r.depth_;
                 break;
             }
             // Speculative in-order wire-key match (also peeks past up to 3 omitted optional/defaultable fields).
             if (hint < n) {
                 usize probe = hint;
+                const usize skip_comma = first ? 1u : 0u;
+                const usize name_off = first ? 1u : 2u;
                 for (usize tries = 0; tries < 4 && probe < n; ++tries, ++probe) {
                     const JsonFieldDesc &cand = fields[probe];
                     if ((cand.flags & kFieldSkip) != 0) continue;
                     if ((cand.flags & kFieldSimpleKey) != 0) {
-                        const usize skip_comma = first ? 1u : 0u;
                         const char *const lit = cand.wire_key.data() + skip_comma;
                         const usize lit_len = cand.wire_key.size() - skip_comma;
-                        const usize name_off = first ? 1u : 2u;
-                        if (r.pos_ + lit_len <= input_n && p[r.pos_ + name_off] == lit[name_off] &&
-                            __builtin_memcmp(p + r.pos_, lit, lit_len) == 0) {
-                            key_start = r.pos_ + name_off;
-                            r.pos_ += lit_len;
+                        if (end - cur >= static_cast<isize>(lit_len) && cur[name_off] == lit[name_off] &&
+                            eq_bytes_fast(cur, lit, lit_len)) {
+                            key_start = static_cast<usize>(cur - p) + name_off;
+                            cur += lit_len;
                             first = false;
                             found = probe;
                             hint = probe + 1;
@@ -4225,30 +5660,18 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         }
 
         if (found == n) [[unlikely]] {
-            String scratch_key;
-            StrView key_view{};
-            if (!next_object_key_view(r, first, key_view, scratch_key, key_start)) break;
-            found = find_field_with_hint(desc.fields, key_view, hint);
-            if (found == n) {
-                if (desc.allow_unknown || is_ignored_key(desc.ignored_keys, key_view)) {
-                    if (!r.skip_value()) {
-                        populate_from_reader(r, err);
-                        err.prepend_field(key_view);
-                        return false;
-                    }
-                    continue;
-                }
-                err.code = JsonErrorCode::UnknownKey;
-                err.offset = key_start;
-                err.detail.assign("unknown key");
-                err.prepend_field(key_view);
-                return false;
-            }
+            r.pos_ = static_cast<usize>(cur - p);
+            const int status = KeyFallback::run(r, desc, first, hint, found, key_start, err);
+            cur = p + r.pos_;
+            if (status < 0) return false;
+            if (status == 0) break;
+            if (status == 1) continue;
         }
 
         const JsonFieldDesc &f = fields[found];
         const bool was_seen = is_seen(found);
         if (was_seen && !desc.allow_duplicate) [[unlikely]] {
+            r.pos_ = static_cast<usize>(cur - p);
             err.code = JsonErrorCode::DuplicateKey;
             err.offset = key_start;
             err.detail.assign("duplicate key");
@@ -4258,28 +5681,158 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         mark_seen(found);
 
         if ((f.flags & kFieldConstTag) != 0) [[unlikely]] {
-            skip_ws_fast(r);
-            const usize val_start = r.pos_;
-            String scratch_val;
-            StrView actual_view{};
-            if (!read_string_view(r, actual_view, scratch_val)) {
-                populate_from_reader(r, err);
-                err.prepend_field(f.name);
-                return false;
-            }
-            if (actual_view != f.const_value) {
-                err.code = JsonErrorCode::ConstraintViolated;
-                err.offset = val_start;
-                err.detail.assign("constant tag mismatch");
-                err.prepend_field(f.name);
-                return false;
-            }
+            r.pos_ = static_cast<usize>(cur - p);
+            if (!ConstTagCheck::run(r, f, err)) return false;
+            cur = p + r.pos_;
             continue;
         }
 
+        if constexpr (!Wide) {
+            if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
+                skip_ws_ptr_slow(cur, end);
+            }
+            unsigned char *const member = static_cast<unsigned char *>(obj) + f.offset;
+            switch (f.kind) {
+                case JsonFieldKind::BaseString: {
+                    String &s = *reinterpret_cast<String *>(member);
+                    if (end - cur >= 17 && *cur == '"' && detail::StringBufAccess::is_short(s) && try_parse_sso_string_interior(cur, s))
+                        [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::I32: {
+                    if (end - cur >= 12 && try_parse_i32_interior(cur, *reinterpret_cast<i32 *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::Bool: {
+                    if (end - cur >= 5) [[likely]] {
+                        if (*cur == 't' && __builtin_memcmp(cur, "true", 4) == 0) {
+                            *reinterpret_cast<bool *>(member) = true;
+                            cur += 4;
+                            continue;
+                        }
+                        if (*cur == 'f' && __builtin_memcmp(cur, "false", 5) == 0) {
+                            *reinterpret_cast<bool *>(member) = false;
+                            cur += 5;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                case JsonFieldKind::F64: {
+                    if (end - cur >= 24 && try_parse_f64_interior(cur, end, *reinterpret_cast<f64 *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::I64: {
+                    if (end - cur >= 21 && try_parse_i64_interior(cur, *reinterpret_cast<i64 *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::U64: {
+                    if (end - cur >= 21 && try_parse_u64_interior(cur, *reinterpret_cast<u64 *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::U32: {
+                    if (end - cur >= 11 && try_parse_u32_interior(cur, *reinterpret_cast<u32 *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::OptBaseString: {
+                    if (end - cur >= 17 && *cur == '"' &&
+                        try_parse_opt_sso_string_interior(cur, *reinterpret_cast<Optional<String> *>(member))) [[likely]] {
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::OptI32: {
+                    i32 v = 0;
+                    if (end - cur >= 12 && *cur != 'n' && try_parse_i32_interior(cur, v)) [[likely]] {
+                        reinterpret_cast<Optional<i32> *>(member)->emplace(v);
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::OptBool: {
+                    if (end - cur >= 5) [[likely]] {
+                        if (*cur == 't' && __builtin_memcmp(cur, "true", 4) == 0) {
+                            reinterpret_cast<Optional<bool> *>(member)->emplace(true);
+                            cur += 4;
+                            continue;
+                        }
+                        if (*cur == 'f' && __builtin_memcmp(cur, "false", 5) == 0) {
+                            reinterpret_cast<Optional<bool> *>(member)->emplace(false);
+                            cur += 5;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                case JsonFieldKind::NestedObject: {
+                    if (!was_seen && cur < end && *cur == '{' && r.depth_ < r.opts_.max_depth && f.sub.ptr->fields.size() <= 64)
+                        [[likely]] {
+                        const usize sub_start = static_cast<usize>(cur - p);
+                        ++r.depth_;
+                        ++cur;
+                        cur_io = cur;
+                        const bool ok = decode_object_text_body<false>(r, cur_io, end, *f.sub.ptr, member, err, sub_start);
+                        cur = cur_io;
+                        if (!ok) [[unlikely]] {
+                            if (!err) populate_from_reader(r, err);
+                            err.prepend_field(f.name);
+                            return false;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::OptNestedObject: {
+                    if (cur < end && *cur == '{' && r.depth_ < r.opts_.max_depth && f.sub.ptr->fields.size() <= 64) [[likely]] {
+                        void *inner = f.mutate_fn(member, false);
+                        const usize sub_start = static_cast<usize>(cur - p);
+                        ++r.depth_;
+                        ++cur;
+                        cur_io = cur;
+                        const bool ok = decode_object_text_body<false>(r, cur_io, end, *f.sub.ptr, inner, err, sub_start);
+                        cur = cur_io;
+                        if (!ok) [[unlikely]] {
+                            f.mutate_fn(member, true);
+                            if (!err) populate_from_reader(r, err);
+                            err.prepend_field(f.name);
+                            return false;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                case JsonFieldKind::VecNestedObject: {
+                    cur_io = cur;
+                    const bool ok = decode_vec_nested_text(r, cur_io, end, f, member, err);
+                    cur = cur_io;
+                    if (!ok) [[unlikely]] {
+                        if (!err) populate_from_reader(r, err);
+                        err.prepend_field(f.name);
+                        return false;
+                    }
+                    continue;
+                }
+                default: break;
+            }
+        }
+
+        r.pos_ = static_cast<usize>(cur - p);
         const bool ok = (f.kind != JsonFieldKind::Custom && (f.kind != JsonFieldKind::NestedObject || !was_seen)) ?
-                            decode_direct_text_field(r, f, obj, err) :
+                            decode_direct_text_field_impl(r, f, obj, err) :
                             f.read_text(r, obj, err);
+        cur = p + r.pos_;
         if (!ok) [[unlikely]] {
             if (!err) populate_from_reader(r, err);
             err.prepend_field(f.name);
@@ -4288,6 +5841,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
     }
 
     if (r.has_error()) [[unlikely]] {
+        r.pos_ = static_cast<usize>(cur - p);
         populate_from_reader(r, err);
         return false;
     }
@@ -4296,6 +5850,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         if (desc.has_required_mask) {
             const u64 missing = desc.required_mask & ~seen_inline;
             if (missing != 0) [[unlikely]] {
+                r.pos_ = static_cast<usize>(cur - p);
                 const usize idx = static_cast<usize>(__builtin_ctzll(missing));
                 err.code = JsonErrorCode::MissingKey;
                 err.offset = obj_start;
@@ -4307,6 +5862,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
             for (usize i = 0; i < n; ++i) {
                 const JsonFieldDesc &f = fields[i];
                 if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+                    r.pos_ = static_cast<usize>(cur - p);
                     err.code = JsonErrorCode::MissingKey;
                     err.offset = obj_start;
                     err.detail.assign("missing required key");
@@ -4319,6 +5875,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         for (usize i = 0; i < n; ++i) {
             const JsonFieldDesc &f = fields[i];
             if ((f.flags & kFieldSkip) == 0 && (f.flags & kFieldRequired) != 0 && !is_seen(i)) {
+                r.pos_ = static_cast<usize>(cur - p);
                 err.code = JsonErrorCode::MissingKey;
                 err.offset = obj_start;
                 err.detail.assign("missing required key");
@@ -4329,6 +5886,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
     }
 
     if (desc.validate && !desc.validate(obj, err)) {
+        r.pos_ = static_cast<usize>(cur - p);
         if (!err) {
             err.code = JsonErrorCode::ConstraintViolated;
             err.offset = obj_start;
@@ -4339,6 +5897,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const JsonObjectDesc
         return false;
     }
 
+    cur_io = cur;
     return true;
 }
 
@@ -4347,24 +5906,27 @@ bool JsonFastAccess::decode_object_text_impl(JsonReader &r, const JsonObjectDesc
         populate_from_reader(r, err);
         return false;
     }
-    skip_ws_fast(r);
     const char *const p = r.input_.data();
-    const usize input_n = r.input_.size();
-    const usize obj_start = r.pos_;
-    if (obj_start >= input_n || p[obj_start] != '{' || r.depth_ >= r.opts_.max_depth) [[unlikely]] {
+    const char *cur = p + r.pos_;
+    const char *const end = p + r.input_.size();
+    skip_ws_ptr(cur, end);
+    const usize obj_start = static_cast<usize>(cur - p);
+    if (cur >= end || *cur != '{' || r.depth_ >= r.opts_.max_depth) [[unlikely]] {
+        r.pos_ = obj_start;
         if (!r.begin_object()) {
             populate_from_reader(r, err);
             return false;
         }
+        cur = p + r.pos_;
     } else {
         ++r.depth_;
-        ++r.pos_;
+        ++cur;
     }
 
-    if (desc.fields.size() > 64) [[unlikely]] {
-        return decode_object_text_body<true>(r, desc, obj, err, obj_start);
-    }
-    return decode_object_text_body<false>(r, desc, obj, err, obj_start);
+    const bool ok = (desc.fields.size() > 64) ? decode_object_text_body<true>(r, cur, end, desc, obj, err, obj_start) :
+                                                decode_object_text_body<false>(r, cur, end, desc, obj, err, obj_start);
+    if (ok) r.pos_ = static_cast<usize>(cur - p);
+    return ok;
 }
 
 bool JsonFastAccess::decode_object_dom_impl(JsonRef ref, const JsonObjectDesc &desc, void *obj, JsonDecodeError &err) {
