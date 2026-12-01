@@ -3414,6 +3414,30 @@ TEST(JsonWriterTest, DomPrettyParityPreReserveAndMultiEscapeDrain) {
         EXPECT_TRUE(base::json_equal(big_dom, *p_c, true));
         EXPECT_TRUE(base::json_equal(big_dom, *p_p, true));
     }
+
+    // Skewed DOM pre_reserve_dom cap: must not extrapolate 4 samples into GB OOM.
+    {
+        base::JsonArray skewed;
+        skewed.reserve(4096);
+        skewed.push_back(base::Json(base::String(1u << 20, 'Z')));
+        for (int i = 1; i < 4096; ++i) skewed.push_back(base::Json(nullptr));
+        const base::String out = base::dump_json(base::Json(base::move(skewed)));
+        EXPECT_EQ(out.size(), 2u + (1u << 20) + 2u + 4095u * 5u);
+        EXPECT_LE(out.capacity(), (4u << 20) + 64u);
+
+        base::JsonArray sub;
+        sub.reserve(10000);
+        sub.push_back(base::Json(base::String(10240, 'Q')));
+        for (int i = 1; i < 10000; ++i) sub.push_back(base::Json(nullptr));
+
+        base::JsonArray skewed_nested;
+        skewed_nested.reserve(4096);
+        skewed_nested.push_back(base::Json(base::move(sub)));
+        for (int i = 1; i < 4096; ++i) skewed_nested.push_back(base::Json(base::JsonArray{}));
+        const base::String out_nested = base::dump_json(base::Json(base::move(skewed_nested)));
+        EXPECT_EQ(out_nested.size(), 2u + (2u + 10242u + 9999u * 5u) + 4095u * 3u);
+        EXPECT_LE(out_nested.capacity(), (4u << 20) + 64u);
+    }
 }
 
 } // namespace

@@ -4670,6 +4670,8 @@ struct JsonFastAccess {
         }
     }
 
+    static constexpr usize kMaxSpeculativeReserve = usize{4} << 20;
+
     static inline usize est_json_node_o1(const Json &v, usize indent_extra) noexcept {
         switch (v.kind()) {
             case JsonKind::Null:
@@ -4677,28 +4679,47 @@ struct JsonFastAccess {
             case JsonKind::Int:
             case JsonKind::Uint: return 6;
             case JsonKind::Double: return 14;
-            case JsonKind::String: return v.str_or().size() + 2;
+            case JsonKind::String: {
+                const usize len = v.str_or().size();
+                return len >= kMaxSpeculativeReserve - 2 ? kMaxSpeculativeReserve : (len + 2);
+            }
             case JsonKind::Array: {
                 const Span<const Json> elems = v.elements();
                 if (elems.empty()) return 2;
-                const usize per = (elems[0].is_string() ? elems[0].str_or().size() + 3 : 10) + indent_extra;
-                return 2 + (elems.size() <= 1048576 ? elems.size() * per : 1048576);
+                const usize elem_est =
+                    elems[0].is_string() ?
+                        (elems[0].str_or().size() >= kMaxSpeculativeReserve - 3 ? kMaxSpeculativeReserve : elems[0].str_or().size() + 3) :
+                        10;
+                const usize per = (elem_est > kMaxSpeculativeReserve - indent_extra) ? kMaxSpeculativeReserve : (elem_est + indent_extra);
+                if (elems.size() > (kMaxSpeculativeReserve - 2) / per) return kMaxSpeculativeReserve;
+                return 2 + elems.size() * per;
             }
             case JsonKind::Object: {
                 const JsonObject &obj = *v.try_object();
                 if (obj.empty()) return 2;
                 const auto &e0 = obj.data()[0];
-                const usize val_est = e0.second.is_object() ? (2 + e0.second.try_object()->size() * 16) :
-                                                              (e0.second.is_array() ? (2 + e0.second.elements().size() * 8) : 12);
-                const usize per = e0.first.size() + 4 + val_est + indent_extra;
-                return 2 + (obj.size() <= 1048576 ? obj.size() * per : 1048576);
+                usize val_est = 12;
+                if (e0.second.is_object()) {
+                    const usize sub_sz = e0.second.try_object()->size();
+                    val_est = (sub_sz > (kMaxSpeculativeReserve - 2) / 16) ? kMaxSpeculativeReserve : (2 + sub_sz * 16);
+                } else if (e0.second.is_array()) {
+                    const usize sub_sz = e0.second.elements().size();
+                    val_est = (sub_sz > (kMaxSpeculativeReserve - 2) / 8) ? kMaxSpeculativeReserve : (2 + sub_sz * 8);
+                }
+                const usize key_len = e0.first.size() < kMaxSpeculativeReserve ? e0.first.size() : kMaxSpeculativeReserve;
+                const usize overhead = 4 + indent_extra;
+                const usize per =
+                    (key_len > kMaxSpeculativeReserve - val_est - overhead) ? kMaxSpeculativeReserve : (key_len + overhead + val_est);
+                if (obj.size() > (kMaxSpeculativeReserve - 2) / per) return kMaxSpeculativeReserve;
+                return 2 + obj.size() * per;
             }
         }
         return 8;
     }
 
     static inline void pre_reserve_dom(StrBuf &out, const Json &value, JsonWriteOptions opts) {
-        const usize indent_extra = (opts.indent >= 0) ? (2 + static_cast<usize>(opts.indent)) : 0;
+        const usize indent_step = (opts.indent >= 0) ? (static_cast<usize>(opts.indent) <= 64 ? static_cast<usize>(opts.indent) : 64) : 0;
+        const usize indent_extra = (opts.indent >= 0) ? (2 + indent_step) : 0;
         usize est = 0;
         switch (value.kind()) {
             case JsonKind::String: {
@@ -4719,8 +4740,7 @@ struct JsonFastAccess {
                     sample_sum += est_json_node_o1(elems[idx], indent_extra) + 1 + indent_extra;
                 }
                 const usize avg = (sample_sum + samples - 1) / samples;
-                const usize max_est = String::max_size() - 64;
-                est = (n <= max_est / avg) ? (4 + n * avg) : max_est;
+                est = (n <= (kMaxSpeculativeReserve - 4) / avg) ? (4 + n * avg) : kMaxSpeculativeReserve;
                 if (est <= 64 && n < 4) est = 0;
                 break;
             }
@@ -4733,11 +4753,12 @@ struct JsonFastAccess {
                 usize sample_sum = 0;
                 for (usize k = 0; k < samples; ++k) {
                     const usize idx = (n < 4) ? k : ((k * (n - 1)) / 3);
-                    sample_sum += entries[idx].first.size() + 4 + est_json_node_o1(entries[idx].second, indent_extra) + indent_extra;
+                    const usize klen =
+                        entries[idx].first.size() < kMaxSpeculativeReserve ? entries[idx].first.size() : kMaxSpeculativeReserve;
+                    sample_sum += klen + 4 + est_json_node_o1(entries[idx].second, indent_extra) + indent_extra;
                 }
                 const usize avg = (sample_sum + samples - 1) / samples;
-                const usize max_est = String::max_size() - 64;
-                est = (n <= max_est / avg) ? (4 + n * avg) : max_est;
+                est = (n <= (kMaxSpeculativeReserve - 4) / avg) ? (4 + n * avg) : kMaxSpeculativeReserve;
                 if (est <= 64 && n < 4) est = 0;
                 break;
             }
