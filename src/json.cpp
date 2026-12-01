@@ -4507,10 +4507,11 @@ struct JsonFastAccess {
                     const usize sub_sz = e0.second.elements().size();
                     val_est = (sub_sz > (kMaxSpeculativeReserve - 2) / 8) ? kMaxSpeculativeReserve : (2 + sub_sz * 8);
                 }
-                const usize key_len = e0.first.size() < kMaxSpeculativeReserve ? e0.first.size() : kMaxSpeculativeReserve;
                 const usize overhead = 4 + indent_extra;
+                if (val_est >= kMaxSpeculativeReserve - overhead) return kMaxSpeculativeReserve;
+                const usize key_len = e0.first.size();
                 const usize per =
-                    (key_len > kMaxSpeculativeReserve - val_est - overhead) ? kMaxSpeculativeReserve : (key_len + overhead + val_est);
+                    (key_len >= kMaxSpeculativeReserve - val_est - overhead) ? kMaxSpeculativeReserve : (key_len + overhead + val_est);
                 if (obj.size() > (kMaxSpeculativeReserve - 2) / per) return kMaxSpeculativeReserve;
                 return 2 + obj.size() * per;
             }
