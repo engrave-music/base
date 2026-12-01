@@ -1702,9 +1702,8 @@ constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x060
 }
 #endif
 
-[[gnu::noinline]] void skip_ws_ptr_slow(const char *&cur, const char *end) noexcept {
-    const char *p = cur;
-    if (p >= end || !is_ws(*p)) return;
+[[gnu::noinline]] const char *skip_ws_ptr_slow(const char *p, const char *end) noexcept {
+    if (p >= end || !is_ws(*p)) return p;
     ++p;
 #if defined(__SSE2__)
     if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
@@ -1718,8 +1717,7 @@ constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x060
                                             _mm_or_si128(_mm_cmpeq_epi8(v, v_tb), _mm_cmpeq_epi8(v, v_cr)));
             const unsigned not_ws = static_cast<unsigned>(~_mm_movemask_epi8(ws)) & 0xFFFFu;
             if (not_ws != 0) {
-                cur = p + static_cast<usize>(__builtin_ctz(not_ws));
-                return;
+                return p + static_cast<usize>(__builtin_ctz(not_ws));
             }
             p += 16;
         }
@@ -1747,12 +1745,16 @@ constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x060
         if (!is_ws(*p)) break;
         ++p;
     }
-    cur = p;
+    return p;
 }
 
 inline void skip_ws_ptr(const char *&cur, const char *end) noexcept {
     if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
-        skip_ws_ptr_slow(cur, end);
+        if (*cur == ' ') {
+            ++cur;
+            if (cur >= end || static_cast<u8>(*cur) > 0x20u) return;
+        }
+        cur = skip_ws_ptr_slow(cur, end);
     }
 }
 
@@ -2959,7 +2961,9 @@ bool JsonReader::read_f64(f64 &out) noexcept {
     if (!has_error()) [[likely]] {
         const char *const p = input_.data();
         const usize n = input_.size();
-        const usize i = pos_;
+        usize i = pos_;
+        if (i < n && p[i] == ' ') [[unlikely]]
+            ++i;
         if (n - i >= 24) [[likely]] {
             const char *cur = p + i;
             if (try_parse_f64_interior(cur, p + n, out)) [[likely]] {
@@ -3306,8 +3310,12 @@ bool JsonReader::skip_string() noexcept {
 
 bool JsonReader::begin_array() noexcept {
     if (!has_error()) [[likely]] {
-        const usize i = pos_;
-        if (i < input_.size() && input_.data()[i] == '[' && depth_ < opts_.max_depth) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        usize i = pos_;
+        if (i < n && p[i] == ' ') [[unlikely]]
+            ++i;
+        if (i < n && p[i] == '[' && depth_ < opts_.max_depth) [[likely]] {
             ++depth_;
             pos_ = i + 1;
             return true;
@@ -3406,8 +3414,12 @@ bool JsonReader::next_array_elem(bool &first) noexcept {
 
 bool JsonReader::begin_object() noexcept {
     if (!has_error()) [[likely]] {
-        const usize i = pos_;
-        if (i < input_.size() && input_.data()[i] == '{' && depth_ < opts_.max_depth) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        usize i = pos_;
+        if (i < n && p[i] == ' ') [[unlikely]]
+            ++i;
+        if (i < n && p[i] == '{' && depth_ < opts_.max_depth) [[likely]] {
             ++depth_;
             pos_ = i + 1;
             return true;
@@ -3563,17 +3575,33 @@ bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &ke
 
 bool JsonReader::skip_value() noexcept {
     if (has_error()) return false;
+    const char *const p = input_.data();
+    const usize n = input_.size();
+    const char *const end = p + n;
+    auto ws = [&]() noexcept {
+        if (pos_ < n && static_cast<u8>(p[pos_]) <= 0x20u) {
+            const char *cur = p + pos_;
+            if (*cur == ' ') {
+                ++cur;
+                if (cur >= end || static_cast<u8>(*cur) > 0x20u) {
+                    pos_ = static_cast<usize>(cur - p);
+                    return;
+                }
+            }
+            pos_ = static_cast<usize>(skip_ws_ptr_slow(cur, end) - p);
+        }
+    };
     // Frame byte: bit 0 = Object(1)/Array(0), bit 1 = has_elements.
     SmallVec<u8, 64> stack;
     bool expecting_value = true;
     for (;;) {
         if (expecting_value) {
-            skip_ws();
-            if (pos_ >= input_.size()) {
+            ws();
+            if (pos_ >= n) {
                 fail_here(JsonErrorCode::UnexpectedEof, "expected JSON value");
                 return false;
             }
-            const char c = input_[pos_];
+            const char c = p[pos_];
             if (c == '[') {
                 if (depth_ >= opts_.max_depth) {
                     fail_here(JsonErrorCode::DepthExceeded, "maximum nesting depth exceeded");
@@ -3617,8 +3645,8 @@ bool JsonReader::skip_value() noexcept {
 
         if (stack.empty()) return true;
 
-        skip_ws();
-        if (pos_ >= input_.size()) {
+        ws();
+        if (pos_ >= n) {
             fail_here(JsonErrorCode::UnexpectedEof, "unterminated container");
             return false;
         }
@@ -3627,46 +3655,46 @@ bool JsonReader::skip_value() noexcept {
         const bool is_first = (top & 0x02u) == 0;
         const char close = is_obj ? '}' : ']';
 
-        if (input_[pos_] == close) {
+        if (p[pos_] == close) {
             ++pos_;
             if (depth_ > 0) --depth_;
             stack.pop_back();
             continue;
         }
         if (!is_first) {
-            if (input_[pos_] != ',') {
+            if (p[pos_] != ',') {
                 fail_here(JsonErrorCode::UnexpectedChar, is_obj ? "expected ',' or '}' in object" : "expected ',' or ']' in array");
                 return false;
             }
             ++pos_;
-            skip_ws();
-            if (pos_ >= input_.size()) {
+            ws();
+            if (pos_ >= n) {
                 fail_here(JsonErrorCode::UnexpectedEof, "unterminated container after ','");
                 return false;
             }
-            if (input_[pos_] == close) {
+            if (p[pos_] == close) {
                 fail_here(JsonErrorCode::UnexpectedChar, is_obj ? "trailing comma in object" : "trailing comma in array");
                 return false;
             }
         } else {
-            if (!is_obj && input_[pos_] == ',') {
+            if (!is_obj && p[pos_] == ',') {
                 fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
                 return false;
             }
             top |= 0x02u;
         }
         if (is_obj) {
-            if (input_[pos_] != '"') {
+            if (p[pos_] != '"') {
                 fail_here(JsonErrorCode::ExpectedString, "expected object key string");
                 return false;
             }
             if (!skip_string()) return false;
-            skip_ws();
-            if (pos_ >= input_.size()) {
+            ws();
+            if (pos_ >= n) {
                 fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
                 return false;
             }
-            if (input_[pos_] != ':') {
+            if (p[pos_] != ':') {
                 fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
                 return false;
             }
@@ -5676,7 +5704,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
 
         if constexpr (!Wide) {
             if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
-                skip_ws_ptr_slow(cur, end);
+                cur = skip_ws_ptr_slow(cur, end);
             }
             if (cur < end && *cur == '}') {
                 ++cur;
@@ -5739,7 +5767,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
 
         if constexpr (!Wide) {
             if (cur < end && static_cast<u8>(*cur) <= 0x20u) [[unlikely]] {
-                skip_ws_ptr_slow(cur, end);
+                cur = skip_ws_ptr_slow(cur, end);
             }
             unsigned char *const member = static_cast<unsigned char *>(obj) + f.offset;
             switch (f.kind) {
