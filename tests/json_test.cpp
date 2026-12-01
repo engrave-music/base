@@ -2849,13 +2849,20 @@ TEST(JsonTableRuntimeTest, DecodeTaggedTextAndDom) {
     }
 }
 
-TEST(JsonNumericFastPathTest, EiselLemireAndSchubfachBitExactParity) {
+TEST(JsonNumericFastPathTest, EiselLemireAndZmijBitExactParity) {
     auto bits_of = [](double d) noexcept -> base::u64 { return __builtin_bit_cast(base::u64, d); };
 
     auto verify_double = [&](double d) {
         base::JsonWriter w;
         w.write_f64(d);
         const base::StrView out = w.view();
+
+        // Char-exact parity against std::to_chars(..., std::chars_format::general).
+        char ref_buf[64];
+        const auto tc = std::to_chars(ref_buf, ref_buf + sizeof(ref_buf), d, std::chars_format::general);
+        ASSERT_EQ(tc.ec, std::errc{});
+        const base::StrView ref(ref_buf, static_cast<base::usize>(tc.ptr - ref_buf));
+        ASSERT_EQ(out, ref) << "to_chars mismatch for bits=0x" << std::hex << bits_of(d);
 
         // Bit-exact round-trip through JsonReader::read_f64.
         base::JsonReader r(out);
@@ -2871,20 +2878,33 @@ TEST(JsonNumericFastPathTest, EiselLemireAndSchubfachBitExactParity) {
         ASSERT_EQ(bits_of(rt), bits_of(std_rt));
     };
 
-    // Exact general-format contract values.
+    // Exact general-format contract values, sci_exp boundaries, and ties.
     const std::pair<double, base::StrView> exact_cases[] = {
         {0.0, "0"},
         {-0.0, "-0"},
         {1.0, "1"},
         {-1.0, "-1"},
+        {0.25, "0.25"},
+        {0.5, "0.5"},
+        {0.75, "0.75"},
         {100000.0, "100000"},
+        {999999.0, "999999"},
+        {999999.9, "999999.9"},
         {1000000.0, "1e+06"},
+        {-1000000.0, "-1e+06"},
+        {1234567.0, "1.234567e+06"},
         {0.0001, "0.0001"},
+        {9.999999999999999e-5, "9.999999999999999e-05"},
         {1e-5, "1e-05"},
+        {-1e-5, "-1e-05"},
         {0.1 + 0.2, "0.30000000000000004"},
         {1.2246961703534379e+17, "1.2246961703534379e+17"},
+        {std::numeric_limits<double>::min(), "2.2250738585072014e-308"},
+        {-std::numeric_limits<double>::min(), "-2.2250738585072014e-308"},
         {std::numeric_limits<double>::max(), "1.7976931348623157e+308"},
+        {-std::numeric_limits<double>::max(), "-1.7976931348623157e+308"},
         {std::numeric_limits<double>::denorm_min(), "5e-324"},
+        {-std::numeric_limits<double>::denorm_min(), "-5e-324"},
     };
     for (const auto &[val, expected_str] : exact_cases) {
         base::JsonWriter w;
@@ -2893,29 +2913,64 @@ TEST(JsonNumericFastPathTest, EiselLemireAndSchubfachBitExactParity) {
         verify_double(val);
     }
 
-    // All powers of 2 and +/- 2 ULPs, plus subnormals.
+    // All powers of 10 (1e-323 .. 1e+308) and +/- 1 ULP, both signs.
+    for (int exp = -323; exp <= 308; ++exp) {
+        const std::string s = "1e" + std::to_string(exp);
+        double p10 = 0.0;
+        const auto fc = std::from_chars(s.data(), s.data() + s.size(), p10);
+        ASSERT_EQ(fc.ec, std::errc{});
+        const base::u64 base_b = bits_of(p10);
+        for (int delta = -1; delta <= 1; ++delta) {
+            const base::i64 b = static_cast<base::i64>(base_b) + delta;
+            if (b < 0 || static_cast<base::u64>(b) >= (base::u64{0x7FFu} << 52)) continue;
+            verify_double(__builtin_bit_cast(double, static_cast<base::u64>(b)));
+            verify_double(__builtin_bit_cast(double, static_cast<base::u64>(b) | (base::u64{1} << 63)));
+        }
+    }
+
+    // All powers of 2 and +/- 2 ULPs (both signs), plus subnormals near 0 and DBL_MIN.
     for (base::u64 e = 0; e < 0x7FFu; ++e) {
         const base::u64 base_bits = e << 52;
         for (int delta = -2; delta <= 2; ++delta) {
             const base::i64 b = static_cast<base::i64>(base_bits) + delta;
             if (b < 0 || static_cast<base::u64>(b) >= (base::u64{0x7FFu} << 52)) continue;
             verify_double(__builtin_bit_cast(double, static_cast<base::u64>(b)));
+            verify_double(__builtin_bit_cast(double, static_cast<base::u64>(b) | (base::u64{1} << 63)));
         }
     }
     for (base::u64 sub = 1; sub <= 256; ++sub) {
         verify_double(__builtin_bit_cast(double, sub));
         verify_double(__builtin_bit_cast(double, sub | (base::u64{1} << 63)));
+        const base::u64 hi_sub = (base::u64{1} << 52) - sub;
+        verify_double(__builtin_bit_cast(double, hi_sub));
+        verify_double(__builtin_bit_cast(double, hi_sub | (base::u64{1} << 63)));
     }
 
-    // 10,000 deterministic random finite doubles.
+    // 100,000 deterministic random finite doubles covering normal, subnormal, fixed, scientific, and tie cases.
     base::u64 rng = 0x9E3779B97F4A7C15ULL;
-    for (int i = 0; i < 10000; ++i) {
+    for (int i = 0; i < 100000; ++i) {
         rng ^= rng >> 12;
         rng ^= rng << 25;
         rng ^= rng >> 27;
         const base::u64 bits = rng * 0x2545F4914F6CDD1DULL;
         if (((bits >> 52) & 0x7FFu) == 0x7FFu) continue;
         verify_double(__builtin_bit_cast(double, bits));
+    }
+
+    // Buffer-boundary stress: emit worst-case fixed (-0.00012345678901234567, 23B) and scientific (-DBL_MAX, 24B + 3B scratch)
+    // across varying initial buffer offsets to verify ensure_space(kDoubleBufferSize) never overruns under ASan.
+    for (base::usize pad = 0; pad <= 64; ++pad) {
+        base::StrBuf sb;
+        for (base::usize i = 0; i < pad; ++i) sb.push_back('x');
+        base::JsonWriter w(sb);
+        w.begin_array();
+        w.write_f64(-std::numeric_limits<double>::max());
+        w.write_f64(-0.00012345678901234567);
+        w.write_f64(-123456.78901234567);
+        w.write_f64(-std::numeric_limits<double>::denorm_min());
+        w.end_array();
+        const base::StrView tail = sb.view().substr(pad);
+        EXPECT_EQ(tail, "[-1.7976931348623157e+308,-0.00012345678901234567,-123456.78901234567,-5e-324]");
     }
 
     // Adversarial decimal strings testing 20+ digits, many fraction zeros, truncation fallback, underflow, overflow.

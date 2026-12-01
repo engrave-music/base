@@ -14,6 +14,7 @@
 #include "base/algo.h"
 #include "base/alloc.h"
 #include "base/vec.h"
+#include "json_zmij.h"
 
 namespace base {
 
@@ -69,11 +70,9 @@ struct Pow5Entry {
     u64 lo;
 };
 
-// Shared 128-bit MSB-normalized powers of 5: entry[q - kPow5MinQ] stores floor(5^q * 2^s) with bit 127 set
-// (q in [-342, +324]). Exact in 128 bits iff 0 <= q <= 55 (5^55 < 2^128 < 5^56); Eisel-Lemire uses floor
-// directly while Schubfach obtains ceil by adding +1 whenever q < 0 || q > 55.
+// 128-bit MSB-normalized powers of 5 for Eisel-Lemire: entry[q - kPow5MinQ] stores floor(5^q * 2^s) with bit 127 set
+// (q in [-342, +324]).
 constexpr i32 kPow5MinQ = -342;
-constexpr i32 kPow5MaxQ = 324;
 constexpr Pow5Entry kPow5Table[667] = {
     {0xEEF453D6923BD65AULL, 0x113FAA2906A13B3FULL}, {0x9558B4661B6565F8ULL, 0x4AC7CA59A424C507ULL},
     {0xBAAEE17FA23EBF76ULL, 0x5D79BCF00D2DF649ULL}, {0xE95A99DF8ACE6F53ULL, 0xF4D82C2C107973DCULL},
@@ -454,172 +453,29 @@ inline bool eisel_lemire_f64(u64 mantissa, i64 exp10, bool has_minus, f64 &out) 
     return true;
 }
 
-inline u64 schubfach_rop(u64 g1, u64 g0, u64 x) noexcept {
-    const u128 y = static_cast<u128>(g1) * x + ((static_cast<u128>(g0) * x) >> 64);
-    const u64 quo = static_cast<u64>(y >> 63);
-    const u64 sticky = ((static_cast<u64>(y) & 0x7FFFFFFFFFFFFFFFULL) != 0) ? 1ULL : 0ULL;
-    return quo | sticky;
-}
-
 inline char *write_u64_to(char *p, u64 v) noexcept;
 
-// Shortest round-trip IEEE-754 f64 formatting matching std::chars_format::general (Schubfach, Giulietti 2020).
-// Caller must ensure >= 32 bytes available at p and std::isfinite(v).
+// Shortest round-trip IEEE-754 f64 formatting matching std::chars_format::general (Zmij, Zverovich 2025).
+// Caller must ensure >= detail::zmij::kDoubleBufferSize (32) bytes available at p and std::isfinite(v).
 inline char *write_f64_to(char *p, f64 v) noexcept {
     const u64 bits = __builtin_bit_cast(u64, v);
-    const bool neg = (bits >> 63) != 0;
     const u64 abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
-    if (neg) *p++ = '-';
-    if (abs_bits == 0) {
-        *p++ = '0';
-        return p;
-    }
-
     const u32 exp_bits = static_cast<u32>(abs_bits >> 52);
-    const u64 sig = abs_bits & ((u64{1} << 52) - 1u);
 
     // Fast path for exact small integer doubles [1..999999] (e.g. 1.0, 120.0, glyph coordinates).
-    if (exp_bits >= 1023u && exp_bits <= 1042u) {
+    if (static_cast<u32>(exp_bits - 1023u) <= 19u) {
         const u32 shift = 1075u - exp_bits;
-        const u64 full_sig = (u64{1} << 52) | sig;
+        const u64 full_sig = (u64{1} << 52) | (abs_bits & ((u64{1} << 52) - 1u));
         if ((full_sig & ((u64{1} << shift) - 1u)) == 0) {
             const u64 iv = full_sig >> shift;
             if (iv < 1000000ULL) {
+                if ((bits >> 63) != 0) *p++ = '-';
                 return write_u64_to(p, iv);
             }
         }
     }
 
-    u64 c = 0;
-    i32 q = 0;
-    bool regular = true;
-    if (exp_bits != 0) {
-        c = (u64{1} << 52) | sig;
-        q = static_cast<i32>(exp_bits) - 1075;
-        regular = (sig != 0) || (exp_bits == 1u);
-    } else {
-        c = sig;
-        q = -1074;
-    }
-
-    const u64 cbl = 4ULL * c - (regular ? 2ULL : 1ULL);
-    const u64 cb = 4ULL * c;
-    const u64 cbr = 4ULL * c + 2ULL;
-
-    const i32 k = regular ? static_cast<i32>((static_cast<i64>(q) * 1262611LL) >> 22) :
-                            static_cast<i32>((static_cast<i64>(q) * 1262611LL - 524031LL) >> 22);
-    const i32 neg_k = -k;
-    const i32 e5_nk = static_cast<i32>((152170LL * static_cast<i64>(neg_k)) >> 16);
-    const u32 h = static_cast<u32>(q + neg_k + e5_nk);
-
-    detail::debug_assert(neg_k >= kPow5MinQ && neg_k <= kPow5MaxQ);
-    Pow5Entry pe = kPow5Table[neg_k - kPow5MinQ];
-    // kPow5Table stores floor; outside [0, 55] 5^neg_k is not exact in 128 bits, so +1 yields ceil for Schubfach.
-    if (neg_k < 0 || neg_k > 55) {
-        if (++pe.lo == 0) ++pe.hi;
-    }
-
-    const u64 vbl = schubfach_rop(pe.hi, pe.lo, cbl << h);
-    const u64 vb = schubfach_rop(pe.hi, pe.lo, cb << h);
-    const u64 vbr = schubfach_rop(pe.hi, pe.lo, cbr << h);
-
-    const bool accept_bounds = (c & 1ULL) == 0;
-    const u64 lower = vbl + (accept_bounds ? 0ULL : 1ULL);
-    const u64 upper = vbr - (accept_bounds ? 0ULL : 1ULL);
-
-    u64 digits = 0;
-    i32 exp10 = k;
-    const u64 s = vb >> 2;
-    bool resolved = false;
-    if (s >= 10ULL) {
-        const u64 sp = s / 10ULL;
-        const bool up_in = (40ULL * sp >= lower);
-        const bool wp_in = (40ULL * sp + 40ULL <= upper);
-        if (up_in != wp_in) {
-            digits = up_in ? sp : (sp + 1ULL);
-            exp10 = k + 1;
-            resolved = true;
-        }
-    }
-    if (!resolved) {
-        const bool u_in = (4ULL * s >= lower);
-        const bool w_in = (4ULL * s + 4ULL <= upper);
-        if (u_in != w_in) {
-            digits = u_in ? s : (s + 1ULL);
-        } else {
-            const i64 diff = static_cast<i64>(vb) - static_cast<i64>(4ULL * s + 2ULL);
-            digits = (diff < 0 || (diff == 0 && (s & 1ULL) == 0)) ? s : (s + 1ULL);
-        }
-    }
-
-    if (digits >= 10ULL && (digits % 10ULL) == 0) {
-        digits /= 10ULL;
-        exp10 += 1;
-        while (digits >= 100ULL && (digits % 100ULL) == 0) {
-            digits /= 100ULL;
-            exp10 += 2;
-        }
-        if (digits >= 10ULL && (digits % 10ULL) == 0) {
-            digits /= 10ULL;
-            exp10 += 1;
-        }
-    }
-
-    char dbuf[24];
-    char *const dend = write_u64_to(dbuf, digits);
-    const usize ndig = static_cast<usize>(dend - dbuf);
-    const i32 sci_exp = exp10 + static_cast<i32>(ndig) - 1;
-
-    if (sci_exp >= -4 && sci_exp < 6) {
-        const i32 dec_pos = sci_exp + 1;
-        if (dec_pos <= 0) {
-            p[0] = '0';
-            p[1] = '.';
-            p += 2;
-            for (i32 z = 0; z < -dec_pos; ++z) *p++ = '0';
-            __builtin_memcpy(p, dbuf, ndig);
-            return p + ndig;
-        }
-        if (static_cast<usize>(dec_pos) < ndig) {
-            const usize ip = static_cast<usize>(dec_pos);
-            const usize fp = ndig - ip;
-            __builtin_memcpy(p, dbuf, ip);
-            p[ip] = '.';
-            __builtin_memcpy(p + ip + 1, dbuf + ip, fp);
-            return p + ndig + 1;
-        }
-        __builtin_memcpy(p, dbuf, ndig);
-        p += ndig;
-        const usize tz = static_cast<usize>(dec_pos) - ndig;
-        for (usize z = 0; z < tz; ++z) *p++ = '0';
-        return p;
-    }
-
-    *p++ = dbuf[0];
-    if (ndig > 1) {
-        *p++ = '.';
-        __builtin_memcpy(p, dbuf + 1, ndig - 1);
-        p += ndig - 1;
-    }
-    *p++ = 'e';
-    i32 ae = sci_exp;
-    if (ae < 0) {
-        *p++ = '-';
-        ae = -ae;
-    } else {
-        *p++ = '+';
-    }
-    if (ae >= 100) {
-        *p++ = static_cast<char>('0' + (ae / 100));
-        const usize rem = static_cast<usize>(ae % 100) * 2u;
-        p[0] = kDigits100[rem];
-        p[1] = kDigits100[rem + 1];
-        return p + 2;
-    }
-    const usize idx = static_cast<usize>(ae) * 2u;
-    p[0] = kDigits100[idx];
-    p[1] = kDigits100[idx + 1];
-    return p + 2;
+    return detail::zmij::write_f64(p, v);
 }
 
 constexpr u64 kRepeat01 = 0x0101010101010101ULL;
@@ -3457,7 +3313,7 @@ struct JsonFastAccess {
             w.cur_.pos += 4;
             return;
         }
-        ensure_space(w, 32);
+        ensure_space(w, detail::zmij::kDoubleBufferSize);
         w.cur_.pos = write_f64_to(w.cur_.pos, v);
     }
 
