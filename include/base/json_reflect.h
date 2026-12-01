@@ -290,6 +290,36 @@ template <class T>
 inline constexpr bool is_base_array_v = is_base_array<remove_cvref_t<T>>::value;
 
 template <class T>
+struct is_base_vec : false_type {};
+
+template <class T>
+struct is_base_vec<Vec<T>> : true_type {};
+
+template <class T>
+inline constexpr bool is_base_vec_v = is_base_vec<remove_cvref_t<T>>::value;
+
+struct OptionalLayoutAccess {
+    template <class U>
+    static inline usize engaged_offset(const Optional<U> &opt) noexcept {
+        const auto *base_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt));
+        const auto *eng_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.engaged_));
+        const auto *val_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.storage_));
+        detail::debug_assert(val_p == base_p);
+        return static_cast<usize>(eng_p - base_p);
+    }
+};
+
+struct VecLayoutAccess {
+    template <class U>
+    static inline bool verify_layout(const Vec<U> &v) noexcept {
+        const auto *base_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(v));
+        const auto *dp = reinterpret_cast<const unsigned char *>(__builtin_addressof(v.data_));
+        const auto *sp = reinterpret_cast<const unsigned char *>(__builtin_addressof(v.size_));
+        return (dp == base_p) && (static_cast<usize>(sp - base_p) == sizeof(void *));
+    }
+};
+
+template <class T>
 struct base_array_size : integral_constant<usize, 0> {};
 
 template <class T, usize N>
@@ -725,6 +755,35 @@ consteval StrView pack_get_key(const Pack<Mods...> &p) noexcept {
     return pack_get_key_impl(p, MakeIndexSeq<sizeof...(Mods)>{});
 }
 
+template <class... Mods>
+consteval bool pack_has_any_constraint(const Pack<Mods...> &) noexcept {
+    return ((is_json_range_mod<Mods>::value || SameAs<Mods, JsonMaxCharsMod> || SameAs<Mods, JsonNonEmptyTag> ||
+             is_json_check_mod<Mods>::value) ||
+            ...);
+}
+
+consteval bool is_simple_json_key(StrView s) noexcept {
+    for (usize i = 0; i < s.size(); ++i) {
+        const u8 c = static_cast<u8>(s[i]);
+        if (c < 0x20u || c >= 0x7Fu || c == '"' || c == '\\' || c == '/') return false;
+    }
+    return true;
+}
+
+template <usize NameLen>
+consteval FixedStr<NameLen + 4> make_wire_key_fixed(StrView name) noexcept {
+    FixedStr<NameLen + 4> res{};
+    res.data[0] = ',';
+    res.data[1] = '"';
+    for (usize i = 0; i < NameLen; ++i) {
+        res.data[2 + i] = name[i];
+    }
+    res.data[2 + NameLen] = '"';
+    res.data[3 + NameLen] = ':';
+    res.data[4 + NameLen] = '\0';
+    return res;
+}
+
 // Forward declarations of core value codecs.
 template <class T>
 bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err);
@@ -896,6 +955,72 @@ bool apply_constraints(const Field &val, const Pack<Mods...> &mods, usize val_of
 }
 
 // KV-map sequence codec (used by JsonKvMap<V> and json_kv_map field modifier, including Optional/JsonNullable wrappers).
+// Linear scan below 16 entries; upgrades to an open-addressed hash index for O(N) duplicate detection on large maps.
+template <KvMapSequenceLike Seq>
+struct KvMapIndex {
+    static constexpr usize kHashThreshold = 16;
+    Vec<usize> buckets{}; // 1-based index into seq; 0 = empty
+
+    void ensure_capacity(const Seq &seq, usize needed) {
+        if (buckets.empty()) {
+            usize cap = 64;
+            while (cap * 7 < needed * 10) cap <<= 1;
+            buckets.resize(cap, 0);
+            const usize mask = cap - 1;
+            for (usize i = 0; i < seq.size(); ++i) {
+                usize slot = static_cast<usize>(as_str_view(seq[i].first).hash()) & mask;
+                while (buckets[slot] != 0) slot = (slot + 1) & mask;
+                buckets[slot] = i + 1;
+            }
+            return;
+        }
+        if (needed * 10 < buckets.size() * 7) return;
+        const usize new_cap = buckets.size() << 1;
+        Vec<usize> next;
+        next.resize(new_cap, 0);
+        const usize mask = new_cap - 1;
+        for (usize i = 0; i < seq.size(); ++i) {
+            usize slot = static_cast<usize>(as_str_view(seq[i].first).hash()) & mask;
+            while (next[slot] != 0) slot = (slot + 1) & mask;
+            next[slot] = i + 1;
+        }
+        buckets = base::move(next);
+    }
+
+    usize find(const Seq &seq, StrView key) const noexcept {
+        if (buckets.empty()) {
+            for (usize i = 0; i < seq.size(); ++i) {
+                if (as_str_view(seq[i].first) == key) return i;
+            }
+            return seq.size();
+        }
+        const usize mask = buckets.size() - 1;
+        usize slot = static_cast<usize>(key.hash()) & mask;
+        while (buckets[slot] != 0) {
+            const usize idx = buckets[slot] - 1;
+            if (as_str_view(seq[idx].first) == key) return idx;
+            slot = (slot + 1) & mask;
+        }
+        return seq.size();
+    }
+
+    void record_last(const Seq &seq, StrView key) {
+        const usize n = seq.size();
+        if (buckets.empty()) {
+            if (n >= kHashThreshold) ensure_capacity(seq, n);
+            return;
+        }
+        if (n * 10 >= buckets.size() * 7) {
+            ensure_capacity(seq, n);
+            return;
+        }
+        const usize mask = buckets.size() - 1;
+        usize slot = static_cast<usize>(key.hash()) & mask;
+        while (buckets[slot] != 0) slot = (slot + 1) & mask;
+        buckets[slot] = n;
+    }
+};
+
 template <KvMapSequenceLike Seq>
 bool decode_kv_map_text(JsonReader &r, Seq &seq, bool allow_duplicate, JsonDecodeError &err) {
     using PairT = typename Seq::value_type;
@@ -910,31 +1035,58 @@ bool decode_kv_map_text(JsonReader &r, Seq &seq, bool allow_duplicate, JsonDecod
     String key;
     bool first = true;
     usize key_start = 0;
-    while (r.next_object_key_with_offset(first, key, key_start)) {
-        PairT *existing = nullptr;
-        for (auto &entry : seq) {
-            if (as_str_view(entry.first) == key.view()) {
-                existing = base::addressof(entry);
-                break;
+    if constexpr (requires(Seq &s, usize i) { s[i]; }) {
+        KvMapIndex<Seq> index;
+        while (r.next_object_key_with_offset(first, key, key_start)) {
+            const usize existing_idx = index.find(seq, key.view());
+            const bool found = existing_idx < seq.size();
+            if (found && !allow_duplicate) {
+                set_decode_error(err, JsonErrorCode::DuplicateKey, key_start, "duplicate key");
+                err.prepend_field(key.view());
+                return false;
+            }
+            ValT val{};
+            if (!decode_value_text(r, val, err)) {
+                copy_reader_error(r, err);
+                err.prepend_field(key.view());
+                return false;
+            }
+            if (found) {
+                seq[existing_idx].second = base::move(val);
+            } else {
+                KeyT k{};
+                assign_string_like(k, key.view());
+                seq.push_back(PairT{base::move(k), base::move(val)});
+                index.record_last(seq, as_str_view(seq[seq.size() - 1].first));
             }
         }
-        if (existing && !allow_duplicate) {
-            set_decode_error(err, JsonErrorCode::DuplicateKey, key_start, "duplicate key");
-            err.prepend_field(key.view());
-            return false;
-        }
-        ValT val{};
-        if (!decode_value_text(r, val, err)) {
-            copy_reader_error(r, err);
-            err.prepend_field(key.view());
-            return false;
-        }
-        if (existing) {
-            existing->second = base::move(val);
-        } else {
-            KeyT k{};
-            assign_string_like(k, key.view());
-            seq.push_back(PairT{base::move(k), base::move(val)});
+    } else {
+        while (r.next_object_key_with_offset(first, key, key_start)) {
+            PairT *existing = nullptr;
+            for (auto &entry : seq) {
+                if (as_str_view(entry.first) == key.view()) {
+                    existing = base::addressof(entry);
+                    break;
+                }
+            }
+            if (existing && !allow_duplicate) {
+                set_decode_error(err, JsonErrorCode::DuplicateKey, key_start, "duplicate key");
+                err.prepend_field(key.view());
+                return false;
+            }
+            ValT val{};
+            if (!decode_value_text(r, val, err)) {
+                copy_reader_error(r, err);
+                err.prepend_field(key.view());
+                return false;
+            }
+            if (existing) {
+                existing->second = base::move(val);
+            } else {
+                KeyT k{};
+                assign_string_like(k, key.view());
+                seq.push_back(PairT{base::move(k), base::move(val)});
+            }
         }
     }
     if (r.has_error()) {
@@ -955,30 +1107,56 @@ bool decode_kv_map_dom(JsonRef ref, Seq &seq, bool allow_duplicate, JsonDecodeEr
         return false;
     }
     seq.clear();
-    for (const auto &[k, v] : ref.members()) {
-        PairT *existing = nullptr;
-        for (auto &entry : seq) {
-            if (as_str_view(entry.first) == k.view()) {
-                existing = base::addressof(entry);
-                break;
+    if constexpr (requires(Seq &s, usize i) { s[i]; }) {
+        KvMapIndex<Seq> index;
+        for (const auto &[k, v] : ref.members()) {
+            const usize existing_idx = index.find(seq, k.view());
+            const bool found = existing_idx < seq.size();
+            if (found && !allow_duplicate) {
+                set_decode_error(err, JsonErrorCode::DuplicateKey, 0, "duplicate key");
+                err.prepend_field(k.view());
+                return false;
+            }
+            ValT val{};
+            if (!decode_value_dom(JsonRef(v), val, err)) {
+                err.prepend_field(k.view());
+                return false;
+            }
+            if (found) {
+                seq[existing_idx].second = base::move(val);
+            } else {
+                KeyT key{};
+                assign_string_like(key, k.view());
+                seq.push_back(PairT{base::move(key), base::move(val)});
+                index.record_last(seq, as_str_view(seq[seq.size() - 1].first));
             }
         }
-        if (existing && !allow_duplicate) {
-            set_decode_error(err, JsonErrorCode::DuplicateKey, 0, "duplicate key");
-            err.prepend_field(k.view());
-            return false;
-        }
-        ValT val{};
-        if (!decode_value_dom(JsonRef(v), val, err)) {
-            err.prepend_field(k.view());
-            return false;
-        }
-        if (existing) {
-            existing->second = base::move(val);
-        } else {
-            KeyT key{};
-            assign_string_like(key, k.view());
-            seq.push_back(PairT{base::move(key), base::move(val)});
+    } else {
+        for (const auto &[k, v] : ref.members()) {
+            PairT *existing = nullptr;
+            for (auto &entry : seq) {
+                if (as_str_view(entry.first) == k.view()) {
+                    existing = base::addressof(entry);
+                    break;
+                }
+            }
+            if (existing && !allow_duplicate) {
+                set_decode_error(err, JsonErrorCode::DuplicateKey, 0, "duplicate key");
+                err.prepend_field(k.view());
+                return false;
+            }
+            ValT val{};
+            if (!decode_value_dom(JsonRef(v), val, err)) {
+                err.prepend_field(k.view());
+                return false;
+            }
+            if (existing) {
+                existing->second = base::move(val);
+            } else {
+                KeyT key{};
+                assign_string_like(key, k.view());
+                seq.push_back(PairT{base::move(key), base::move(val)});
+            }
         }
     }
     return true;
@@ -1245,25 +1423,46 @@ bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) 
     using FieldT = remove_cvref_t<decltype(field)>;
     constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
     constexpr bool allow_dup = (meta_duplicate<T>() == JsonDuplicatePolicy::LastWins);
+    constexpr bool has_constraints = pack_has_any_constraint(mods);
+    constexpr bool is_kv_mod = pack_has_mod<JsonKvMapTag>(mods);
 
-    r.skip_ws();
-    const usize val_start = r.offset();
-    FieldT tmp{};
-    bool ok = false;
-    if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
-        ok = decode_kv_map_field_text(r, tmp, allow_dup, err);
-    } else if constexpr (is_json_kv_map_v<FieldT>) {
-        ok = decode_kv_map_text(r, tmp.entries, allow_dup, err);
+    // Unconstrained fields whose decoder fully overwrites/clears the destination can decode directly in place.
+    constexpr bool can_decode_in_place =
+        !has_constraints && !is_kv_mod && !is_json_kv_map_v<FieldT> &&
+        (SameAs<FieldT, bool> || JsonInteger<FieldT> || FloatingPoint<FieldT> || SameAs<FieldT, String> || StdStringLike<FieldT> ||
+         OptionalLike<FieldT> || is_json_nullable_v<FieldT> || DynamicSequenceLike<FieldT> || Enum<FieldT>);
+
+    if constexpr (can_decode_in_place) {
+        if (!decode_value_text(r, field, err)) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        return true;
     } else {
-        ok = decode_value_text(r, tmp, err);
+        usize val_start = 0;
+        if constexpr (has_constraints) {
+            r.skip_ws();
+            val_start = r.offset();
+        }
+        FieldT tmp{};
+        bool ok = false;
+        if constexpr (is_kv_mod) {
+            ok = decode_kv_map_field_text(r, tmp, allow_dup, err);
+        } else if constexpr (is_json_kv_map_v<FieldT>) {
+            ok = decode_kv_map_text(r, tmp.entries, allow_dup, err);
+        } else {
+            ok = decode_value_text(r, tmp, err);
+        }
+        if (!ok) {
+            copy_reader_error(r, err);
+            return false;
+        }
+        if constexpr (has_constraints) {
+            if (!apply_constraints(tmp, mods, val_start, err)) return false;
+        }
+        field = base::move(tmp);
+        return true;
     }
-    if (!ok) {
-        copy_reader_error(r, err);
-        return false;
-    }
-    if (!apply_constraints(tmp, mods, val_start, err)) return false;
-    field = base::move(tmp);
-    return true;
 }
 
 template <class T, usize FieldIdx, bool Reflected>
@@ -1317,25 +1516,277 @@ bool struct_field_is_present(const void *obj_ptr) {
     }
 }
 
+template <class T, usize FieldIdx, bool Reflected>
+inline constexpr auto field_wire_key_storage =
+    make_wire_key_fixed<struct_field_wire_name<T, FieldIdx, Reflected>().size()>(struct_field_wire_name<T, FieldIdx, Reflected>());
+
+template <class T>
+inline constexpr auto const_tag_wire_key_storage =
+    make_wire_key_fixed<StrView(JsonMeta<T>::const_tag.first).size()>(StrView(JsonMeta<T>::const_tag.first));
+
+template <class V>
+inline constexpr auto variant_tag_wire_key_storage = make_wire_key_fixed<JsonMeta<V>::tag.key.size()>(JsonMeta<V>::tag.key);
+
+template <class U>
+consteval bool constexpr_equal_default(const U &a, const U &b) noexcept;
+
+template <class U, usize... Is>
+consteval bool constexpr_struct_equal_default(const U &a, const U &b, IndexSeq<Is...>) noexcept {
+    return (constexpr_equal_default(reflect::get_field<Is>(a), reflect::get_field<Is>(b)) && ...);
+}
+
+template <class U>
+consteval bool constexpr_equal_default(const U &a, const U &b) noexcept {
+    using Raw = remove_cvref_t<U>;
+    if constexpr (SameAs<Raw, bool> || JsonInteger<Raw> || Enum<Raw>) {
+        return a == b;
+    } else if constexpr (FloatingPoint<Raw>) {
+        if (a != b) return false;
+        return (a == 0) ? (__builtin_signbit(a) == __builtin_signbit(b)) : true;
+    } else if constexpr (SameAs<Raw, String>) {
+        return a.view() == b.view();
+    } else if constexpr (detail::is_optional_v<Raw>) {
+        if (!a.has_value() && !b.has_value()) return true;
+        if (a.has_value() != b.has_value()) return false;
+        return constexpr_equal_default(*a, *b);
+    } else if constexpr (is_base_vec_v<Raw>) {
+        return a.empty() && b.empty();
+    } else if constexpr (reflect::ConstexprExemplar<Raw>) {
+        return constexpr_struct_equal_default(a, b, MakeIndexSeq<reflect::field_count<Raw>>{});
+    } else {
+        return false;
+    }
+}
+
+template <class T, usize FieldIdx>
+consteval bool is_default_initialized_member() noexcept {
+    using FieldT = remove_cvref_t<decltype(reflect::get_field<FieldIdx>(reflect::detail::exemplar<T>))>;
+    if constexpr (reflect::ConstexprExemplar<FieldT>) {
+        return constexpr_equal_default(reflect::get_field<FieldIdx>(reflect::detail::exemplar<T>), reflect::detail::exemplar<FieldT>);
+    } else {
+        return false;
+    }
+}
+
+template <class T, bool ForDecode>
+const JsonObjectDesc &struct_object_desc() noexcept;
+
+template <class T, bool ForDecode>
+const JsonObjectDesc *struct_object_desc_ptr() noexcept {
+    return &struct_object_desc<T, ForDecode>();
+}
+
+template <class FieldT>
+consteval JsonFieldKind classify_direct_field_kind() noexcept {
+    using F = remove_cvref_t<FieldT>;
+    if constexpr (HasJsonCodec<F>) {
+        return JsonFieldKind::Custom;
+    } else if constexpr (SameAs<F, bool>) {
+        return JsonFieldKind::Bool;
+    } else if constexpr (SameAs<F, i32>) {
+        return JsonFieldKind::I32;
+    } else if constexpr (SameAs<F, i64>) {
+        return JsonFieldKind::I64;
+    } else if constexpr (SameAs<F, u32>) {
+        return JsonFieldKind::U32;
+    } else if constexpr (SameAs<F, u64>) {
+        return JsonFieldKind::U64;
+    } else if constexpr (SameAs<F, f32>) {
+        return JsonFieldKind::F32;
+    } else if constexpr (SameAs<F, f64>) {
+        return JsonFieldKind::F64;
+    } else if constexpr (SameAs<F, String>) {
+        return JsonFieldKind::BaseString;
+    } else if constexpr (SameAs<F, Optional<bool>>) {
+        return JsonFieldKind::OptBool;
+    } else if constexpr (SameAs<F, Optional<i32>>) {
+        return JsonFieldKind::OptI32;
+    } else if constexpr (SameAs<F, Optional<i64>>) {
+        return JsonFieldKind::OptI64;
+    } else if constexpr (SameAs<F, Optional<u32>>) {
+        return JsonFieldKind::OptU32;
+    } else if constexpr (SameAs<F, Optional<u64>>) {
+        return JsonFieldKind::OptU64;
+    } else if constexpr (SameAs<F, Optional<f32>>) {
+        return JsonFieldKind::OptF32;
+    } else if constexpr (SameAs<F, Optional<f64>>) {
+        return JsonFieldKind::OptF64;
+    } else if constexpr (SameAs<F, Optional<String>>) {
+        return JsonFieldKind::OptBaseString;
+    } else if constexpr (SameAs<F, Vec<i32>>) {
+        return JsonFieldKind::VecI32;
+    } else if constexpr (SameAs<F, Vec<i64>>) {
+        return JsonFieldKind::VecI64;
+    } else if constexpr (SameAs<F, Vec<f64>>) {
+        return JsonFieldKind::VecF64;
+    } else if constexpr (SameAs<F, Vec<String>>) {
+        return JsonFieldKind::VecBaseString;
+    } else if constexpr (JsonStructLike<F>) {
+        return JsonFieldKind::NestedObject;
+    } else if constexpr (detail::is_optional_v<F>) {
+        using Inner = typename F::value_type;
+        if constexpr (JsonStructLike<Inner>) {
+            return JsonFieldKind::OptNestedObject;
+        } else {
+            return JsonFieldKind::Custom;
+        }
+    } else if constexpr (is_base_vec_v<F>) {
+        using Elem = typename F::value_type;
+        if constexpr (JsonStructLike<Elem> && sizeof(Elem) <= 0xFFFFFFFFu) {
+            return JsonFieldKind::VecNestedObject;
+        } else {
+            return JsonFieldKind::Custom;
+        }
+    } else {
+        return JsonFieldKind::Custom;
+    }
+}
+
+consteval bool is_direct_scalar_or_vec_kind(JsonFieldKind k) noexcept {
+    return (k >= JsonFieldKind::Bool && k <= JsonFieldKind::OptBaseString) ||
+           (k >= JsonFieldKind::VecI32 && k <= JsonFieldKind::VecBaseString);
+}
+
+template <class T, usize FieldIdx>
+inline usize reflected_member_offset() noexcept {
+    const auto *base_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(reflect::detail::exemplar<T>));
+    const auto *mem_p =
+        reinterpret_cast<const unsigned char *>(__builtin_addressof(reflect::get_field<FieldIdx>(reflect::detail::exemplar<T>)));
+    return static_cast<usize>(mem_p - base_p);
+}
+
+template <class Elem>
+void *vec_nested_mutate(void *member, bool clear_only) {
+    auto &vec = *static_cast<Vec<Elem> *>(member);
+    if (clear_only) {
+        vec.clear();
+        return nullptr;
+    }
+    return &vec.emplace_back();
+}
+
+template <class Inner>
+void *opt_nested_mutate(void *member, bool reset_only) {
+    auto &opt = *static_cast<Optional<Inner> *>(member);
+    if (reset_only) {
+        opt.reset();
+        return nullptr;
+    }
+    return &opt.emplace();
+}
+
 template <class T, usize FieldIdx, bool Reflected, bool ForDecode>
-consteval JsonFieldDesc make_one_field_desc() noexcept {
+inline JsonFieldDesc make_one_field_desc() noexcept {
     using FieldT = remove_cvref_t<decltype(struct_field_ref<T, FieldIdx, Reflected>(declval<T &>()))>;
     constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
-    constexpr u16 flags = compute_field_flags<T, FieldT>(mods);
-    if constexpr ((flags & kFieldSkip) != 0) {
-        return JsonFieldDesc{StrView{}, kFieldSkip, StrView{}, nullptr, nullptr, nullptr, nullptr};
-    } else if constexpr (ForDecode) {
-        return JsonFieldDesc{
-            struct_field_wire_name<T, FieldIdx, Reflected>(), flags,   StrView{}, &struct_field_read_text<T, FieldIdx, Reflected>,
-            &struct_field_read_dom<T, FieldIdx, Reflected>,   nullptr, nullptr,
-        };
+    constexpr u16 base_flags = compute_field_flags<T, FieldT>(mods);
+    if constexpr ((base_flags & kFieldSkip) != 0) {
+        return JsonFieldDesc{StrView{}, kFieldSkip};
     } else {
-        constexpr bool (*presence_fn)(const void *) =
-            (OptionalLike<FieldT> || is_json_nullable_v<FieldT>) ? &struct_field_is_present<T, FieldIdx, Reflected> : nullptr;
-        return JsonFieldDesc{
-            struct_field_wire_name<T, FieldIdx, Reflected>(), flags,       StrView{}, nullptr, nullptr,
-            &struct_field_write<T, FieldIdx, Reflected>,      presence_fn,
-        };
+        constexpr StrView wire_name = struct_field_wire_name<T, FieldIdx, Reflected>();
+        constexpr bool simple_key = is_simple_json_key(wire_name);
+        constexpr u16 flags = simple_key ? static_cast<u16>(base_flags | kFieldSimpleKey) : base_flags;
+        constexpr StrView wire_key = simple_key ? field_wire_key_storage<T, FieldIdx, Reflected>.view() : StrView{};
+        constexpr bool allow_direct = Reflected && !pack_has_mod<JsonKvMapTag>(mods) && !pack_has_any_constraint(mods);
+        constexpr JsonFieldKind raw_kind = allow_direct ? classify_direct_field_kind<FieldT>() : JsonFieldKind::Custom;
+
+        usize off = 0;
+        if constexpr (raw_kind != JsonFieldKind::Custom) {
+            off = reflected_member_offset<T, FieldIdx>();
+        }
+        const bool off_ok = (off <= 0xFFFFFFFFu);
+
+        JsonFieldDesc d{};
+        d.name = wire_name;
+        d.flags = flags;
+        d.wire_key = wire_key;
+
+        if constexpr (ForDecode) {
+            constexpr bool allow_dup = (meta_duplicate<T>() == JsonDuplicatePolicy::LastWins);
+            if constexpr (is_direct_scalar_or_vec_kind(raw_kind)) {
+                if (off_ok) {
+                    d.kind = raw_kind;
+                    d.offset = static_cast<u32>(off);
+                    d.direct_decode = true;
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::NestedObject) {
+                constexpr bool def_init = is_default_initialized_member<T, FieldIdx>();
+                if (off_ok && def_init) {
+                    d.kind = JsonFieldKind::NestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.sub_desc = &struct_object_desc<FieldT, true>();
+                    d.direct_decode = true;
+                    if constexpr (allow_dup) {
+                        d.read_text = &struct_field_read_text<T, FieldIdx, Reflected>;
+                        d.read_dom = &struct_field_read_dom<T, FieldIdx, Reflected>;
+                    }
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::OptNestedObject) {
+                using Inner = typename FieldT::value_type;
+                if (off_ok) {
+                    d.kind = JsonFieldKind::OptNestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.sub_desc = &struct_object_desc<Inner, true>();
+                    d.mutate_fn = &opt_nested_mutate<Inner>;
+                    d.direct_decode = true;
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::VecNestedObject) {
+                using Elem = typename FieldT::value_type;
+                if (off_ok) {
+                    d.kind = JsonFieldKind::VecNestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.sub_desc_fn = &struct_object_desc_ptr<Elem, true>;
+                    d.mutate_fn = &vec_nested_mutate<Elem>;
+                    d.direct_decode = true;
+                    return d;
+                }
+            }
+            d.read_text = &struct_field_read_text<T, FieldIdx, Reflected>;
+            d.read_dom = &struct_field_read_dom<T, FieldIdx, Reflected>;
+            return d;
+        } else {
+            if constexpr (is_direct_scalar_or_vec_kind(raw_kind)) {
+                if (off_ok) {
+                    d.kind = raw_kind;
+                    d.offset = static_cast<u32>(off);
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::NestedObject) {
+                if (off_ok) {
+                    d.kind = JsonFieldKind::NestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.sub_desc = &struct_object_desc<FieldT, false>();
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::OptNestedObject) {
+                using Inner = typename FieldT::value_type;
+                const usize eng_off = OptionalLayoutAccess::engaged_offset(reflect::get_field<FieldIdx>(reflect::detail::exemplar<T>));
+                if (off_ok && eng_off <= 0xFFFFFFFFu) {
+                    d.kind = JsonFieldKind::OptNestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.aux = static_cast<u32>(eng_off);
+                    d.sub_desc = &struct_object_desc<Inner, false>();
+                    return d;
+                }
+            } else if constexpr (raw_kind == JsonFieldKind::VecNestedObject) {
+                using Elem = typename FieldT::value_type;
+                if (off_ok && VecLayoutAccess::verify_layout(reflect::get_field<FieldIdx>(reflect::detail::exemplar<T>))) {
+                    d.kind = JsonFieldKind::VecNestedObject;
+                    d.offset = static_cast<u32>(off);
+                    d.aux = static_cast<u32>(sizeof(Elem));
+                    d.sub_desc_fn = &struct_object_desc_ptr<Elem, false>;
+                    return d;
+                }
+            }
+            d.write = &struct_field_write<T, FieldIdx, Reflected>;
+            if constexpr (OptionalLike<FieldT> || is_json_nullable_v<FieldT>) {
+                d.is_present = &struct_field_is_present<T, FieldIdx, Reflected>;
+            }
+            return d;
+        }
     }
 }
 
@@ -1348,13 +1799,35 @@ consteval usize struct_raw_field_count() noexcept {
     }
 }
 
+template <class T>
+consteval usize struct_desc_field_count() noexcept {
+    return (HasMetaConstTag<T> ? usize{1} : usize{0}) + struct_raw_field_count<T>();
+}
+
+inline u64 compute_required_mask(Span<const JsonFieldDesc> fields) noexcept {
+    u64 mask = 0;
+    const usize limit = fields.size() < 64 ? fields.size() : 64;
+    for (usize i = 0; i < limit; ++i) {
+        if ((fields[i].flags & kFieldSkip) == 0 && (fields[i].flags & kFieldRequired) != 0) {
+            mask |= (u64{1} << i);
+        }
+    }
+    return mask;
+}
+
 template <class T, bool ForDecode, usize... Is>
-consteval auto make_struct_fields_array_impl(IndexSeq<Is...>) noexcept {
+inline auto make_struct_fields_array_impl(IndexSeq<Is...>) noexcept {
     constexpr bool reflected = reflect::ConstexprExemplar<T>;
     if constexpr (HasMetaConstTag<T>) {
+        constexpr StrView tag_key(JsonMeta<T>::const_tag.first);
+        constexpr bool simple = is_simple_json_key(tag_key);
+        JsonFieldDesc tag_desc{};
+        tag_desc.name = tag_key;
+        tag_desc.flags = static_cast<u16>(kFieldConstTag | kFieldRequired | (simple ? kFieldSimpleKey : 0));
+        tag_desc.const_value = StrView(JsonMeta<T>::const_tag.second);
+        tag_desc.wire_key = simple ? const_tag_wire_key_storage<T>.view() : StrView{};
         return Array<JsonFieldDesc, 1 + sizeof...(Is)>{{
-            JsonFieldDesc{StrView(JsonMeta<T>::const_tag.first), static_cast<u16>(kFieldConstTag | kFieldRequired),
-                          StrView(JsonMeta<T>::const_tag.second), nullptr, nullptr, nullptr, nullptr},
+            tag_desc,
             make_one_field_desc<T, Is, reflected, ForDecode>()...,
         }};
     } else if constexpr (sizeof...(Is) == 0) {
@@ -1365,22 +1838,20 @@ consteval auto make_struct_fields_array_impl(IndexSeq<Is...>) noexcept {
 }
 
 template <class T, bool ForDecode>
-consteval auto make_struct_fields_array() noexcept {
-    return make_struct_fields_array_impl<T, ForDecode>(MakeIndexSeq<struct_raw_field_count<T>()>{});
+inline const JsonObjectDesc &struct_object_desc() noexcept {
+    static const auto fields = make_struct_fields_array_impl<T, ForDecode>(MakeIndexSeq<struct_raw_field_count<T>()>{});
+    static const JsonObjectDesc desc{
+        Span<const JsonFieldDesc>(fields.data(), fields.size()),
+        meta_ignored_keys<T>(),
+        meta_unknown<T>() == JsonUnknownPolicy::Skip,
+        meta_duplicate<T>() == JsonDuplicatePolicy::LastWins,
+        meta_order<T>() == JsonFieldOrder::Sorted,
+        ForDecode ? meta_validate_fn<T>() : nullptr,
+        true,
+        compute_required_mask(Span<const JsonFieldDesc>(fields.data(), fields.size())),
+    };
+    return desc;
 }
-
-template <class T, bool ForDecode>
-inline constexpr auto struct_fields_storage = make_struct_fields_array<T, ForDecode>();
-
-template <class T, bool ForDecode>
-inline constexpr JsonObjectDesc struct_object_desc_storage{
-    Span<const JsonFieldDesc>(struct_fields_storage<T, ForDecode>.data(), struct_fields_storage<T, ForDecode>.size()),
-    meta_ignored_keys<T>(),
-    meta_unknown<T>() == JsonUnknownPolicy::Skip,
-    meta_duplicate<T>() == JsonDuplicatePolicy::LastWins,
-    meta_order<T>() == JsonFieldOrder::Sorted,
-    ForDecode ? meta_validate_fn<T>() : nullptr,
-};
 
 template <class T, usize... Is>
 consteval bool struct_has_field_named_impl(StrView key, IndexSeq<Is...>) noexcept {
@@ -1573,33 +2044,45 @@ bool read_default_tag_field_dom(JsonRef ref, void *, JsonDecodeError &err) {
     }
 }
 
-template <class V, usize I, class Alt, bool ForEncode, usize... Fs>
-consteval auto make_tagged_alt_fields_impl(IndexSeq<Fs...>) noexcept {
-    constexpr StrView tag_key = JsonMeta<V>::tag.key;
-    constexpr StrView tag_val = variant_alt_tag_value<V, I>();
-    constexpr bool is_def = variant_alt_is_default<V, I>();
-    constexpr JsonFieldDesc tag_desc =
-        (!ForEncode && is_def) ?
-            JsonFieldDesc{tag_key, kFieldOptional, StrView{}, &read_default_tag_field_text<V, I>, &read_default_tag_field_dom<V, I>,
-                          nullptr, nullptr} :
-            JsonFieldDesc{tag_key, static_cast<u16>(kFieldConstTag | kFieldRequired), tag_val, nullptr, nullptr, nullptr, nullptr};
-    return Array<JsonFieldDesc, 1 + sizeof...(Fs)>{{tag_desc, struct_fields_storage<Alt, !ForEncode>[Fs]...}};
+template <class V, usize I, class Alt, bool ForEncode>
+inline const JsonObjectDesc &tagged_alt_desc() noexcept {
+    constexpr usize orig_n = struct_desc_field_count<Alt>();
+    static const auto fields = []() noexcept {
+        Array<JsonFieldDesc, 1 + orig_n> res{};
+        constexpr StrView tag_key = JsonMeta<V>::tag.key;
+        constexpr StrView tag_val = variant_alt_tag_value<V, I>();
+        constexpr bool is_def = variant_alt_is_default<V, I>();
+        constexpr bool simple = is_simple_json_key(tag_key);
+        JsonFieldDesc tag_desc{};
+        tag_desc.name = tag_key;
+        tag_desc.wire_key = simple ? variant_tag_wire_key_storage<V>.view() : StrView{};
+        if constexpr (!ForEncode && is_def) {
+            tag_desc.flags = static_cast<u16>(kFieldOptional | (simple ? kFieldSimpleKey : 0));
+            tag_desc.read_text = &read_default_tag_field_text<V, I>;
+            tag_desc.read_dom = &read_default_tag_field_dom<V, I>;
+        } else {
+            tag_desc.flags = static_cast<u16>(kFieldConstTag | kFieldRequired | (simple ? kFieldSimpleKey : 0));
+            tag_desc.const_value = tag_val;
+        }
+        res[0] = tag_desc;
+        const Span<const JsonFieldDesc> orig = struct_object_desc<Alt, !ForEncode>().fields;
+        for (usize i = 0; i < orig_n; ++i) {
+            res[1 + i] = orig[i];
+        }
+        return res;
+    }();
+    static const JsonObjectDesc desc{
+        Span<const JsonFieldDesc>(fields.data(), fields.size()),
+        meta_ignored_keys<Alt>(),
+        meta_unknown<Alt>() == JsonUnknownPolicy::Skip,
+        meta_duplicate<Alt>() == JsonDuplicatePolicy::LastWins,
+        meta_order<Alt>() == JsonFieldOrder::Sorted,
+        ForEncode ? nullptr : meta_validate_fn<Alt>(),
+        true,
+        compute_required_mask(Span<const JsonFieldDesc>(fields.data(), fields.size())),
+    };
+    return desc;
 }
-
-template <class V, usize I, class Alt, bool ForEncode>
-inline constexpr auto tagged_alt_fields_storage =
-    make_tagged_alt_fields_impl<V, I, Alt, ForEncode>(MakeIndexSeq<struct_fields_storage<Alt, !ForEncode>.size()>{});
-
-template <class V, usize I, class Alt, bool ForEncode>
-inline constexpr JsonObjectDesc tagged_alt_desc_storage{
-    Span<const JsonFieldDesc>(tagged_alt_fields_storage<V, I, Alt, ForEncode>.data(),
-                              tagged_alt_fields_storage<V, I, Alt, ForEncode>.size()),
-    meta_ignored_keys<Alt>(),
-    meta_unknown<Alt>() == JsonUnknownPolicy::Skip,
-    meta_duplicate<Alt>() == JsonDuplicatePolicy::LastWins,
-    meta_order<Alt>() == JsonFieldOrder::Sorted,
-    ForEncode ? nullptr : meta_validate_fn<Alt>(),
-};
 
 // When JsonMeta<V>::duplicate == LastWins, decode_tagged_* has already scanned all occurrences
 // of tag_key and validated the winning last tag; skip tag_key during alternative struct decode
@@ -1618,34 +2101,34 @@ consteval auto make_last_wins_ignored_keys() noexcept {
 template <class V, class Alt>
 inline constexpr auto last_wins_ignored_keys_storage = make_last_wins_ignored_keys<V, Alt>();
 
-template <class V, class Alt, usize... Fs>
-consteval auto make_last_wins_fields_impl(IndexSeq<Fs...>) noexcept {
-    constexpr const auto &orig = struct_fields_storage<Alt, true>;
-    constexpr StrView tag_key = JsonMeta<V>::tag.key;
-    if constexpr (sizeof...(Fs) == 0) {
-        return Array<JsonFieldDesc, 0>{};
-    } else {
-        return Array<JsonFieldDesc, sizeof...(Fs)>{{
-            (((orig[Fs].flags & kFieldConstTag) != 0 && orig[Fs].name == tag_key) ?
-                 JsonFieldDesc{StrView{}, kFieldSkip, StrView{}, nullptr, nullptr, nullptr, nullptr} :
-                 orig[Fs])...,
-        }};
-    }
+template <class V, class Alt>
+inline const JsonObjectDesc &last_wins_alt_desc() noexcept {
+    constexpr usize orig_n = struct_desc_field_count<Alt>();
+    static const auto fields = []() noexcept {
+        Array<JsonFieldDesc, orig_n> res{};
+        const Span<const JsonFieldDesc> orig = struct_object_desc<Alt, true>().fields;
+        constexpr StrView tag_key = JsonMeta<V>::tag.key;
+        for (usize i = 0; i < orig_n; ++i) {
+            if ((orig[i].flags & kFieldConstTag) != 0 && orig[i].name == tag_key) {
+                res[i] = JsonFieldDesc{StrView{}, kFieldSkip};
+            } else {
+                res[i] = orig[i];
+            }
+        }
+        return res;
+    }();
+    static const JsonObjectDesc desc{
+        Span<const JsonFieldDesc>(fields.data(), fields.size()),
+        Span<const StrView>(last_wins_ignored_keys_storage<V, Alt>.data(), last_wins_ignored_keys_storage<V, Alt>.size()),
+        meta_unknown<Alt>() == JsonUnknownPolicy::Skip,
+        meta_duplicate<Alt>() == JsonDuplicatePolicy::LastWins,
+        meta_order<Alt>() == JsonFieldOrder::Sorted,
+        meta_validate_fn<Alt>(),
+        true,
+        compute_required_mask(Span<const JsonFieldDesc>(fields.data(), fields.size())),
+    };
+    return desc;
 }
-
-template <class V, class Alt>
-inline constexpr auto last_wins_fields_storage =
-    make_last_wins_fields_impl<V, Alt>(MakeIndexSeq<struct_fields_storage<Alt, true>.size()>{});
-
-template <class V, class Alt>
-inline constexpr JsonObjectDesc last_wins_alt_desc_storage{
-    Span<const JsonFieldDesc>(last_wins_fields_storage<V, Alt>.data(), last_wins_fields_storage<V, Alt>.size()),
-    Span<const StrView>(last_wins_ignored_keys_storage<V, Alt>.data(), last_wins_ignored_keys_storage<V, Alt>.size()),
-    meta_unknown<Alt>() == JsonUnknownPolicy::Skip,
-    meta_duplicate<Alt>() == JsonDuplicatePolicy::LastWins,
-    meta_order<Alt>() == JsonFieldOrder::Sorted,
-    meta_validate_fn<Alt>(),
-};
 
 template <class V, usize I>
 bool decode_tagged_alt_one_text(JsonReader &sub, V &var, JsonDecodeError &err) {
@@ -1654,9 +2137,9 @@ bool decode_tagged_alt_one_text(JsonReader &sub, V &var, JsonDecodeError &err) {
     constexpr bool dup_last_wins = (meta_duplicate<V>() == JsonDuplicatePolicy::LastWins);
     if constexpr (JsonStructLike<Alt> && dup_last_wins &&
                   (!struct_has_field_named<Alt>(JsonMeta<V>::tag.key) || struct_has_const_tag_named<Alt>(JsonMeta<V>::tag.key))) {
-        return decode_object_text(sub, last_wins_alt_desc_storage<V, Alt>, &alt, err);
+        return decode_object_text(sub, last_wins_alt_desc<V, Alt>(), &alt, err);
     } else if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key)) {
-        return decode_object_text(sub, tagged_alt_desc_storage<V, I, Alt, false>, &alt, err);
+        return decode_object_text(sub, tagged_alt_desc<V, I, Alt, false>(), &alt, err);
     } else {
         return decode_value_text(sub, alt, err);
     }
@@ -1669,9 +2152,9 @@ bool decode_tagged_alt_one_dom(JsonRef sub, V &var, JsonDecodeError &err) {
     constexpr bool dup_last_wins = (meta_duplicate<V>() == JsonDuplicatePolicy::LastWins);
     if constexpr (JsonStructLike<Alt> && dup_last_wins &&
                   (!struct_has_field_named<Alt>(JsonMeta<V>::tag.key) || struct_has_const_tag_named<Alt>(JsonMeta<V>::tag.key))) {
-        return decode_object_dom(sub, last_wins_alt_desc_storage<V, Alt>, &alt, err);
+        return decode_object_dom(sub, last_wins_alt_desc<V, Alt>(), &alt, err);
     } else if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key)) {
-        return decode_object_dom(sub, tagged_alt_desc_storage<V, I, Alt, false>, &alt, err);
+        return decode_object_dom(sub, tagged_alt_desc<V, I, Alt, false>(), &alt, err);
     } else {
         return decode_value_dom(sub, alt, err);
     }
@@ -1736,7 +2219,7 @@ void encode_tagged_variant(JsonWriter &w, const V &var, IndexSeq<Is...>) {
              if (!alt) return;
              constexpr StrView tag_val = variant_alt_tag_value<V, Is>();
              if constexpr (JsonStructLike<Alt> && !struct_has_field_named<Alt>(JsonMeta<V>::tag.key) && !tag_val.empty()) {
-                 encode_object(w, tagged_alt_desc_storage<V, Is, Alt, true>, alt);
+                 encode_object(w, tagged_alt_desc<V, Is, Alt, true>(), alt);
              } else {
                  encode_value(w, *alt);
              }
@@ -2102,10 +2585,21 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             out.reset();
             return true;
         }
-        typename T::value_type inner{};
-        if (!decode_value_text(r, inner, err)) return false;
-        out.emplace(base::move(inner));
-        return true;
+        if constexpr (requires {
+                          { out.emplace() } -> ConvertibleTo<typename T::value_type &>;
+                      }) {
+            auto &inner = out.emplace();
+            if (!decode_value_text(r, inner, err)) {
+                out.reset();
+                return false;
+            }
+            return true;
+        } else {
+            typename T::value_type inner{};
+            if (!decode_value_text(r, inner, err)) return false;
+            out.emplace(base::move(inner));
+            return true;
+        }
     } else if constexpr (is_json_nullable_v<T>) {
         r.skip_ws();
         if (r.peek() == JsonToken::Null) {
@@ -2116,10 +2610,11 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             out.set_null();
             return true;
         }
-        using Inner = typename T::value_type;
-        Inner inner{};
-        if (!decode_value_text(r, inner, err)) return false;
-        out.emplace(base::move(inner));
+        auto &inner = out.emplace();
+        if (!decode_value_text(r, inner, err)) {
+            out.reset();
+            return false;
+        }
         return true;
     } else if constexpr (is_json_kv_map_v<T>) {
         return decode_kv_map_text(r, out.entries, false, err);
@@ -2168,14 +2663,39 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
         }
         bool first = true;
         usize idx = 0;
-        while (r.next_array_elem(first)) {
-            Elem elem{};
-            if (!decode_value_text(r, elem, err)) {
-                err.prepend_index(idx);
-                return false;
+        if constexpr (JsonStructLike<Elem> && requires {
+                          { out.emplace_back() } -> ConvertibleTo<Elem &>;
+                      }) {
+            const JsonObjectDesc &elem_desc = struct_object_desc<Elem, true>();
+            while (r.next_array_elem(first)) {
+                Elem &elem = out.emplace_back();
+                if (!decode_object_text(r, elem_desc, &elem, err)) {
+                    err.prepend_index(idx);
+                    return false;
+                }
+                ++idx;
             }
-            out.push_back(base::move(elem));
-            ++idx;
+        } else if constexpr (requires {
+                                 { out.emplace_back() } -> ConvertibleTo<Elem &>;
+                             }) {
+            while (r.next_array_elem(first)) {
+                Elem &elem = out.emplace_back();
+                if (!decode_value_text(r, elem, err)) {
+                    err.prepend_index(idx);
+                    return false;
+                }
+                ++idx;
+            }
+        } else {
+            while (r.next_array_elem(first)) {
+                Elem elem{};
+                if (!decode_value_text(r, elem, err)) {
+                    err.prepend_index(idx);
+                    return false;
+                }
+                out.push_back(base::move(elem));
+                ++idx;
+            }
         }
         if (r.has_error()) {
             copy_reader_error(r, err);
@@ -2230,7 +2750,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             return false;
         }
     } else if constexpr (JsonStructLike<T>) {
-        return decode_object_text(r, struct_object_desc_storage<T, true>, &out, err);
+        return decode_object_text(r, struct_object_desc<T, true>(), &out, err);
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
@@ -2467,7 +2987,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
             return false;
         }
     } else if constexpr (JsonStructLike<T>) {
-        return decode_object_dom(ref, struct_object_desc_storage<T, true>, &out, err);
+        return decode_object_dom(ref, struct_object_desc<T, true>(), &out, err);
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
@@ -2519,9 +3039,17 @@ void encode_value(JsonWriter &w, const T &val) {
     } else if constexpr (is_json_kv_map_v<T>) {
         encode_kv_map(w, val.entries);
     } else if constexpr (is_base_array_v<T> || is_span_v<T> || DynamicSequenceLike<T>) {
+        using Elem = remove_cvref_t<typename T::value_type>;
         w.begin_array();
-        for (const auto &elem : val) {
-            encode_value(w, elem);
+        if constexpr (JsonStructLike<Elem>) {
+            const JsonObjectDesc &elem_desc = struct_object_desc<Elem, false>();
+            for (const auto &elem : val) {
+                encode_object(w, elem_desc, &elem);
+            }
+        } else {
+            for (const auto &elem : val) {
+                encode_value(w, elem);
+            }
         }
         w.end_array();
     } else if constexpr (Enum<T>) {
@@ -2550,7 +3078,7 @@ void encode_value(JsonWriter &w, const T &val) {
             static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
         }
     } else if constexpr (JsonStructLike<T>) {
-        encode_object(w, struct_object_desc_storage<T, false>, &val);
+        encode_object(w, struct_object_desc<T, false>(), &val);
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "

@@ -1507,4 +1507,240 @@ TEST(JsonReflectTest, ConstraintsBoundsHeapCheckAndValidateHook) {
     EXPECT_EQ(cross_dom.error().detail.view(), "min_val must be <= max_val");
 }
 
+struct NestedLeaf {
+    base::String tag{};
+    base::i32 weight = 1;
+
+    bool operator==(const NestedLeaf &) const = default;
+};
+
+struct NestedBranch {
+    base::String name{};
+    base::Vec<NestedLeaf> leaves{};
+
+    bool operator==(const NestedBranch &) const = default;
+};
+
+struct NestedRoot {
+    base::String title{};
+    base::Vec<NestedBranch> branches{};
+
+    bool operator==(const NestedRoot &) const = default;
+};
+
+struct DefaultChild {
+    base::i32 x = 4;
+    base::Optional<base::i32> opt{};
+
+    bool operator==(const DefaultChild &) const = default;
+};
+
+struct CustomInitParent {
+    DefaultChild child{.x = 99, .opt = 7};
+
+    bool operator==(const CustomInitParent &) const = default;
+};
+
+struct DupNestedHolder {
+    DefaultChild child{};
+
+    bool operator==(const DupNestedHolder &) const = default;
+};
+
+struct DirectVecOptDoc {
+    base::Vec<base::i32> vi32{};
+    base::Vec<base::i64> vi64{};
+    base::Vec<base::f64> vf64{};
+    base::Vec<base::String> vstr{};
+    base::Optional<DefaultChild> opt_child{};
+    base::Optional<base::i32> sk0{};
+    base::Optional<base::i32> sk1{};
+    base::Optional<base::i32> sk2{};
+    base::Optional<base::i32> sk3{};
+    base::i32 tail = 0;
+
+    bool operator==(const DirectVecOptDoc &) const = default;
+};
+
+struct Wide70Doc {
+    base::i32 f00 = 0, f01 = 0, f02 = 0, f03 = 0, f04 = 0, f05 = 0, f06 = 0, f07 = 0, f08 = 0, f09 = 0;
+    base::i32 f10 = 0, f11 = 0, f12 = 0, f13 = 0, f14 = 0, f15 = 0, f16 = 0, f17 = 0, f18 = 0, f19 = 0;
+    base::i32 f20 = 0, f21 = 0, f22 = 0, f23 = 0, f24 = 0, f25 = 0, f26 = 0, f27 = 0, f28 = 0, f29 = 0;
+    base::i32 f30 = 0, f31 = 0, f32 = 0, f33 = 0, f34 = 0, f35 = 0, f36 = 0, f37 = 0, f38 = 0, f39 = 0;
+    base::i32 f40 = 0, f41 = 0, f42 = 0, f43 = 0, f44 = 0, f45 = 0, f46 = 0, f47 = 0, f48 = 0, f49 = 0;
+    base::i32 f50 = 0, f51 = 0, f52 = 0, f53 = 0, f54 = 0, f55 = 0, f56 = 0, f57 = 0, f58 = 0, f59 = 0;
+    base::i32 f60 = 0, f61 = 0, f62 = 0, f63 = 0, f64 = 0, f65 = 0, f66 = 0, f67 = 0, f68 = 0, f69 = 0;
+
+    bool operator==(const Wide70Doc &) const = default;
+};
+
+struct EmptyKeyDoc {
+    base::i32 ab = 0;
+    base::String empty_k{};
+
+    bool operator==(const EmptyKeyDoc &) const = default;
+};
+
+} // namespace
+
+template <>
+struct base::JsonMeta<DefaultChild> {
+    static constexpr base::JsonMissingPolicy missing = base::JsonMissingPolicy::Keep;
+};
+
+template <>
+struct base::JsonMeta<DupNestedHolder> {
+    static constexpr base::JsonDuplicatePolicy duplicate = base::JsonDuplicatePolicy::LastWins;
+};
+
+template <>
+struct base::JsonMeta<Wide70Doc> {
+    static constexpr base::JsonMissingPolicy missing = base::JsonMissingPolicy::Keep;
+    static constexpr auto fields = base::json_fields(base::json_field(&Wide70Doc::f69));
+};
+
+template <>
+struct base::JsonMeta<EmptyKeyDoc> {
+    static constexpr auto fields = base::json_fields(base::json_field(&EmptyKeyDoc::empty_k, base::json_key("")));
+};
+
+namespace {
+
+TEST(JsonReflectTest, DirectDispatchEdgeCasesRecursiveWideAndKvMapScale) {
+    // 1. Multi-level Vec<NestedStruct> (exercises VecNestedObject sub_desc_fn & mutate_fn on encode & decode).
+    {
+        NestedRoot root;
+        root.title = "root";
+        NestedBranch b1;
+        b1.name = "b1";
+        b1.leaves.push_back(NestedLeaf{base::String("l1"), 10});
+        b1.leaves.push_back(NestedLeaf{base::String("l2"), 20});
+        NestedBranch b2;
+        b2.name = "b2";
+        root.branches.push_back(base::move(b1));
+        root.branches.push_back(base::move(b2));
+
+        const base::String wire = base::to_json(root);
+        auto dec_text = base::from_json<NestedRoot>(wire.view());
+        ASSERT_TRUE(dec_text.has_value()) << dec_text.error().detail.c_str();
+        EXPECT_EQ(*dec_text, root);
+
+        auto dec_dom = base::from_json_dom<NestedRoot>(*base::parse_json(wire.view()));
+        ASSERT_TRUE(dec_dom.has_value());
+        EXPECT_EQ(*dec_dom, root);
+
+        const base::StrView bad_nested = R"({"title":"root","branches":[{"name":"b1","leaves":[{"tag":"ok","weight":"nope"}]}]})";
+        auto bad_dec = base::from_json<NestedRoot>(bad_nested);
+        ASSERT_FALSE(bad_dec.has_value());
+        EXPECT_EQ(bad_dec.error().code, base::JsonErrorCode::ExpectedInt);
+        EXPECT_EQ(bad_dec.error().path.view(), "branches[0].leaves[0].weight");
+    }
+
+    // 2. Custom non-default nested struct member initializer must reset to Child{} when present as {}.
+    {
+        auto dec = base::from_json<CustomInitParent>(R"({"child":{}})");
+        ASSERT_TRUE(dec.has_value());
+        EXPECT_EQ(dec->child.x, 4);
+        EXPECT_FALSE(dec->child.opt.has_value());
+    }
+
+    // 3. LastWins duplicate on nested struct must reset omitted optional fields.
+    {
+        auto dec = base::from_json<DupNestedHolder>(R"({"child":{"x":5,"opt":9},"child":{"x":2}})");
+        ASSERT_TRUE(dec.has_value());
+        EXPECT_EQ(dec->child.x, 2);
+        EXPECT_FALSE(dec->child.opt.has_value());
+    }
+
+    // 4. Direct Vec<i32/i64/f64/String>, Optional<NestedStruct>, and speculative probe skipping >3 optionals.
+    {
+        DirectVecOptDoc doc;
+        doc.vi32.push_back(-1);
+        doc.vi32.push_back(42);
+        doc.vi64.push_back(1234567890123LL);
+        doc.vf64.push_back(1.5);
+        doc.vf64.push_back(-0.25);
+        doc.vstr.push_back("alpha");
+        doc.vstr.push_back("beta");
+        doc.opt_child = DefaultChild{11, 22};
+        doc.tail = 77;
+
+        const base::String wire = base::to_json(doc);
+        auto dec_text = base::from_json<DirectVecOptDoc>(wire.view());
+        ASSERT_TRUE(dec_text.has_value()) << dec_text.error().detail.c_str();
+        EXPECT_EQ(*dec_text, doc);
+
+        auto dec_dom = base::from_json_dom<DirectVecOptDoc>(*base::parse_json(wire.view()));
+        ASSERT_TRUE(dec_dom.has_value());
+        EXPECT_EQ(*dec_dom, doc);
+
+        // Error path fidelity for direct Vec<f64> and Optional<NestedStruct>.
+        auto bad_vec = base::from_json<DirectVecOptDoc>(R"({"vi32":[],"vi64":[],"vf64":[1.0,"bad"],"vstr":[],"tail":1})");
+        ASSERT_FALSE(bad_vec.has_value());
+        EXPECT_EQ(bad_vec.error().path.view(), "vf64[1]");
+
+        auto bad_opt = base::from_json<DirectVecOptDoc>(R"({"vi32":[],"vi64":[],"vf64":[],"vstr":[],"opt_child":{"x":"bad"},"tail":1})");
+        ASSERT_FALSE(bad_opt.has_value());
+        EXPECT_EQ(bad_opt.error().path.view(), "opt_child.x");
+    }
+
+    // 5. Wide struct (> 64 fields) exercises decode_object_text_wide.
+    {
+        Wide70Doc w{};
+        w.f00 = 1;
+        w.f68 = 68;
+        w.f69 = 69;
+        const base::String wire = base::to_json(w);
+        auto dec = base::from_json<Wide70Doc>(wire.view());
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_EQ(*dec, w);
+
+        auto dup_err = base::from_json<Wide70Doc>(R"({"f68":1,"f68":2,"f69":3})");
+        ASSERT_FALSE(dup_err.has_value());
+        EXPECT_EQ(dup_err.error().code, base::JsonErrorCode::DuplicateKey);
+        EXPECT_EQ(dup_err.error().path.view(), "f68");
+    }
+
+    // 6. Speculative probe fallbacks: escaped key matching wire name and empty key "".
+    {
+        auto dec = base::from_json<EmptyKeyDoc>(R"({"a\u0062" : 12 , "" : "ok"})");
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_EQ(dec->ab, 12);
+        EXPECT_EQ(dec->empty_k.view(), "ok");
+        EXPECT_EQ(base::to_json(*dec).view(), R"({"ab":12,"":"ok"})");
+    }
+
+    // 7. Large JsonKvMap (2,000 keys) O(N) hash-indexed duplicate detection & order preservation.
+    {
+        base::StrBuf sb;
+        sb.push_back('{');
+        for (int i = 0; i < 2000; ++i) {
+            if (i != 0) sb.push_back(',');
+            base::format_to(sb, "\"k_{}\":{}", i, i * 3);
+        }
+        sb.push_back('}');
+
+        auto ok = base::from_json<base::JsonKvMap<base::i32>>(sb.view());
+        ASSERT_TRUE(ok.has_value()) << ok.error().detail.c_str();
+        ASSERT_EQ(ok->size(), 2000u);
+        EXPECT_EQ(ok->entries[0].first.view(), "k_0");
+        EXPECT_EQ(ok->entries[0].second, 0);
+        EXPECT_EQ(ok->entries[1999].first.view(), "k_1999");
+        EXPECT_EQ(ok->entries[1999].second, 5997);
+
+        auto ok_dom = base::from_json_dom<base::JsonKvMap<base::i32>>(*base::parse_json(sb.view()));
+        ASSERT_TRUE(ok_dom.has_value());
+        EXPECT_EQ(*ok_dom, *ok);
+
+        // Duplicate key at the very end must be rejected in O(N).
+        base::StrBuf dup_sb;
+        dup_sb.append(sb.view().substr(0, sb.size() - 1));
+        dup_sb.append(",\"k_0\":999}");
+        auto dup = base::from_json<base::JsonKvMap<base::i32>>(dup_sb.view());
+        ASSERT_FALSE(dup.has_value());
+        EXPECT_EQ(dup.error().code, base::JsonErrorCode::DuplicateKey);
+        EXPECT_EQ(dup.error().path.view(), "k_0");
+    }
+}
+
 } // namespace

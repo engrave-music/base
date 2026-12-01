@@ -1,5 +1,6 @@
 #include <base/json.h>
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -2842,6 +2843,239 @@ TEST(JsonTableRuntimeTest, DecodeTaggedTextAndDom) {
             EXPECT_EQ(dr.alt, 1u);
             EXPECT_EQ(dr.val, 12);
         }
+    }
+}
+
+TEST(JsonNumericFastPathTest, EiselLemireAndSchubfachBitExactParity) {
+    auto bits_of = [](double d) noexcept -> base::u64 { return __builtin_bit_cast(base::u64, d); };
+
+    auto verify_double = [&](double d) {
+        base::JsonWriter w;
+        w.write_f64(d);
+        const base::StrView out = w.view();
+
+        // Bit-exact round-trip through JsonReader::read_f64.
+        base::JsonReader r(out);
+        double rt = 0.0;
+        ASSERT_TRUE(r.read_f64(rt) && r.expect_eof()) << "failed to re-parse: " << std::string(out.data(), out.size());
+        ASSERT_EQ(bits_of(rt), bits_of(d)) << "round-trip mismatch for " << std::string(out.data(), out.size());
+
+        // Bit-exact parse parity against std::from_chars.
+        double std_rt = 0.0;
+        const auto fc = std::from_chars(out.data(), out.data() + out.size(), std_rt);
+        ASSERT_EQ(fc.ec, std::errc{});
+        ASSERT_EQ(fc.ptr, out.data() + out.size());
+        ASSERT_EQ(bits_of(rt), bits_of(std_rt));
+    };
+
+    // Exact general-format contract values.
+    const std::pair<double, base::StrView> exact_cases[] = {
+        {0.0, "0"},
+        {-0.0, "-0"},
+        {1.0, "1"},
+        {-1.0, "-1"},
+        {100000.0, "100000"},
+        {1000000.0, "1e+06"},
+        {0.0001, "0.0001"},
+        {1e-5, "1e-05"},
+        {0.1 + 0.2, "0.30000000000000004"},
+        {1.2246961703534379e+17, "1.2246961703534379e+17"},
+        {std::numeric_limits<double>::max(), "1.7976931348623157e+308"},
+        {std::numeric_limits<double>::denorm_min(), "5e-324"},
+    };
+    for (const auto &[val, expected_str] : exact_cases) {
+        base::JsonWriter w;
+        w.write_f64(val);
+        EXPECT_EQ(w.view(), expected_str);
+        verify_double(val);
+    }
+
+    // All powers of 2 and +/- 2 ULPs, plus subnormals.
+    for (base::u64 e = 0; e < 0x7FFu; ++e) {
+        const base::u64 base_bits = e << 52;
+        for (int delta = -2; delta <= 2; ++delta) {
+            const base::i64 b = static_cast<base::i64>(base_bits) + delta;
+            if (b < 0 || static_cast<base::u64>(b) >= (base::u64{0x7FFu} << 52)) continue;
+            verify_double(__builtin_bit_cast(double, static_cast<base::u64>(b)));
+        }
+    }
+    for (base::u64 sub = 1; sub <= 256; ++sub) {
+        verify_double(__builtin_bit_cast(double, sub));
+        verify_double(__builtin_bit_cast(double, sub | (base::u64{1} << 63)));
+    }
+
+    // 10,000 deterministic random finite doubles.
+    base::u64 rng = 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; i < 10000; ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const base::u64 bits = rng * 0x2545F4914F6CDD1DULL;
+        if (((bits >> 52) & 0x7FFu) == 0x7FFu) continue;
+        verify_double(__builtin_bit_cast(double, bits));
+    }
+
+    // Adversarial decimal strings testing 20+ digits, many fraction zeros, truncation fallback, underflow, overflow.
+    for (base::StrView lit : {
+             "12345678901234567890",
+             "12345678901234567895",
+             "123456789012345678901234567890",
+             "0.000000000000000000000001234567890123456789",
+             "9007199254740991",
+             "9007199254740992",
+             "9007199254740993",
+             "2.2250738585072014e-308",
+             "2.225073858507201e-308",
+             "1.7976931348623157e+308",
+             "1e-324",
+             "3e-324",
+             "5e-324",
+             "0.000000000000000000000e+999999",
+             "-0.000000000000000000000e+999999",
+         }) {
+        base::JsonReader r(lit);
+        double got = 0.0;
+        ASSERT_TRUE(r.read_f64(got) && r.expect_eof()) << std::string(lit.data(), lit.size());
+        double expected = 0.0;
+        const auto fc = std::from_chars(lit.data(), lit.data() + lit.size(), expected);
+        if (fc.ec == std::errc{}) {
+            EXPECT_EQ(bits_of(got), bits_of(expected)) << std::string(lit.data(), lit.size());
+        }
+    }
+    // Overflow must fail with NumberOutOfRange; underflow yields signed zero.
+    {
+        base::JsonReader r("1e400");
+        double v = 0.0;
+        EXPECT_FALSE(r.read_f64(v));
+        EXPECT_EQ(r.error().code, base::JsonErrorCode::NumberOutOfRange);
+    }
+    {
+        base::JsonReader r("-1e-400");
+        double v = 1.0;
+        ASSERT_TRUE(r.read_f64(v));
+        EXPECT_EQ(bits_of(v), bits_of(-0.0));
+    }
+}
+
+TEST(JsonNumericFastPathTest, SwarIntegerBoundariesAndDelimiters) {
+    const std::pair<base::StrView, base::i64> signed_ok[] = {
+        {"0", 0},
+        {"-0", 0},
+        {"7", 7},
+        {"-7", -7},
+        {"99999999", 99999999LL},
+        {"100000000", 100000000LL},
+        {"-123456789", -123456789LL},
+        {"99999999999999999", 99999999999999999LL},
+        {"123456789012345678", 123456789012345678LL},
+        {"9223372036854775807", std::numeric_limits<base::i64>::max()},
+        {"-9223372036854775808", std::numeric_limits<base::i64>::min()},
+    };
+    for (const auto &[lit, expected] : signed_ok) {
+        for (base::StrView suffix : {"", ",", "]", "}", " ", "\t", "\n"}) {
+            std::string text(lit.data(), lit.size());
+            text.append(suffix.data(), suffix.size());
+            base::JsonReader r(base::StrView(text.data(), text.size()));
+            base::i64 got = -1;
+            ASSERT_TRUE(r.read_i64(got)) << text;
+            EXPECT_EQ(got, expected) << text;
+        }
+    }
+    for (base::StrView overflow_i64 : {"9223372036854775808", "-9223372036854775809", "99999999999999999999"}) {
+        base::JsonReader r(overflow_i64);
+        base::i64 v = 0;
+        EXPECT_FALSE(r.read_i64(v));
+        EXPECT_EQ(r.error().code, base::JsonErrorCode::NumberOutOfRange);
+    }
+    for (base::StrView bad_int : {"12345678.5", "12345678e1"}) {
+        base::JsonReader r(bad_int);
+        base::i64 v = 0;
+        EXPECT_FALSE(r.read_i64(v));
+        EXPECT_EQ(r.error().code, base::JsonErrorCode::ExpectedInt);
+    }
+    for (base::StrView malformed : {"12345678_0", "12345678x", "012345678"}) {
+        base::JsonReader r(malformed);
+        base::i64 v = 0;
+        EXPECT_FALSE(r.read_i64(v));
+        EXPECT_EQ(r.error().code, base::JsonErrorCode::InvalidNumber);
+    }
+    {
+        base::JsonReader r("18446744073709551615");
+        base::u64 u = 0;
+        ASSERT_TRUE(r.read_u64(u) && r.expect_eof());
+        EXPECT_EQ(u, std::numeric_limits<base::u64>::max());
+    }
+    {
+        base::JsonReader r("18446744073709551616");
+        base::u64 u = 0;
+        EXPECT_FALSE(r.read_u64(u));
+        EXPECT_EQ(r.error().code, base::JsonErrorCode::NumberOutOfRange);
+    }
+}
+
+TEST(JsonSimdStringTest, BoundaryLengthsEscapesUtf8AndWhitespace) {
+    // Test clean ASCII, escapes, and multibyte UTF-8 across every length 0..70 (covering 8/16/23/32/64 boundaries).
+    for (base::usize len = 0; len <= 70; ++len) {
+        std::string plain(len, 'a');
+        for (base::usize k = 0; k < len; ++k) plain[k] = static_cast<char>('a' + (k % 26));
+
+        base::JsonWriter w;
+        w.write_string(base::StrView(plain.data(), plain.size()));
+        base::JsonReader r(w.view());
+        base::String decoded;
+        ASSERT_TRUE(r.read_string(decoded) && r.expect_eof()) << "len=" << len;
+        EXPECT_EQ(decoded.view(), base::StrView(plain.data(), plain.size()));
+
+        if (len > 0) {
+            for (base::usize pos : {base::usize{0}, len / 2, len - 1}) {
+                std::string with_esc = plain;
+                with_esc[pos] = '\n';
+                base::JsonWriter we;
+                we.write_string(base::StrView(with_esc.data(), with_esc.size()));
+                base::JsonReader re(we.view());
+                base::String dec_esc;
+                ASSERT_TRUE(re.read_string(dec_esc) && re.expect_eof());
+                EXPECT_EQ(dec_esc.view(), base::StrView(with_esc.data(), with_esc.size()));
+
+                // Invalid UTF-8 byte at boundary must be rejected on parse and replaced with U+FFFD on write.
+                std::string bad_utf8 = plain;
+                bad_utf8[pos] = '\xFF';
+                base::JsonWriter wu;
+                wu.write_string(base::StrView(bad_utf8.data(), bad_utf8.size()));
+                EXPECT_NE(wu.view().find("\xEF\xBF\xBD"), base::StrView::npos);
+
+                std::string raw_quoted = "\"";
+                raw_quoted.append(bad_utf8);
+                raw_quoted.push_back('"');
+                base::JsonReader ru(base::StrView(raw_quoted.data(), raw_quoted.size()));
+                base::String sink;
+                EXPECT_FALSE(ru.read_string(sink));
+                EXPECT_EQ(ru.error().code, base::JsonErrorCode::InvalidUtf8);
+            }
+        }
+    }
+
+    // Long escaped string (> 512-byte stack staging buffer in read_string).
+    {
+        std::string big;
+        for (int i = 0; i < 80; ++i) big += "line\"\\/\t\n\x1f\xE4\xB8\xAD\xF0\x9D\x84\x9E";
+        base::JsonWriter w;
+        w.write_string(base::StrView(big.data(), big.size()));
+        base::JsonReader r(w.view());
+        base::String decoded;
+        ASSERT_TRUE(r.read_string(decoded) && r.expect_eof());
+        EXPECT_EQ(decoded.view(), base::StrView(big.data(), big.size()));
+    }
+
+    // Whitespace skip across 0..40 bytes with mixed whitespace and non-ws control byte stop.
+    for (base::usize n = 0; n <= 40; ++n) {
+        std::string s;
+        const char ws_chars[4] = {' ', '\t', '\n', '\r'};
+        for (base::usize i = 0; i < n; ++i) s.push_back(ws_chars[i & 3]);
+        s.push_back('\x01');
+        base::JsonReader r(base::StrView(s.data(), s.size()));
+        r.skip_ws();
+        EXPECT_EQ(r.offset(), n);
     }
 }
 

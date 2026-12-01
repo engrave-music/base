@@ -7,6 +7,10 @@
 
 namespace base {
 
+namespace detail {
+struct VecLayoutAccess;
+} // namespace detail
+
 template <class T>
 struct Vec {
     using value_type = T;
@@ -736,6 +740,7 @@ private:
         }
     }
 
+    friend struct detail::VecLayoutAccess;
     T *data_ = nullptr;
     usize size_ = 0;
     usize cap_ = 0;

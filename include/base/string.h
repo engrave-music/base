@@ -600,6 +600,8 @@ private:
 
     [[nodiscard]] static String concat_char_front(char a, StrView b) { return concat(StrView(&a, 1), b); }
 
+    friend struct JsonReader;
+    friend struct JsonWriter;
     Rep rep_{};
 };
 

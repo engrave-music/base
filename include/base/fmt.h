@@ -38,6 +38,7 @@ struct StrBuf {
     [[nodiscard]] bool empty() const noexcept { return buf_.empty(); }
 
 private:
+    friend struct JsonWriter;
     String buf_{};
 };
 

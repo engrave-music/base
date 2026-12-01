@@ -30,6 +30,8 @@ inline constexpr bool is_optional_v<Optional<T>> = true;
 
 struct OptionalTransformTag {};
 
+struct OptionalLayoutAccess;
+
 } // namespace detail
 
 template <class T>
@@ -41,6 +43,7 @@ class Optional {
 
     template <class U>
     friend class Optional;
+    friend struct detail::OptionalLayoutAccess;
 
 public:
     using value_type = T;
