@@ -46,11 +46,20 @@ public:
 
     [[nodiscard]] constexpr const char *end() const noexcept { return data_ + size_; }
 
-    [[nodiscard]] constexpr char front() const noexcept { return data_[0]; }
+    [[nodiscard]] constexpr char front() const noexcept {
+        detail::debug_assert(size_ > 0);
+        return data_[0];
+    }
 
-    [[nodiscard]] constexpr char back() const noexcept { return data_[size_ - 1]; }
+    [[nodiscard]] constexpr char back() const noexcept {
+        detail::debug_assert(size_ > 0);
+        return data_[size_ - 1];
+    }
 
-    [[nodiscard]] constexpr char operator[](usize i) const noexcept { return data_[i]; }
+    [[nodiscard]] constexpr char operator[](usize i) const noexcept {
+        detail::debug_assert(i < size_);
+        return data_[i];
+    }
 
     constexpr void remove_prefix(usize n) noexcept {
         if (n > size_) n = size_;

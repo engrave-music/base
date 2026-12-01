@@ -298,10 +298,13 @@ static_assert(consteval_expected_mutations() == 27);
 constexpr int constexpr_optional_checks() {
     base::Optional<int> a;
     base::Optional<int> b = 21;
+    const base::Optional<int> cb = 3;
     auto c = b.transform([](int x) { return x * 2; }).and_then([](int x) { return base::Optional<int>(x + 5); }).or_else([] {
         return base::Optional<int>(0);
     });
     auto d = a.or_else([] { return base::Optional<int>(7); });
+    const int deref_sum = *b + *cb + *base::Optional<int>(4) + *static_cast<const base::Optional<int> &&>(cb);
+    if (deref_sum != 31) return -1;
     return c.value_or(-1) + d.value_or(-1);
 }
 
@@ -309,11 +312,15 @@ static_assert(constexpr_optional_checks() == 54);
 
 constexpr int constexpr_expected_checks() {
     base::Expected<int, int> ok(10);
+    const base::Expected<int, int> cok(2);
     base::Expected<int, int> err(base::Unexpected(3));
     auto r1 = ok.transform([](int x) { return x + 4; }).and_then([](int x) { return base::Expected<int, int>(x * 2); });
     auto r2 = err.or_else([](int e) { return base::Expected<int, int>(e * 10); });
     base::Expected<void, int> vok;
+    *vok;
     auto r3 = vok.transform([] { return 5; });
+    const int deref_sum = *ok + *cok + *base::Expected<int, int>(4) + *static_cast<const base::Expected<int, int> &&>(cok);
+    if (deref_sum != 18) return -1;
     return r1.value() + r2.value() + r3.value();
 }
 

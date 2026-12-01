@@ -60,10 +60,12 @@ CondVar::CondVar() noexcept { InitializeConditionVariable(as_cv(storage_)); }
 CondVar::~CondVar() noexcept = default;
 
 void CondVar::wait(UniqueLock<Mutex> &lock) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
     SleepConditionVariableSRW(as_cv(storage_), as_srw(lock.mutex()->storage_), INFINITE, 0);
 }
 
 bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
     constexpr u64 kMaxFiniteMs = 0xFFFFFFFEULL;
     for (;;) {
         const Duration rem = deadline - SteadyClock::now();
@@ -88,6 +90,7 @@ bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
 }
 
 bool CondVar::wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
     if (timeout.as_ns() <= 0) {
         return false;
     }
@@ -147,9 +150,13 @@ CondVar::CondVar() noexcept {
 
 CondVar::~CondVar() noexcept { pthread_cond_destroy(as_pc(storage_)); }
 
-void CondVar::wait(UniqueLock<Mutex> &lock) noexcept { pthread_cond_wait(as_pc(storage_), as_pm(lock.mutex()->storage_)); }
+void CondVar::wait(UniqueLock<Mutex> &lock) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
+    pthread_cond_wait(as_pc(storage_), as_pm(lock.mutex()->storage_));
+}
 
 bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
     const i64 ns = deadline.since_epoch().as_ns();
     if (ns <= 0) {
         return false;
@@ -162,6 +169,7 @@ bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
 }
 
 bool CondVar::wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept {
+    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
     if (timeout.as_ns() <= 0) {
         return false;
     }

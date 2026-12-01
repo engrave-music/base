@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <vector>
 
 #include <base/algo.h>
 #include <base/array.h>
 #include <base/fn.h>
+#include <base/str_view.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -449,6 +451,79 @@ TEST(AlgoTest, InsertionSortAndStableSortPreserveRelativeOrder) {
             }
         }
     }
+}
+
+struct AdlSwapItem {
+    int key = 0;
+    int *swap_count = nullptr;
+
+    constexpr bool operator<(const AdlSwapItem &other) const noexcept { return key < other.key; }
+
+    friend constexpr void swap(AdlSwapItem &a, AdlSwapItem &b) noexcept {
+        if (a.swap_count) ++(*a.swap_count);
+        const int tmp = a.key;
+        a.key = b.key;
+        b.key = tmp;
+    }
+};
+
+constexpr int constexpr_adl_swap_check() {
+    int swaps = 0;
+    base::Array<AdlSwapItem, 4> arr = {{
+        AdlSwapItem{4, &swaps},
+        AdlSwapItem{1, &swaps},
+        AdlSwapItem{3, &swaps},
+        AdlSwapItem{2, &swaps},
+    }};
+    base::reverse(arr.begin(), arr.end());
+    if (arr[0].key != 2 || arr[3].key != 4) return -1;
+    return swaps;
+}
+
+static_assert(constexpr_adl_swap_check() == 2);
+
+TEST(AlgoTest, AdlSwapDispatchesToHiddenFriendAndAvoidsStdAmbiguity) {
+    int swaps = 0;
+    std::vector<AdlSwapItem> v;
+    for (int i = 0; i < 40; ++i) {
+        v.push_back(AdlSwapItem{(i * 13) % 40, &swaps});
+    }
+
+    // base::reverse must invoke hidden friend swap.
+    swaps = 0;
+    base::reverse(v.begin(), v.end());
+    EXPECT_EQ(swaps, 20);
+
+    // base::sort (>16 elements triggers introsort partitioning & swaps) must invoke hidden friend swap.
+    swaps = 0;
+    base::sort(v.begin(), v.end());
+    EXPECT_GT(swaps, 0);
+    for (base::usize i = 1; i < v.size(); ++i) {
+        EXPECT_LE(v[i - 1].key, v[i].key);
+    }
+
+    // base::stable_sort (in-place merge uses rotate_range/reverse & 2-element swaps) must invoke hidden friend swap.
+    base::reverse(v.begin(), v.end());
+    swaps = 0;
+    base::stable_sort(v.begin(), v.end());
+    EXPECT_GT(swaps, 0);
+    for (base::usize i = 1; i < v.size(); ++i) {
+        EXPECT_LE(v[i - 1].key, v[i].key);
+    }
+
+    // std:: type without specialized std::swap (std::byte) and base:: type without specialized swap (StrView)
+    // must compile and sort without ambiguity.
+    base::Array<std::byte, 4> bytes = {{std::byte{3}, std::byte{1}, std::byte{4}, std::byte{2}}};
+    base::reverse(bytes.begin(), bytes.end());
+    base::sort(bytes.begin(), bytes.end());
+    EXPECT_EQ(bytes[0], std::byte{1});
+    EXPECT_EQ(bytes[3], std::byte{4});
+
+    base::Array<base::StrView, 3> views = {{"charlie", "alpha", "bravo"}};
+    base::reverse(views.begin(), views.end());
+    base::sort(views.begin(), views.end());
+    EXPECT_EQ(views[0], "alpha");
+    EXPECT_EQ(views[2], "charlie");
 }
 
 } // namespace

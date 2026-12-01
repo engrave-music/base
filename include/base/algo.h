@@ -191,10 +191,32 @@ constexpr void fill(It first, It last, const T &val) {
     }
 }
 
+namespace detail::adl_swap_impl {
+
+template <class T>
+void swap(T &, T &) = delete;
+
+template <class T>
+concept HasAdlSwap = requires(T &a, T &b) { swap(a, b); };
+
+template <class T>
+    requires(HasAdlSwap<T>)
+constexpr void adl_swap(T &a, T &b) noexcept(noexcept(swap(a, b))) {
+    swap(a, b);
+}
+
+template <class T>
+    requires(!HasAdlSwap<T>)
+constexpr void adl_swap(T &a, T &b) noexcept(noexcept(base::swap(a, b))) {
+    base::swap(a, b);
+}
+
+} // namespace detail::adl_swap_impl
+
 template <class It>
 constexpr void reverse(It first, It last) {
     while (first != last && first != --last) {
-        base::swap(*first, *last);
+        detail::adl_swap_impl::adl_swap(*first, *last);
         ++first;
     }
 }
@@ -261,7 +283,7 @@ constexpr void sift_down(It first, isize root, isize count, Comp &comp) {
             largest = right;
         }
         if (!comp(*(first + root), *(first + largest))) break;
-        base::swap(*(first + root), *(first + largest));
+        adl_swap_impl::adl_swap(*(first + root), *(first + largest));
         root = largest;
     }
 }
@@ -274,7 +296,7 @@ constexpr void heap_sort(It first, It last, Comp &comp) {
         sift_down(first, start, n, comp);
     }
     for (isize end = n - 1; end > 0; --end) {
-        base::swap(*first, *(first + end));
+        adl_swap_impl::adl_swap(*first, *(first + end));
         sift_down(first, 0, end, comp);
     }
 }
@@ -283,12 +305,12 @@ template <class It, class Comp>
 constexpr It partition_median3(It first, It last, Comp &comp) {
     It mid = first + (last - first) / 2;
     It back = last - 1;
-    if (comp(*mid, *first)) base::swap(*mid, *first);
-    if (comp(*back, *first)) base::swap(*back, *first);
-    if (comp(*back, *mid)) base::swap(*back, *mid);
+    if (comp(*mid, *first)) adl_swap_impl::adl_swap(*mid, *first);
+    if (comp(*back, *first)) adl_swap_impl::adl_swap(*back, *first);
+    if (comp(*back, *mid)) adl_swap_impl::adl_swap(*back, *mid);
 
     It pivot = last - 2;
-    base::swap(*mid, *pivot);
+    adl_swap_impl::adl_swap(*mid, *pivot);
 
     It i = first;
     It j = pivot;
@@ -300,9 +322,9 @@ constexpr It partition_median3(It first, It last, Comp &comp) {
             --j;
         } while (comp(*pivot, *j));
         if (i >= j) break;
-        base::swap(*i, *j);
+        adl_swap_impl::adl_swap(*i, *j);
     }
-    base::swap(*i, *pivot);
+    adl_swap_impl::adl_swap(*i, *pivot);
     return i;
 }
 
@@ -344,7 +366,7 @@ constexpr void inplace_merge_impl(It first, It mid, It last, Comp &comp) {
     if (len1 == 0 || len2 == 0) return;
     if (len1 + len2 == 2) {
         if (comp(*mid, *first)) {
-            base::swap(*first, *mid);
+            adl_swap_impl::adl_swap(*first, *mid);
         }
         return;
     }

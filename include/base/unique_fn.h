@@ -212,7 +212,10 @@ struct UniqueFn<R(Args...)> : detail::UniqueFnBase<R, false, false, Args...> {
         return *this;
     }
 
-    R operator()(Args... args) { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+    R operator()(Args... args) {
+        detail::debug_assert(this->ops_ != nullptr);
+        return this->ops_->invoke(this->buf_, base::forward<Args>(args)...);
+    }
 };
 
 template <class R, class... Args>
@@ -246,7 +249,10 @@ struct UniqueFn<R(Args...) const> : detail::UniqueFnBase<R, true, false, Args...
         return *this;
     }
 
-    R operator()(Args... args) const { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+    R operator()(Args... args) const {
+        detail::debug_assert(this->ops_ != nullptr);
+        return this->ops_->invoke(this->buf_, base::forward<Args>(args)...);
+    }
 };
 
 template <class R, class... Args>
@@ -280,7 +286,10 @@ struct UniqueFn<R(Args...) noexcept> : detail::UniqueFnBase<R, false, true, Args
         return *this;
     }
 
-    R operator()(Args... args) noexcept { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+    R operator()(Args... args) noexcept {
+        detail::debug_assert(this->ops_ != nullptr);
+        return this->ops_->invoke(this->buf_, base::forward<Args>(args)...);
+    }
 };
 
 template <class R, class... Args>
@@ -314,7 +323,10 @@ struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true,
         return *this;
     }
 
-    R operator()(Args... args) const noexcept { return this->ops_->invoke(this->buf_, base::forward<Args>(args)...); }
+    R operator()(Args... args) const noexcept {
+        detail::debug_assert(this->ops_ != nullptr);
+        return this->ops_->invoke(this->buf_, base::forward<Args>(args)...);
+    }
 };
 
 template <class Sig>

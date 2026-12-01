@@ -52,7 +52,9 @@ public:
 
     constexpr Span(T *ptr, usize count) noexcept : data_(ptr), size_(count) {}
 
-    constexpr Span(T *first, T *last) noexcept : data_(first), size_(static_cast<usize>(last - first)) {}
+    constexpr Span(T *first, T *last) noexcept : data_(first), size_(static_cast<usize>(last - first)) {
+        detail::debug_assert(first <= last);
+    }
 
     template <class U, usize N>
         requires(detail::SpanQualificationConvertible<U, T>)
@@ -78,37 +80,58 @@ public:
 
     [[nodiscard]] constexpr T *end() const noexcept { return data_ + size_; }
 
-    [[nodiscard]] constexpr T &front() const noexcept { return data_[0]; }
+    [[nodiscard]] constexpr T &front() const noexcept {
+        detail::debug_assert(size_ > 0);
+        return data_[0];
+    }
 
-    [[nodiscard]] constexpr T &back() const noexcept { return data_[size_ - 1]; }
+    [[nodiscard]] constexpr T &back() const noexcept {
+        detail::debug_assert(size_ > 0);
+        return data_[size_ - 1];
+    }
 
-    [[nodiscard]] constexpr T &operator[](usize i) const noexcept { return data_[i]; }
+    [[nodiscard]] constexpr T &operator[](usize i) const noexcept {
+        detail::debug_assert(i < size_);
+        return data_[i];
+    }
 
     template <usize Count>
     [[nodiscard]] constexpr Span<T, Count> first() const noexcept {
+        if constexpr (Count > 0) detail::debug_assert(Count <= size_);
         return Span<T, Count>(data_, Count);
     }
 
-    [[nodiscard]] constexpr Span<T> first(usize count) const noexcept { return Span<T>(data_, count); }
+    [[nodiscard]] constexpr Span<T> first(usize count) const noexcept {
+        detail::debug_assert(count <= size_);
+        return Span<T>(data_, count);
+    }
 
     template <usize Count>
     [[nodiscard]] constexpr Span<T, Count> last() const noexcept {
+        if constexpr (Count > 0) detail::debug_assert(Count <= size_);
         return Span<T, Count>(data_ + (size_ - Count), Count);
     }
 
-    [[nodiscard]] constexpr Span<T> last(usize count) const noexcept { return Span<T>(data_ + (size_ - count), count); }
+    [[nodiscard]] constexpr Span<T> last(usize count) const noexcept {
+        detail::debug_assert(count <= size_);
+        return Span<T>(data_ + (size_ - count), count);
+    }
 
     template <usize Offset, usize Count = dynamic_extent>
     [[nodiscard]] constexpr Span<T, Count> subspan() const noexcept {
+        if constexpr (Offset > 0) detail::debug_assert(Offset <= size_);
         if constexpr (Count == dynamic_extent) {
             return Span<T>(data_ + Offset, size_ - Offset);
         } else {
+            if constexpr (Count > 0) detail::debug_assert(Count <= size_ - Offset);
             return Span<T, Count>(data_ + Offset, Count);
         }
     }
 
     [[nodiscard]] constexpr Span<T> subspan(usize offset, usize count = dynamic_extent) const noexcept {
+        detail::debug_assert(offset <= size_);
         const usize n = count == dynamic_extent ? size_ - offset : count;
+        detail::debug_assert(n <= size_ - offset);
         return Span<T>(data_ + offset, n);
     }
 
@@ -139,21 +162,31 @@ public:
     constexpr Span(const Span &) noexcept = default;
     constexpr Span &operator=(const Span &) noexcept = default;
 
-    constexpr explicit Span(T *ptr, usize /*count*/) noexcept : data_(ptr) {}
+    constexpr explicit Span(T *ptr, usize count) noexcept : data_(ptr) { detail::debug_assert(count == Extent); }
 
-    constexpr explicit Span(T *first, T * /*last*/) noexcept : data_(first) {}
+    constexpr explicit Span(T *first, T *last) noexcept : data_(first) {
+        detail::debug_assert(first <= last && static_cast<usize>(last - first) == Extent);
+    }
 
-    template <class U>
-        requires(detail::SpanQualificationConvertible<U, T>)
-    constexpr Span(U (&arr)[Extent]) noexcept : data_(arr) {}
+    template <class U, usize N>
+        requires(N == Extent && detail::SpanQualificationConvertible<U, T>)
+    constexpr Span(U (&arr)[N]) noexcept : data_(arr) {}
 
     template <class U, usize E>
         requires((E == Extent || E == dynamic_extent) && detail::SpanQualificationConvertible<U, T>)
-    constexpr explicit(E == dynamic_extent) Span(const Span<U, E> &other) noexcept : data_(other.data()) {}
+    constexpr explicit(E == dynamic_extent) Span(const Span<U, E> &other) noexcept : data_(other.data()) {
+        if constexpr (E == dynamic_extent) detail::debug_assert(other.size() == Extent);
+    }
 
     template <class R>
         requires(detail::ContiguousRangeFor<R, T> && (is_const_v<T> || is_lvalue_reference_v<R>) )
-    constexpr explicit Span(R &&r) noexcept : data_(r.data()) {}
+    constexpr explicit Span(R &&r) noexcept : data_(r.data()) {
+        if constexpr (is_signed_v<remove_cvref_t<decltype(r.size())>>) {
+            detail::debug_assert(r.size() >= 0 && static_cast<usize>(r.size()) == Extent);
+        } else {
+            detail::debug_assert(static_cast<usize>(r.size()) == Extent);
+        }
+    }
 
     [[nodiscard]] constexpr T *data() const noexcept { return data_; }
 
@@ -167,11 +200,26 @@ public:
 
     [[nodiscard]] constexpr T *end() const noexcept { return data_ + Extent; }
 
-    [[nodiscard]] constexpr T &front() const noexcept { return data_[0]; }
+    [[nodiscard]] constexpr T &front() const noexcept
+        requires(Extent > 0)
+    {
+        return data_[0];
+    }
 
-    [[nodiscard]] constexpr T &back() const noexcept { return data_[Extent - 1]; }
+    [[nodiscard]] constexpr T &back() const noexcept
+        requires(Extent > 0)
+    {
+        return data_[Extent - 1];
+    }
 
-    [[nodiscard]] constexpr T &operator[](usize i) const noexcept { return data_[i]; }
+    [[nodiscard]] constexpr T &operator[](usize i) const noexcept {
+        if constexpr (Extent == 0) {
+            detail::debug_assert(false);
+        } else {
+            detail::debug_assert(i < Extent);
+        }
+        return data_[i];
+    }
 
     template <usize Count>
         requires(Count <= Extent)
@@ -179,7 +227,10 @@ public:
         return Span<T, Count>(data_, Count);
     }
 
-    [[nodiscard]] constexpr Span<T> first(usize count) const noexcept { return Span<T>(data_, count); }
+    [[nodiscard]] constexpr Span<T> first(usize count) const noexcept {
+        detail::debug_assert(count <= Extent);
+        return Span<T>(data_, count);
+    }
 
     template <usize Count>
         requires(Count <= Extent)
@@ -187,7 +238,10 @@ public:
         return Span<T, Count>(data_ + (Extent - Count), Count);
     }
 
-    [[nodiscard]] constexpr Span<T> last(usize count) const noexcept { return Span<T>(data_ + (Extent - count), count); }
+    [[nodiscard]] constexpr Span<T> last(usize count) const noexcept {
+        detail::debug_assert(count <= Extent);
+        return Span<T>(data_ + (Extent - count), count);
+    }
 
     template <usize Offset, usize Count = dynamic_extent>
         requires(Offset <= Extent && (Count == dynamic_extent || Count <= Extent - Offset))
@@ -200,7 +254,9 @@ public:
     }
 
     [[nodiscard]] constexpr Span<T> subspan(usize offset, usize count = dynamic_extent) const noexcept {
+        detail::debug_assert(offset <= Extent);
         const usize n = count == dynamic_extent ? Extent - offset : count;
+        detail::debug_assert(n <= Extent - offset);
         return Span<T>(data_ + offset, n);
     }
 

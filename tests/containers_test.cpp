@@ -731,6 +731,243 @@ TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
     }
 }
 
+struct SelfContainNode {
+    static inline int live = 0;
+
+    int id = 0;
+    base::SmallVec<base::Box<SelfContainNode>, 2> kids;
+
+    explicit SelfContainNode(int i) noexcept : id(i) { ++live; }
+
+    SelfContainNode(SelfContainNode &&o) noexcept : id(o.id), kids(base::move(o.kids)) { ++live; }
+
+    SelfContainNode &operator=(SelfContainNode &&o) noexcept {
+        if (this != &o) {
+            id = o.id;
+            kids = base::move(o.kids);
+        }
+        return *this;
+    }
+
+    ~SelfContainNode() noexcept { --live; }
+};
+
+struct NonRelocNode;
+
+struct NonRelocEdge {
+    base::Box<NonRelocNode> child;
+    int tag = 0;
+    int *self = nullptr;
+
+    NonRelocEdge(base::Box<NonRelocNode> c, int t) noexcept;
+    NonRelocEdge(NonRelocEdge &&o) noexcept;
+    NonRelocEdge &operator=(NonRelocEdge &&o) noexcept;
+    ~NonRelocEdge() noexcept;
+
+    [[nodiscard]] bool valid() const noexcept { return self == &tag; }
+};
+
+struct NonRelocNode {
+    base::SmallVec<NonRelocEdge, 2> edges;
+};
+
+NonRelocEdge::NonRelocEdge(base::Box<NonRelocNode> c, int t) noexcept : child(base::move(c)), tag(t), self(&tag) {}
+
+NonRelocEdge::NonRelocEdge(NonRelocEdge &&o) noexcept : child(base::move(o.child)), tag(o.tag), self(&tag) { o.tag = -1; }
+
+NonRelocEdge &NonRelocEdge::operator=(NonRelocEdge &&o) noexcept {
+    child = base::move(o.child);
+    tag = o.tag;
+    self = &tag;
+    o.tag = -1;
+    return *this;
+}
+
+NonRelocEdge::~NonRelocEdge() noexcept { EXPECT_EQ(self, &tag); }
+
+static_assert(!base::TriviallyRelocatable<NonRelocEdge>);
+
+TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
+    auto make_tree = [](int root_id, int root_kids, int child0_kids) {
+        SelfContainNode root(root_id);
+        for (int i = 0; i < root_kids; ++i) {
+            auto child = base::make_box<SelfContainNode>(root_id * 10 + i + 1);
+            if (i == 0) {
+                for (int j = 0; j < child0_kids; ++j) {
+                    child->kids.push_back(base::make_box<SelfContainNode>(100 + j));
+                }
+            }
+            root.kids.push_back(base::move(child));
+        }
+        return root;
+    };
+
+    // 1. Heap root <- Heap child (enclosing SelfContainNode move-assign).
+    SelfContainNode::live = 0;
+    {
+        SelfContainNode root = make_tree(1, 3, 3);
+        ASSERT_TRUE(root.kids.is_heap());
+        ASSERT_TRUE(root.kids[0]->kids.is_heap());
+        ASSERT_EQ(SelfContainNode::live, 7);
+
+        root = base::move(*root.kids[0]);
+        EXPECT_EQ(root.id, 11);
+        EXPECT_TRUE(root.kids.is_heap());
+        ASSERT_EQ(root.kids.size(), 3u);
+        EXPECT_EQ(root.kids[0]->id, 100);
+        EXPECT_EQ(root.kids[1]->id, 101);
+        EXPECT_EQ(root.kids[2]->id, 102);
+        EXPECT_EQ(SelfContainNode::live, 4);
+    }
+    EXPECT_EQ(SelfContainNode::live, 0);
+
+    // 2. Heap root <- Inline child (other lives inside root's heap buffer via Box<SelfContainNode>).
+    {
+        SelfContainNode root = make_tree(2, 3, 2);
+        ASSERT_TRUE(root.kids.is_heap());
+        ASSERT_FALSE(root.kids[0]->kids.is_heap());
+        ASSERT_EQ(SelfContainNode::live, 6);
+
+        root = base::move(*root.kids[0]);
+        EXPECT_EQ(root.id, 21);
+        EXPECT_FALSE(root.kids.is_heap());
+        ASSERT_EQ(root.kids.size(), 2u);
+        EXPECT_EQ(root.kids[0]->id, 100);
+        EXPECT_EQ(root.kids[1]->id, 101);
+        EXPECT_EQ(SelfContainNode::live, 3);
+    }
+    EXPECT_EQ(SelfContainNode::live, 0);
+
+    // 3. Inline root <- Heap child.
+    {
+        SelfContainNode root = make_tree(3, 2, 3);
+        ASSERT_FALSE(root.kids.is_heap());
+        ASSERT_TRUE(root.kids[0]->kids.is_heap());
+        ASSERT_EQ(SelfContainNode::live, 6);
+
+        root = base::move(*root.kids[0]);
+        EXPECT_EQ(root.id, 31);
+        EXPECT_TRUE(root.kids.is_heap());
+        ASSERT_EQ(root.kids.size(), 3u);
+        EXPECT_EQ(root.kids[0]->id, 100);
+        EXPECT_EQ(root.kids[2]->id, 102);
+        EXPECT_EQ(SelfContainNode::live, 4);
+    }
+    EXPECT_EQ(SelfContainNode::live, 0);
+
+    // 4. Inline root <- Inline child (destroying root's inline Box frees child!).
+    {
+        SelfContainNode root = make_tree(4, 2, 2);
+        ASSERT_FALSE(root.kids.is_heap());
+        ASSERT_FALSE(root.kids[0]->kids.is_heap());
+        ASSERT_EQ(SelfContainNode::live, 5);
+
+        root = base::move(*root.kids[0]);
+        EXPECT_EQ(root.id, 41);
+        EXPECT_FALSE(root.kids.is_heap());
+        ASSERT_EQ(root.kids.size(), 2u);
+        EXPECT_EQ(root.kids[0]->id, 100);
+        EXPECT_EQ(root.kids[1]->id, 101);
+        EXPECT_EQ(SelfContainNode::live, 3);
+    }
+    EXPECT_EQ(SelfContainNode::live, 0);
+
+    // 5. Heap root <- Empty inline child, and Inline root <- Empty inline child.
+    {
+        SelfContainNode root_h = make_tree(5, 3, 0);
+        ASSERT_TRUE(root_h.kids.is_heap());
+        root_h = base::move(*root_h.kids[0]);
+        EXPECT_EQ(root_h.id, 51);
+        EXPECT_FALSE(root_h.kids.is_heap());
+        EXPECT_TRUE(root_h.kids.empty());
+        EXPECT_EQ(SelfContainNode::live, 1);
+
+        SelfContainNode root_i = make_tree(6, 1, 0);
+        ASSERT_FALSE(root_i.kids.is_heap());
+        root_i = base::move(*root_i.kids[0]);
+        EXPECT_EQ(root_i.id, 61);
+        EXPECT_FALSE(root_i.kids.is_heap());
+        EXPECT_TRUE(root_i.kids.empty());
+        EXPECT_EQ(SelfContainNode::live, 2);
+    }
+    EXPECT_EQ(SelfContainNode::live, 0);
+
+    // 6. Non-trivially-relocatable element type (uses move+dtor relocation path) for heap<-inline and inline<-inline.
+    // Heap <- Inline with non-trivially-relocatable edges.
+    {
+        NonRelocNode root;
+        for (int i = 0; i < 3; ++i) {
+            auto c = base::make_box<NonRelocNode>();
+            if (i == 0) {
+                c->edges.emplace_back(base::make_box<NonRelocNode>(), 77);
+            }
+            root.edges.emplace_back(base::move(c), i);
+        }
+        ASSERT_TRUE(root.edges.is_heap());
+        ASSERT_FALSE(root.edges[0].child->edges.is_heap());
+        root.edges = base::move(root.edges[0].child->edges);
+        EXPECT_FALSE(root.edges.is_heap());
+        ASSERT_EQ(root.edges.size(), 1u);
+        EXPECT_EQ(root.edges[0].tag, 77);
+        EXPECT_TRUE(root.edges[0].valid());
+    }
+
+    // Inline <- Inline with non-trivially-relocatable edges.
+    {
+        NonRelocNode root;
+        auto c = base::make_box<NonRelocNode>();
+        c->edges.emplace_back(base::make_box<NonRelocNode>(), 88);
+        c->edges.emplace_back(base::make_box<NonRelocNode>(), 99);
+        root.edges.emplace_back(base::move(c), 1);
+        ASSERT_FALSE(root.edges.is_heap());
+        ASSERT_FALSE(root.edges[0].child->edges.is_heap());
+        root.edges = base::move(root.edges[0].child->edges);
+        EXPECT_FALSE(root.edges.is_heap());
+        ASSERT_EQ(root.edges.size(), 2u);
+        EXPECT_EQ(root.edges[0].tag, 88);
+        EXPECT_EQ(root.edges[1].tag, 99);
+        EXPECT_TRUE(root.edges[0].valid());
+        EXPECT_TRUE(root.edges[1].valid());
+    }
+}
+
+TEST(ContainersSwapTest, QualifiedAndAdlSwapUseSpecializedOverloads) {
+    // Vec: qualified base::swap exchanges backing pointers with 0 element moves.
+    base::Vec<int> v1 = base::Vec<int>::of(1, 2, 3);
+    base::Vec<int> v2 = base::Vec<int>::of(4, 5);
+    const int *p1 = v1.data();
+    const int *p2 = v2.data();
+    base::swap(v1, v2);
+    EXPECT_EQ(v1.data(), p2);
+    EXPECT_EQ(v2.data(), p1);
+
+    // String: qualified base::swap exchanges heap pointers directly.
+    base::String s1("long-heap-string-alpha-exceeding-23-bytes");
+    base::String s2("long-heap-string-beta-exceeding-23-bytes");
+    const char *sp1 = s1.data();
+    const char *sp2 = s2.data();
+    base::swap(s1, s2);
+    EXPECT_EQ(s1.data(), sp2);
+    EXPECT_EQ(s2.data(), sp1);
+
+    // SmallVec: qualified base::swap on heap buffers exchanges pointers with 0 element moves.
+    RelocSentinel::reset();
+    {
+        base::SmallVec<RelocSentinel, 2> sv1;
+        base::SmallVec<RelocSentinel, 2> sv2;
+        for (int i = 0; i < 4; ++i) sv1.emplace_back(i);
+        for (int i = 10; i < 15; ++i) sv2.emplace_back(i);
+        ASSERT_TRUE(sv1.is_heap());
+        ASSERT_TRUE(sv2.is_heap());
+        const RelocSentinel *svp1 = sv1.data();
+        const RelocSentinel *svp2 = sv2.data();
+        base::swap(sv1, sv2);
+        EXPECT_EQ(sv1.data(), svp2);
+        EXPECT_EQ(sv2.data(), svp1);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+    }
+}
+
 #if defined(__cpp_exceptions)
 
 struct ThrowErr {};
@@ -1014,6 +1251,18 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         ASSERT_EQ(sv.size(), 3u);
         ThrowMove::move_countdown = 1;
         EXPECT_THROW(sv.shrink_to_fit(), ThrowErr);
+        EXPECT_TRUE(sv.is_heap());
+        EXPECT_EQ(sv.size(), 3u);
+        for (const auto &item : sv) EXPECT_TRUE(item.valid());
+
+        // Throw on heap <- inline move-assign restores heap storage without leak or UAF.
+        ThrowMove::move_countdown = -1;
+        base::SmallVec<ThrowMove, 3> inline_src;
+        inline_src.emplace_back(100);
+        inline_src.emplace_back(200);
+        ASSERT_FALSE(inline_src.is_heap());
+        ThrowMove::move_countdown = 1;
+        EXPECT_THROW(sv = base::move(inline_src), ThrowErr);
         EXPECT_TRUE(sv.is_heap());
         EXPECT_EQ(sv.size(), 3u);
         for (const auto &item : sv) EXPECT_TRUE(item.valid());

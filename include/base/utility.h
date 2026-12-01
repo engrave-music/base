@@ -6,6 +6,12 @@ namespace base::detail {
 
 struct PlacementTag {};
 
+inline constexpr void debug_assert([[maybe_unused]] bool cond) noexcept {
+#ifndef NDEBUG
+    if (!cond) __builtin_trap();
+#endif
+}
+
 } // namespace base::detail
 
 // Tagged placement new/delete (standard user-defined placement allocation

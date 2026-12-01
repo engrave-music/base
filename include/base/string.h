@@ -143,32 +143,32 @@ struct String {
     [[nodiscard]] StrView view() const noexcept { return StrView(data(), size()); }
 
     [[nodiscard]] char &operator[](usize i) noexcept {
-        debug_assert(i < size());
+        detail::debug_assert(i < size());
         return data()[i];
     }
 
     [[nodiscard]] const char &operator[](usize i) const noexcept {
-        debug_assert(i < size());
+        detail::debug_assert(i < size());
         return data()[i];
     }
 
     [[nodiscard]] char &front() noexcept {
-        debug_assert(!empty());
+        detail::debug_assert(!empty());
         return data()[0];
     }
 
     [[nodiscard]] const char &front() const noexcept {
-        debug_assert(!empty());
+        detail::debug_assert(!empty());
         return data()[0];
     }
 
     [[nodiscard]] char &back() noexcept {
-        debug_assert(!empty());
+        detail::debug_assert(!empty());
         return data()[size() - 1];
     }
 
     [[nodiscard]] const char &back() const noexcept {
-        debug_assert(!empty());
+        detail::debug_assert(!empty());
         return data()[size() - 1];
     }
 
@@ -234,7 +234,7 @@ struct String {
 
     void pop_back() noexcept {
         const usize cur_len = size();
-        debug_assert(cur_len > 0);
+        detail::debug_assert(cur_len > 0);
         set_len(cur_len - 1);
     }
 
@@ -344,8 +344,6 @@ struct String {
         base::mem_copy(&rep_, &other.rep_, sizeof(Rep));
         base::mem_copy(&other.rep_, &tmp, sizeof(Rep));
     }
-
-    friend void swap(String &a, String &b) noexcept { a.swap(b); }
 
     friend String operator+(const String &a, const String &b) { return concat(a.view(), b.view()); }
 
@@ -459,12 +457,6 @@ private:
         Long lng;
         Short shrt;
     };
-
-    static void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-        if (!cond) __builtin_trap();
-#endif
-    }
 
     static bool aliases_range(const void *p, const char *lo_ptr, const char *hi_ptr) noexcept {
         if (!p || lo_ptr == hi_ptr) return false;
@@ -580,6 +572,8 @@ private:
 
     Rep rep_;
 };
+
+inline void swap(String &lhs, String &rhs) noexcept { lhs.swap(rhs); }
 
 static_assert(sizeof(String) == 24, "base::String must be exactly 24 bytes on 64-bit platforms");
 

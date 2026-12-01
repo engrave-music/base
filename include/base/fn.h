@@ -210,7 +210,10 @@ struct FnRefBase {
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return invoke_ != nullptr; }
 
-    constexpr R operator()(Args... args) const noexcept(IsNoexcept) { return invoke_(storage_, base::forward<Args>(args)...); }
+    constexpr R operator()(Args... args) const noexcept(IsNoexcept) {
+        base::detail::debug_assert(invoke_ != nullptr);
+        return invoke_(storage_, base::forward<Args>(args)...);
+    }
 };
 
 } // namespace detail

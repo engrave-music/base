@@ -43,7 +43,7 @@ private:
 };
 
 template <class M>
-struct LockGuard {
+struct [[nodiscard]] LockGuard {
     explicit LockGuard(M &m) noexcept : mutex_(m) { mutex_.lock(); }
 
     LockGuard(M &m, AdoptLockT) noexcept : mutex_(m) {}
@@ -66,7 +66,7 @@ template <class M>
 LockGuard(M &, AdoptLockT) -> LockGuard<M>;
 
 template <class M>
-struct UniqueLock {
+struct [[nodiscard]] UniqueLock {
     constexpr UniqueLock() noexcept = default;
 
     explicit UniqueLock(M &m) noexcept : mutex_(base::addressof(m)), owns_(true) { mutex_->lock(); }
@@ -119,7 +119,7 @@ struct UniqueLock {
         }
     }
 
-    M *release() noexcept {
+    [[nodiscard]] M *release() noexcept {
         owns_ = false;
         return base::exchange(mutex_, nullptr);
     }
@@ -165,15 +165,17 @@ struct CondVar {
 
     template <class Pred>
     void wait(UniqueLock<Mutex> &lock, Pred pred) {
+        detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
         while (!pred()) {
             wait(lock);
         }
     }
 
-    bool wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept;
+    [[nodiscard]] bool wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept;
 
     template <class Pred>
-    bool wait_for(UniqueLock<Mutex> &lock, Duration timeout, Pred pred) {
+    [[nodiscard]] bool wait_for(UniqueLock<Mutex> &lock, Duration timeout, Pred pred) {
+        detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
         if (timeout.as_ns() <= 0) {
             return pred();
         }
@@ -184,10 +186,11 @@ struct CondVar {
         return wait_until(lock, deadline, base::move(pred));
     }
 
-    bool wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept;
+    [[nodiscard]] bool wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept;
 
     template <class Pred>
-    bool wait_until(UniqueLock<Mutex> &lock, TimePoint deadline, Pred pred) {
+    [[nodiscard]] bool wait_until(UniqueLock<Mutex> &lock, TimePoint deadline, Pred pred) {
+        detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
         while (!pred()) {
             if (!wait_until(lock, deadline)) {
                 return pred();

@@ -356,6 +356,24 @@ static_assert(base::NothrowMovable<base::UniqueFn<void()>>);
 static_assert(!base::is_constructible_v<base::UniqueFn<void()>, base::FnRef<void()>>);
 static_assert(!base::is_constructible_v<base::UniqueFn<void()>, std::reference_wrapper<base::UniqueFn<void()>>>);
 
+template <class T>
+concept CanReallocArray = requires(T *p, base::usize n) { base::realloc_array<T>(p, n, n); };
+
+template <class T>
+concept CanAllocArray = requires(base::usize n) {
+    { base::alloc_array<T>(n) } -> base::SameAs<T *>;
+};
+
+static_assert(CanReallocArray<int>);
+static_assert(CanReallocArray<OptInReloc>);
+static_assert(CanReallocArray<OverAligned64>);
+static_assert(CanReallocArray<base::Box<int>>);
+static_assert(!CanReallocArray<SelfRef>);
+static_assert(!CanReallocArray<NonMovable>);
+static_assert(!CanReallocArray<AggWithNonReloc>);
+static_assert(CanAllocArray<SelfRef>);
+static_assert(CanAllocArray<NonMovable>);
+
 TEST(AllocTest, ZeroAndNullBehavior) {
     EXPECT_EQ(base::alloc_bytes(0), nullptr);
     EXPECT_EQ(base::alloc_bytes(0, 64), nullptr);

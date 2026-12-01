@@ -86,7 +86,7 @@ struct ExpectedTransformErrTag {};
 } // namespace detail
 
 template <class T, class E>
-class Expected {
+class [[nodiscard]] Expected {
     static_assert(!is_reference_v<T>, "base::Expected value type cannot be a reference");
     static_assert(!SameAs<remove_cv_t<T>, InPlaceT>, "base::Expected value type cannot be InPlaceT");
     static_assert(!SameAs<remove_cv_t<T>, UnexpectT>, "base::Expected value type cannot be UnexpectT");
@@ -295,17 +295,35 @@ public:
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_val_; }
 
-    [[nodiscard]] constexpr T *operator->() noexcept { return base::addressof(storage_.val_); }
+    [[nodiscard]] constexpr T *operator->() noexcept {
+        detail::debug_assert(has_val_);
+        return base::addressof(storage_.val_);
+    }
 
-    [[nodiscard]] constexpr const T *operator->() const noexcept { return base::addressof(storage_.val_); }
+    [[nodiscard]] constexpr const T *operator->() const noexcept {
+        detail::debug_assert(has_val_);
+        return base::addressof(storage_.val_);
+    }
 
-    [[nodiscard]] constexpr T &operator*() & noexcept { return storage_.val_; }
+    [[nodiscard]] constexpr T &operator*() & noexcept {
+        detail::debug_assert(has_val_);
+        return storage_.val_;
+    }
 
-    [[nodiscard]] constexpr const T &operator*() const & noexcept { return storage_.val_; }
+    [[nodiscard]] constexpr const T &operator*() const & noexcept {
+        detail::debug_assert(has_val_);
+        return storage_.val_;
+    }
 
-    [[nodiscard]] constexpr T &&operator*() && noexcept { return base::move(storage_.val_); }
+    [[nodiscard]] constexpr T &&operator*() && noexcept {
+        detail::debug_assert(has_val_);
+        return base::move(storage_.val_);
+    }
 
-    [[nodiscard]] constexpr const T &&operator*() const && noexcept { return base::move(storage_.val_); }
+    [[nodiscard]] constexpr const T &&operator*() const && noexcept {
+        detail::debug_assert(has_val_);
+        return base::move(storage_.val_);
+    }
 
     [[nodiscard]] constexpr T &value() & noexcept {
         if (!has_val_) __builtin_trap();
@@ -374,7 +392,7 @@ public:
     // Monadic operations.
 
     template <class F>
-    constexpr auto and_then(F &&f) & {
+    [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, T &>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected::and_then callback must return Expected<U, E>");
@@ -382,7 +400,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const & {
+    [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const T &>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected::and_then callback must return Expected<U, E>");
@@ -390,7 +408,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) && {
+    [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, T &&>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected::and_then callback must return Expected<U, E>");
@@ -398,7 +416,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const && {
+    [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const T &&>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected::and_then callback must return Expected<U, E>");
@@ -406,7 +424,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) & {
+    [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, T &>>;
         if (!has_val_) return Expected<U, E>(unexpect, storage_.err_);
         if constexpr (is_void_v<U>) {
@@ -418,7 +436,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const & {
+    [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const T &>>;
         if (!has_val_) return Expected<U, E>(unexpect, storage_.err_);
         if constexpr (is_void_v<U>) {
@@ -430,7 +448,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) && {
+    [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, T &&>>;
         if (!has_val_) return Expected<U, E>(unexpect, base::move(storage_.err_));
         if constexpr (is_void_v<U>) {
@@ -442,7 +460,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const && {
+    [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const T &&>>;
         if (!has_val_) return Expected<U, E>(unexpect, base::move(storage_.err_));
         if constexpr (is_void_v<U>) {
@@ -454,7 +472,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) & {
+    [[nodiscard]] constexpr auto or_else(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, E &>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
                       "Expected::or_else callback must return Expected<T, G>");
@@ -462,7 +480,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) const & {
+    [[nodiscard]] constexpr auto or_else(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const E &>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
                       "Expected::or_else callback must return Expected<T, G>");
@@ -470,7 +488,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) && {
+    [[nodiscard]] constexpr auto or_else(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, E &&>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
                       "Expected::or_else callback must return Expected<T, G>");
@@ -478,7 +496,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) const && {
+    [[nodiscard]] constexpr auto or_else(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const E &&>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
                       "Expected::or_else callback must return Expected<T, G>");
@@ -486,28 +504,28 @@ public:
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) & {
+    [[nodiscard]] constexpr auto transform_error(F &&f) & {
         using G = remove_cv_t<invoke_result_t<F, E &>>;
         if (has_val_) return Expected<T, G>(in_place, storage_.val_);
         return Expected<T, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) const & {
+    [[nodiscard]] constexpr auto transform_error(F &&f) const & {
         using G = remove_cv_t<invoke_result_t<F, const E &>>;
         if (has_val_) return Expected<T, G>(in_place, storage_.val_);
         return Expected<T, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) && {
+    [[nodiscard]] constexpr auto transform_error(F &&f) && {
         using G = remove_cv_t<invoke_result_t<F, E &&>>;
         if (has_val_) return Expected<T, G>(in_place, base::move(storage_.val_));
         return Expected<T, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), base::move(storage_.err_));
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) const && {
+    [[nodiscard]] constexpr auto transform_error(F &&f) const && {
         using G = remove_cv_t<invoke_result_t<F, const E &&>>;
         if (has_val_) return Expected<T, G>(in_place, base::move(storage_.val_));
         return Expected<T, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), base::move(storage_.err_));
@@ -636,7 +654,7 @@ private:
 };
 
 template <class E>
-class Expected<void, E> {
+class [[nodiscard]] Expected<void, E> {
     static_assert(!is_reference_v<E> && !is_void_v<E>, "base::Expected error type must be a non-void object type");
 
     template <class T2, class E2>
@@ -796,7 +814,7 @@ public:
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_val_; }
 
-    constexpr void operator*() const noexcept {}
+    constexpr void operator*() const noexcept { detail::debug_assert(has_val_); }
 
     constexpr void value() const noexcept {
         if (!has_val_) __builtin_trap();
@@ -837,7 +855,7 @@ public:
     // Monadic operations.
 
     template <class F>
-    constexpr auto and_then(F &&f) & {
+    [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected<void, E>::and_then callback must return Expected<U, E>");
@@ -845,7 +863,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const & {
+    [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected<void, E>::and_then callback must return Expected<U, E>");
@@ -853,7 +871,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) && {
+    [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected<void, E>::and_then callback must return Expected<U, E>");
@@ -861,7 +879,7 @@ public:
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const && {
+    [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F>>;
         static_assert(detail::is_expected_v<Result> && SameAs<typename Result::error_type, E>,
                       "Expected<void, E>::and_then callback must return Expected<U, E>");
@@ -869,7 +887,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) & {
+    [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F>>;
         if (!has_val_) return Expected<U, E>(unexpect, storage_.err_);
         if constexpr (is_void_v<U>) {
@@ -881,7 +899,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const & {
+    [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F>>;
         if (!has_val_) return Expected<U, E>(unexpect, storage_.err_);
         if constexpr (is_void_v<U>) {
@@ -893,7 +911,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) && {
+    [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F>>;
         if (!has_val_) return Expected<U, E>(unexpect, base::move(storage_.err_));
         if constexpr (is_void_v<U>) {
@@ -905,7 +923,7 @@ public:
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const && {
+    [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F>>;
         if (!has_val_) return Expected<U, E>(unexpect, base::move(storage_.err_));
         if constexpr (is_void_v<U>) {
@@ -917,7 +935,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) & {
+    [[nodiscard]] constexpr auto or_else(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, E &>>;
         static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
                       "Expected<void, E>::or_else callback must return Expected<void, G>");
@@ -925,7 +943,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) const & {
+    [[nodiscard]] constexpr auto or_else(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const E &>>;
         static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
                       "Expected<void, E>::or_else callback must return Expected<void, G>");
@@ -933,7 +951,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) && {
+    [[nodiscard]] constexpr auto or_else(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, E &&>>;
         static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
                       "Expected<void, E>::or_else callback must return Expected<void, G>");
@@ -941,7 +959,7 @@ public:
     }
 
     template <class F>
-    constexpr auto or_else(F &&f) const && {
+    [[nodiscard]] constexpr auto or_else(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const E &&>>;
         static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
                       "Expected<void, E>::or_else callback must return Expected<void, G>");
@@ -949,28 +967,28 @@ public:
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) & {
+    [[nodiscard]] constexpr auto transform_error(F &&f) & {
         using G = remove_cv_t<invoke_result_t<F, E &>>;
         if (has_val_) return Expected<void, G>{};
         return Expected<void, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) const & {
+    [[nodiscard]] constexpr auto transform_error(F &&f) const & {
         using G = remove_cv_t<invoke_result_t<F, const E &>>;
         if (has_val_) return Expected<void, G>{};
         return Expected<void, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) && {
+    [[nodiscard]] constexpr auto transform_error(F &&f) && {
         using G = remove_cv_t<invoke_result_t<F, E &&>>;
         if (has_val_) return Expected<void, G>{};
         return Expected<void, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), base::move(storage_.err_));
     }
 
     template <class F>
-    constexpr auto transform_error(F &&f) const && {
+    [[nodiscard]] constexpr auto transform_error(F &&f) const && {
         using G = remove_cv_t<invoke_result_t<F, const E &&>>;
         if (has_val_) return Expected<void, G>{};
         return Expected<void, G>(detail::ExpectedTransformErrTag{}, base::forward<F>(f), base::move(storage_.err_));

@@ -149,15 +149,7 @@ struct Thread {
     constexpr Thread() noexcept = default;
 
     template <class Fn>
-        requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>>)
-    explicit Thread(Fn &&fn) {
-        if (!try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
-            base::oom_abort();
-        }
-    }
-
-    template <class Fn>
-        requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>> && Invocable<decay_t<Fn>, StopToken>)
+        requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>, StopToken>)
     explicit Thread(Fn &&fn) {
         if (!try_start<decay_t<Fn>, true>(base::forward<Fn>(fn))) {
             base::oom_abort();
@@ -165,20 +157,28 @@ struct Thread {
     }
 
     template <class Fn>
-        requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>>)
+        requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>, StopToken> && Invocable<decay_t<Fn>>)
+    explicit Thread(Fn &&fn) {
+        if (!try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
+            base::oom_abort();
+        }
+    }
+
+    template <class Fn>
+        requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>, StopToken>)
     [[nodiscard]] static Optional<Thread> try_spawn(Fn &&fn) {
         Optional<Thread> opt(in_place);
-        if (!opt->try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
+        if (!opt->try_start<decay_t<Fn>, true>(base::forward<Fn>(fn))) {
             return nullopt;
         }
         return opt;
     }
 
     template <class Fn>
-        requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>> && Invocable<decay_t<Fn>, StopToken>)
+        requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>, StopToken> && Invocable<decay_t<Fn>>)
     [[nodiscard]] static Optional<Thread> try_spawn(Fn &&fn) {
         Optional<Thread> opt(in_place);
-        if (!opt->try_start<decay_t<Fn>, true>(base::forward<Fn>(fn))) {
+        if (!opt->try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
             return nullopt;
         }
         return opt;

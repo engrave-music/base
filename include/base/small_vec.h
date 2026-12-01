@@ -65,7 +65,7 @@ struct SmallVec {
         requires(is_copy_constructible_v<T>)
     {
         activate_inline_storage();
-        debug_assert(first <= last);
+        detail::debug_assert(first <= last);
         const usize n = static_cast<usize>(last - first);
         if (n == 0) return;
         if (n > N) reserve_exact(n);
@@ -130,28 +130,69 @@ struct SmallVec {
     }
 
     SmallVec &operator=(SmallVec &&other) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        if (this == &other) return *this;
-        if (size_ > 0) {
-            base::destroy_n(data(), size_);
-            size_ = 0;
-        }
-        if (is_heap()) {
-            base::free_bytes(storage_.heap_ptr, cap_ * sizeof(T), alignof(T));
-            cap_ = N;
-            activate_inline_storage();
-        }
+        if (this == base::addressof(other)) return *this;
         if (other.is_heap()) {
-            storage_.heap_ptr = other.storage_.heap_ptr;
-            size_ = other.size_;
-            cap_ = other.cap_;
+            // Detach incoming heap storage before destroying old storage: other may live inside *this.
+            T *new_ptr = other.storage_.heap_ptr;
+            const usize new_size = other.size_;
+            const usize new_cap = other.cap_;
             other.size_ = 0;
             other.cap_ = N;
             other.activate_inline_storage();
-        } else if (other.size_ > 0) {
-            relocate_from_live(other.inline_data(), other.size_, inline_data_raw());
-            size_ = other.size_;
-            other.size_ = 0;
+            if (size_ > 0) {
+                base::destroy_n(data(), size_);
+                size_ = 0;
+            }
+            if (is_heap()) {
+                base::free_bytes(storage_.heap_ptr, cap_ * sizeof(T), alignof(T));
+            }
+            storage_.heap_ptr = new_ptr;
+            size_ = new_size;
+            cap_ = new_cap;
+            return *this;
         }
+        if (is_heap()) {
+            // *this is heap and other is inline; other may live inside *this's heap buffer.
+            // Relocate other into our unused inline storage before destroying the old heap buffer.
+            T *old_ptr = storage_.heap_ptr;
+            const usize old_size = size_;
+            const usize old_cap = cap_;
+            const usize new_size = other.size_;
+            auto restore_heap = base::make_defer([this, old_ptr]() noexcept { storage_.heap_ptr = old_ptr; });
+            activate_inline_storage();
+            if (new_size > 0) {
+                relocate_from_live(other.inline_data(), new_size, inline_data_raw());
+                other.size_ = 0;
+            }
+            restore_heap.dismiss();
+            size_ = new_size;
+            cap_ = N;
+            if (old_size > 0) {
+                base::destroy_n(old_ptr, old_size);
+            }
+            base::free_bytes(old_ptr, old_cap * sizeof(T), alignof(T));
+            return *this;
+        }
+        if (size_ == 0) {
+            if (other.size_ > 0) {
+                relocate_from_live(other.inline_data(), other.size_, inline_data_raw());
+                size_ = other.size_;
+                other.size_ = 0;
+            }
+            return *this;
+        }
+        if (other.size_ == 0) {
+            base::destroy_n(inline_data(), size_);
+            size_ = 0;
+            return *this;
+        }
+        // Both inline and non-empty: destroying *this's elements may destroy other via owned storage.
+        SmallVec tmp(base::move(other));
+        base::destroy_n(inline_data(), size_);
+        size_ = 0;
+        relocate_from_live(tmp.inline_data(), tmp.size_, inline_data_raw());
+        size_ = tmp.size_;
+        tmp.size_ = 0;
         return *this;
     }
 
@@ -224,12 +265,12 @@ struct SmallVec {
     [[nodiscard]] Span<const T> as_span() const noexcept { return Span<const T>(data(), size_); }
 
     [[nodiscard]] T &operator[](usize i) noexcept {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         return data()[i];
     }
 
     [[nodiscard]] const T &operator[](usize i) const noexcept {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         return data()[i];
     }
 
@@ -238,22 +279,22 @@ struct SmallVec {
     [[nodiscard]] const T *get(usize i) const noexcept { return i < size_ ? data() + i : nullptr; }
 
     [[nodiscard]] T &front() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data()[0];
     }
 
     [[nodiscard]] const T &front() const noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data()[0];
     }
 
     [[nodiscard]] T &back() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data()[size_ - 1];
     }
 
     [[nodiscard]] const T &back() const noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data()[size_ - 1];
     }
 
@@ -398,13 +439,13 @@ struct SmallVec {
     }
 
     void pop_back() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         --size_;
         base::destroy_at(data() + size_);
     }
 
     void swap_remove(usize i) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         T *ptr = data();
         const usize last = size_ - 1;
         base::destroy_at(ptr + i);
@@ -492,7 +533,7 @@ struct SmallVec {
     void assign(const T *first, const T *last)
         requires(is_copy_constructible_v<T>)
     {
-        debug_assert(first <= last);
+        detail::debug_assert(first <= last);
         assign(Span<const T>(first, static_cast<usize>(last - first)));
     }
 
@@ -537,7 +578,7 @@ struct SmallVec {
 
     T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
         T *ptr = data();
-        debug_assert(pos >= ptr && pos < ptr + size_);
+        detail::debug_assert(pos >= ptr && pos < ptr + size_);
         const usize idx = static_cast<usize>(pos - ptr);
         base::destroy_at(ptr + idx);
         const usize tail = size_ - idx - 1;
@@ -550,7 +591,7 @@ struct SmallVec {
 
     T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
         T *ptr = data();
-        debug_assert(first >= ptr && first <= last && last <= ptr + size_);
+        detail::debug_assert(first >= ptr && first <= last && last <= ptr + size_);
         const usize idx = static_cast<usize>(first - ptr);
         const usize count = static_cast<usize>(last - first);
         if (count == 0) return ptr + idx;
@@ -600,8 +641,6 @@ struct SmallVec {
         }
     }
 
-    friend void swap(SmallVec &a, SmallVec &b) noexcept(noexcept(a.swap(b))) { a.swap(b); }
-
     friend bool operator==(const SmallVec &lhs, const SmallVec &rhs) {
         if (lhs.size_ != rhs.size_) return false;
         const T *a = lhs.data();
@@ -632,12 +671,6 @@ struct SmallVec {
     friend bool operator>=(const SmallVec &lhs, const SmallVec &rhs) { return !(lhs < rhs); }
 
 private:
-    static void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-        if (!cond) __builtin_trap();
-#endif
-    }
-
     static void default_construct_range(T *dst, usize n) {
         if constexpr (is_trivially_default_constructible_v<T>) {
             base::mem_set(dst, 0, n * sizeof(T));
@@ -824,7 +857,7 @@ private:
     template <class U>
     T *insert_impl(const T *pos, U &&val) {
         T *cur = data();
-        debug_assert(pos >= cur && pos <= cur + size_);
+        detail::debug_assert(pos >= cur && pos <= cur + size_);
         const usize idx = static_cast<usize>(pos - cur);
         constexpr bool kNothrowReloc = TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>;
         constexpr bool kCanStageInPlace = kNothrowReloc && (is_nothrow_constructible_v<T, U &&> || is_nothrow_move_constructible_v<T>);
@@ -914,6 +947,11 @@ private:
     usize cap_ = N;
     Storage storage_;
 };
+
+template <class T, usize N>
+inline void swap(SmallVec<T, N> &lhs, SmallVec<T, N> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
+    lhs.swap(rhs);
+}
 
 template <class T, usize N>
 struct IsTriviallyRelocatable<SmallVec<T, N>> : bool_constant<is_trivially_relocatable_v<T>> {};

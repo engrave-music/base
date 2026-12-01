@@ -171,17 +171,35 @@ public:
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return engaged_; }
 
-    [[nodiscard]] constexpr T *operator->() noexcept { return base::addressof(storage_.value_); }
+    [[nodiscard]] constexpr T *operator->() noexcept {
+        detail::debug_assert(engaged_);
+        return base::addressof(storage_.value_);
+    }
 
-    [[nodiscard]] constexpr const T *operator->() const noexcept { return base::addressof(storage_.value_); }
+    [[nodiscard]] constexpr const T *operator->() const noexcept {
+        detail::debug_assert(engaged_);
+        return base::addressof(storage_.value_);
+    }
 
-    [[nodiscard]] constexpr T &operator*() & noexcept { return storage_.value_; }
+    [[nodiscard]] constexpr T &operator*() & noexcept {
+        detail::debug_assert(engaged_);
+        return storage_.value_;
+    }
 
-    [[nodiscard]] constexpr const T &operator*() const & noexcept { return storage_.value_; }
+    [[nodiscard]] constexpr const T &operator*() const & noexcept {
+        detail::debug_assert(engaged_);
+        return storage_.value_;
+    }
 
-    [[nodiscard]] constexpr T &&operator*() && noexcept { return base::move(storage_.value_); }
+    [[nodiscard]] constexpr T &&operator*() && noexcept {
+        detail::debug_assert(engaged_);
+        return base::move(storage_.value_);
+    }
 
-    [[nodiscard]] constexpr const T &&operator*() const && noexcept { return base::move(storage_.value_); }
+    [[nodiscard]] constexpr const T &&operator*() const && noexcept {
+        detail::debug_assert(engaged_);
+        return base::move(storage_.value_);
+    }
 
     [[nodiscard]] constexpr T &value() & noexcept {
         if (!engaged_) __builtin_trap();
@@ -248,56 +266,56 @@ public:
     // Monadic operations.
 
     template <class F>
-    constexpr auto and_then(F &&f) & {
+    [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, T &>>;
         static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
         return engaged_ ? base::invoke(base::forward<F>(f), storage_.value_) : Result{};
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const & {
+    [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const T &>>;
         static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
         return engaged_ ? base::invoke(base::forward<F>(f), storage_.value_) : Result{};
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) && {
+    [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, T &&>>;
         static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
         return engaged_ ? base::invoke(base::forward<F>(f), base::move(storage_.value_)) : Result{};
     }
 
     template <class F>
-    constexpr auto and_then(F &&f) const && {
+    [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const T &&>>;
         static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
         return engaged_ ? base::invoke(base::forward<F>(f), base::move(storage_.value_)) : Result{};
     }
 
     template <class F>
-    constexpr auto transform(F &&f) & {
+    [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, T &>>;
         if (!engaged_) return Optional<U>{};
         return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), storage_.value_);
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const & {
+    [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const T &>>;
         if (!engaged_) return Optional<U>{};
         return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), storage_.value_);
     }
 
     template <class F>
-    constexpr auto transform(F &&f) && {
+    [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, T &&>>;
         if (!engaged_) return Optional<U>{};
         return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(storage_.value_));
     }
 
     template <class F>
-    constexpr auto transform(F &&f) const && {
+    [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const T &&>>;
         if (!engaged_) return Optional<U>{};
         return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(storage_.value_));
@@ -305,7 +323,7 @@ public:
 
     template <class F>
         requires(is_copy_constructible_v<T> && Invocable<F>)
-    constexpr Optional or_else(F &&f) const & {
+    [[nodiscard]] constexpr Optional or_else(F &&f) const & {
         static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
                       "Optional::or_else callback must return the same Optional type");
         return engaged_ ? *this : base::invoke(base::forward<F>(f));
@@ -313,7 +331,7 @@ public:
 
     template <class F>
         requires(is_move_constructible_v<T> && Invocable<F>)
-    constexpr Optional or_else(F &&f) && {
+    [[nodiscard]] constexpr Optional or_else(F &&f) && {
         static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
                       "Optional::or_else callback must return the same Optional type");
         return engaged_ ? base::move(*this) : base::invoke(base::forward<F>(f));

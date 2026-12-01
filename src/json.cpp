@@ -5,12 +5,57 @@
 #include <limits>
 #include <system_error>
 
+#include "base/algo.h"
+#include "base/alloc.h"
+
 namespace base {
 
 namespace {
 
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "base::json SWAR requires little-endian byte order");
+
 constexpr StrView kUtf8Replacement = "\xEF\xBF\xBD";
 constexpr char kLowerHex[] = "0123456789abcdef";
+
+constexpr char kDigits100[201] = "00010203040506070809"
+                                 "10111213141516171819"
+                                 "20212223242526272829"
+                                 "30313233343536373839"
+                                 "40414243444546474849"
+                                 "50515253545556575859"
+                                 "60616263646566676869"
+                                 "70717273747576777879"
+                                 "80818283848586878889"
+                                 "90919293949596979899";
+
+constexpr u64 kRepeat01 = 0x0101010101010101ULL;
+constexpr u64 kRepeat20 = 0x2020202020202020ULL;
+constexpr u64 kRepeat80 = 0x8080808080808080ULL;
+constexpr u64 kRepeatQuote = 0x2222222222222222ULL;
+constexpr u64 kRepeatBackslash = 0x5C5C5C5C5C5C5C5CULL;
+constexpr u64 kRepeatSlash = 0x2F2F2F2F2F2F2F2FULL;
+constexpr u64 kRepeatDel = 0x7F7F7F7F7F7F7F7FULL;
+constexpr u64 kRepeatSpace = 0x2020202020202020ULL;
+
+inline u64 load_u64_unaligned(const char *p) noexcept {
+    u64 w = 0;
+    __builtin_memcpy(&w, p, 8);
+    return w;
+}
+
+constexpr u64 swar_has_zero(u64 x) noexcept { return (x - kRepeat01) & ~x & kRepeat80; }
+
+constexpr u64 swar_has_byte(u64 w, u64 broadcast) noexcept { return swar_has_zero(w ^ broadcast); }
+
+// Non-zero iff any byte in w is >= 0x80, < 0x20, '"', or '\\'.
+// On little-endian, (__builtin_ctzll(mask) >> 3) is the exact index of the first such byte.
+constexpr u64 swar_string_stop(u64 w) noexcept {
+    const u64 high = w & kRepeat80;
+    const u64 ctrl = (w - kRepeat20) & ~w & kRepeat80;
+    const u64 quote = swar_has_byte(w, kRepeatQuote);
+    const u64 bslash = swar_has_byte(w, kRepeatBackslash);
+    return high | ctrl | quote | bslash;
+}
 
 // Returns the byte length of a valid UTF-8 sequence starting at i, or the
 // length of the maximal ill-formed subpart to replace with a single U+FFFD.
@@ -65,48 +110,29 @@ usize utf8_step(StrView text, usize i, bool &valid) noexcept {
 }
 
 usize find_invalid_utf8(StrView text) noexcept {
-    for (usize i = 0; i < text.size();) {
+    const char *const p = text.data();
+    const usize n = text.size();
+    usize i = 0;
+    while (i < n) {
+        while (i + 8 <= n) {
+            const u64 hi = load_u64_unaligned(p + i) & kRepeat80;
+            if (hi != 0) {
+                i += static_cast<usize>(__builtin_ctzll(hi)) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if (i >= n) break;
+        if (static_cast<u8>(p[i]) < 0x80u) {
+            ++i;
+            continue;
+        }
         bool valid = false;
         const usize step = utf8_step(text, i, valid);
         if (!valid) return i;
         i += step;
     }
     return StrView::npos;
-}
-
-template <class T, class... Args>
-T *alloc_node(Args &&...args) {
-    void *mem = base::alloc_bytes(sizeof(T), alignof(T));
-    if (!mem) base::oom_abort();
-    return base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
-}
-
-template <class T>
-void free_node(T *ptr) noexcept {
-    if (!ptr) return;
-    base::destroy_at(ptr);
-    base::free_bytes(ptr, sizeof(T), alignof(T));
-}
-
-const Json &empty_null() noexcept {
-    static const Json kNull{};
-    return kNull;
-}
-
-const String &empty_string() noexcept {
-    static const String kEmpty{};
-    return kEmpty;
-}
-
-const JsonArray &empty_array() noexcept {
-    static const JsonArray kEmpty{};
-    return kEmpty;
-}
-
-const JsonObject &empty_object(bool sorted) noexcept {
-    static const JsonObject kUnsorted(false);
-    static const JsonObject kSorted(true);
-    return sorted ? kSorted : kUnsorted;
 }
 
 constexpr bool is_ws(char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
@@ -168,13 +194,18 @@ bool view_aliases_string(StrView sv, const String &s) noexcept {
 void append_decimal_u64(StrBuf &out, u64 v) {
     char buf[24];
     usize pos = sizeof(buf);
-    if (v == 0) {
-        buf[--pos] = '0';
+    while (v >= 100u) {
+        const u64 idx = (v % 100u) * 2u;
+        v /= 100u;
+        buf[--pos] = kDigits100[idx + 1];
+        buf[--pos] = kDigits100[idx];
+    }
+    if (v >= 10u) {
+        const u64 idx = v * 2u;
+        buf[--pos] = kDigits100[idx + 1];
+        buf[--pos] = kDigits100[idx];
     } else {
-        while (v != 0) {
-            buf[--pos] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
-        }
+        buf[--pos] = static_cast<char>('0' + v);
     }
     out.append(buf + pos, sizeof(buf) - pos);
 }
@@ -189,6 +220,168 @@ void append_decimal_i64(StrBuf &out, i64 v) {
     }
 }
 
+usize next_pow2(usize n) noexcept {
+    usize p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+inline usize hash_slot(StrView key, usize mask) noexcept {
+    u64 h = key.hash();
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<usize>(h) & mask;
+}
+
+template <class Idx>
+void dedup_hash_impl(Pair<String, Json> *data, usize &size) {
+    constexpr Idx kEmpty = static_cast<Idx>(-1);
+    const usize table_size = next_pow2(size) << 1;
+    const usize mask = table_size - 1;
+    SmallVec<Idx, 64> table(table_size, kEmpty);
+
+    usize write = 0;
+    for (usize read = 0; read < size; ++read) {
+        const StrView k = data[read].first.view();
+        usize slot = hash_slot(k, mask);
+        for (;;) {
+            const Idx idx = table[slot];
+            if (idx == kEmpty) {
+                if (write != read) {
+                    data[write] = base::move(data[read]);
+                }
+                table[slot] = static_cast<Idx>(write);
+                ++write;
+                break;
+            }
+            if (data[idx].first.view() == k) {
+                data[idx].second = base::move(data[read].second);
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if (write < size) {
+        base::destroy_n(data + write, size - write);
+        size = write;
+    }
+}
+
+template <class Idx>
+void sort_keys_indexed_impl(Pair<String, Json> *&data, usize &size, usize &cap_and_flags, usize sorted_flag, usize cap_mask) {
+    using Entry = Pair<String, Json>;
+    SmallVec<Idx, 64> order;
+    order.reserve(size);
+    for (usize i = 0; i < size; ++i) {
+        order.push_back(static_cast<Idx>(i));
+    }
+    base::sort(order.begin(), order.end(), [data](Idx a, Idx b) noexcept {
+        const int cmp = data[a].first.view().compare(data[b].first.view());
+        return cmp != 0 ? (cmp < 0) : (a < b);
+    });
+
+    const usize cur_cap = cap_and_flags & cap_mask;
+    void *mem = base::alloc_bytes(cur_cap * sizeof(Entry), alignof(Entry));
+    if (!mem) base::oom_abort();
+    Entry *new_data = static_cast<Entry *>(mem);
+
+    usize out_i = 0;
+    for (usize i = 0; i < size; ++i) {
+        const usize src_i = static_cast<usize>(order[i]);
+        if (i + 1 < size && data[src_i].first.view() == data[order[i + 1]].first.view()) {
+            base::destroy_at(data + src_i);
+        } else {
+            base::relocate_at(data + src_i, new_data + out_i);
+            ++out_i;
+        }
+    }
+    base::free_bytes(data, cur_cap * sizeof(Entry), alignof(Entry));
+    data = new_data;
+    size = out_i;
+    cap_and_flags = cur_cap | sorted_flag;
+}
+
+bool objects_equal(const JsonObject &oa, const JsonObject &ob, bool order_sensitive) noexcept {
+    const usize n = oa.size();
+    if (n != ob.size()) return false;
+    if (n == 0) return true;
+
+    const auto *oa_data = oa.data();
+    const auto *ob_data = ob.data();
+
+    if (order_sensitive || (oa.is_sorted() && ob.is_sorted())) {
+        for (usize i = 0; i < n; ++i) {
+            if (oa_data[i].first != ob_data[i].first || !json_equal(oa_data[i].second, ob_data[i].second, order_sensitive)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (n > 32 && n < 0x7FFFFFFFu) {
+        const usize table_size = next_pow2(n) << 1;
+        if (u32 *table = base::alloc_array<u32>(table_size)) {
+            auto free_guard = base::make_defer([table, table_size]() noexcept { base::free_array(table, table_size); });
+            constexpr u32 kEmpty = 0xFFFFFFFFu;
+            constexpr u32 kMatchedBit = 0x80000000u;
+            const usize mask = table_size - 1;
+            base::mem_set(table, 0xFF, table_size * sizeof(u32));
+
+            bool ob_has_dup = false;
+            for (usize i = 0; i < n; ++i) {
+                const StrView k = ob_data[i].first.view();
+                usize slot = hash_slot(k, mask);
+                for (;;) {
+                    const u32 cur = table[slot];
+                    if (cur == kEmpty) {
+                        table[slot] = static_cast<u32>(i);
+                        break;
+                    }
+                    if (ob_data[cur].first.view() == k) {
+                        ob_has_dup = true;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                if (ob_has_dup) break;
+            }
+
+            if (!ob_has_dup) {
+                for (usize i = 0; i < n; ++i) {
+                    const StrView k = oa_data[i].first.view();
+                    usize slot = hash_slot(k, mask);
+                    for (;;) {
+                        const u32 cur = table[slot];
+                        if (cur == kEmpty) return false;
+                        const u32 idx = cur & ~kMatchedBit;
+                        if (ob_data[idx].first.view() == k) {
+                            if ((cur & kMatchedBit) != 0) return false;
+                            table[slot] = idx | kMatchedBit;
+                            if (!json_equal(oa_data[i].second, ob_data[idx].second, false)) return false;
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    for (const auto &[key, val] : oa) {
+        const auto it = ob.find(key.view());
+        if (it == ob.end() || !json_equal(val, it->second, false)) return false;
+    }
+    if (!oa.is_sorted()) {
+        for (const auto &[key, val] : ob) {
+            base::ignore = val;
+            if (!oa.contains(key.view())) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // --- UTF-8 helpers ---
@@ -196,25 +389,40 @@ void append_decimal_i64(StrBuf &out, i64 v) {
 bool is_valid_utf8(StrView text) noexcept { return find_invalid_utf8(text) == StrView::npos; }
 
 String repair_utf8(StrView text) {
+    const char *const p = text.data();
+    const usize n = text.size();
     String out;
-    out.reserve(text.size());
+    out.reserve(n);
     usize chunk_start = 0;
-    for (usize i = 0; i < text.size();) {
+    for (usize i = 0; i < n;) {
+        while (i + 8 <= n) {
+            const u64 hi = load_u64_unaligned(p + i) & kRepeat80;
+            if (hi != 0) {
+                i += static_cast<usize>(__builtin_ctzll(hi)) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if (i >= n) break;
+        if (static_cast<u8>(p[i]) < 0x80u) {
+            ++i;
+            continue;
+        }
         bool valid = false;
         const usize step = utf8_step(text, i, valid);
         if (valid) {
             i += step;
         } else {
             if (i > chunk_start) {
-                out.append(text.data() + chunk_start, i - chunk_start);
+                out.append(p + chunk_start, i - chunk_start);
             }
             out.append(kUtf8Replacement);
             i += step;
             chunk_start = i;
         }
     }
-    if (text.size() > chunk_start) {
-        out.append(text.data() + chunk_start, text.size() - chunk_start);
+    if (n > chunk_start) {
+        out.append(p + chunk_start, n - chunk_start);
     }
     return out;
 }
@@ -313,13 +521,17 @@ String format_json_error(const JsonError &err, StrView input) {
 
 // --- Json DOM ---
 
-Json::Json(JsonArray arr) : kind_(JsonKind::Array) { storage_.arr = arr.empty() ? nullptr : alloc_node<JsonArray>(base::move(arr)); }
-
-Json::Json(JsonObject obj) : kind_(JsonKind::Object), flags_(obj.sorted ? kSortedFlag : 0) {
-    storage_.obj = obj.empty() ? nullptr : alloc_node<JsonObject>(base::move(obj));
+Json::Json(JsonArray arr) noexcept : kind_(JsonKind::Array) {
+    base::construct_at(&storage_.raw);
+    base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), base::move(arr));
 }
 
-Json::Json(const Json &other) : kind_(other.kind_), flags_(other.flags_) {
+Json::Json(JsonObject obj) noexcept : kind_(JsonKind::Object) {
+    base::construct_at(&storage_.raw);
+    base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), base::move(obj));
+}
+
+Json::Json(const Json &other) : kind_(other.kind_) {
     switch (other.kind_) {
         case JsonKind::Null: break;
         case JsonKind::Bool: storage_.b = other.storage_.b; break;
@@ -328,20 +540,18 @@ Json::Json(const Json &other) : kind_(other.kind_), flags_(other.flags_) {
         case JsonKind::Double: storage_.d = other.storage_.d; break;
         case JsonKind::String: base::construct_at(&storage_.s, other.storage_.s); break;
         case JsonKind::Array:
-            storage_.arr = (other.storage_.arr && !other.storage_.arr->empty()) ? alloc_node<JsonArray>(*other.storage_.arr) : nullptr;
+            base::construct_at(&storage_.raw);
+            base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), *other.array_ptr());
             break;
-        case JsonKind::Object: {
-            const bool is_sorted = other.is_sorted_object();
-            flags_ = is_sorted ? kSortedFlag : 0;
-            storage_.obj = (other.storage_.obj && !other.storage_.obj->empty()) ? alloc_node<JsonObject>(*other.storage_.obj) : nullptr;
+        case JsonKind::Object:
+            base::construct_at(&storage_.raw);
+            base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), *other.object_ptr());
             break;
-        }
     }
 }
 
 void Json::move_init_from(Json &&other) noexcept {
     kind_ = other.kind_;
-    flags_ = other.flags_;
     switch (other.kind_) {
         case JsonKind::Null: break;
         case JsonKind::Bool: storage_.b = other.storage_.b; break;
@@ -352,11 +562,22 @@ void Json::move_init_from(Json &&other) noexcept {
             base::construct_at(&storage_.s, base::move(other.storage_.s));
             base::destroy_at(&other.storage_.s);
             break;
-        case JsonKind::Array: storage_.arr = base::exchange(other.storage_.arr, nullptr); break;
-        case JsonKind::Object: storage_.obj = base::exchange(other.storage_.obj, nullptr); break;
+        case JsonKind::Array: {
+            JsonArray *src = other.array_ptr();
+            base::construct_at(&storage_.raw);
+            base::construct_at(static_cast<JsonArray *>(static_cast<void *>(storage_.raw.bytes)), base::move(*src));
+            base::destroy_at(src);
+            break;
+        }
+        case JsonKind::Object: {
+            JsonObject *src = other.object_ptr();
+            base::construct_at(&storage_.raw);
+            base::construct_at(static_cast<JsonObject *>(static_cast<void *>(storage_.raw.bytes)), base::move(*src));
+            base::destroy_at(src);
+            break;
+        }
     }
     other.kind_ = JsonKind::Null;
-    other.flags_ = 0;
 }
 
 Json::Json(Json &&other) noexcept { move_init_from(base::move(other)); }
@@ -364,14 +585,8 @@ Json::Json(Json &&other) noexcept { move_init_from(base::move(other)); }
 void Json::destroy() noexcept {
     switch (kind_) {
         case JsonKind::String: base::destroy_at(&storage_.s); break;
-        case JsonKind::Array:
-            free_node(storage_.arr);
-            storage_.arr = nullptr;
-            break;
-        case JsonKind::Object:
-            free_node(storage_.obj);
-            storage_.obj = nullptr;
-            break;
+        case JsonKind::Array: base::destroy_at(array_ptr()); break;
+        case JsonKind::Object: base::destroy_at(object_ptr()); break;
         case JsonKind::Null:
         case JsonKind::Bool:
         case JsonKind::Int:
@@ -379,7 +594,6 @@ void Json::destroy() noexcept {
         case JsonKind::Double: break;
     }
     kind_ = JsonKind::Null;
-    flags_ = 0;
 }
 
 Json::~Json() noexcept { destroy(); }
@@ -401,113 +615,52 @@ Json &Json::operator=(const Json &other) {
 
 Json &Json::operator=(Json &&other) noexcept {
     if (this == &other) return *this;
-    // Detach incoming storage before destroying old storage: other may live inside *this.
+    // Detach incoming value before destroying old storage: other may live inside *this.
     Json detached(base::move(other));
     swap(detached);
     return *this;
 }
 
-bool Json::is_sorted_object() const noexcept {
-    if (kind_ != JsonKind::Object) return false;
-    return storage_.obj ? storage_.obj->sorted : ((flags_ & kSortedFlag) != 0);
-}
-
-JsonArray *Json::ensure_array() {
-    if (!storage_.arr) {
-        storage_.arr = alloc_node<JsonArray>();
-    }
-    return storage_.arr;
-}
-
-JsonObject *Json::ensure_object() {
-    if (!storage_.obj) {
-        storage_.obj = alloc_node<JsonObject>((flags_ & kSortedFlag) != 0);
-    }
-    return storage_.obj;
-}
-
-String &Json::as_string() noexcept {
-    if (kind_ != JsonKind::String) __builtin_trap();
-    return storage_.s;
-}
-
-const String &Json::as_string() const noexcept { return kind_ == JsonKind::String ? storage_.s : empty_string(); }
-
-JsonArray &Json::as_array() {
-    if (kind_ != JsonKind::Array) __builtin_trap();
-    return *ensure_array();
-}
-
-const JsonArray &Json::as_array() const noexcept {
-    if (kind_ == JsonKind::Array && storage_.arr) return *storage_.arr;
-    return empty_array();
-}
-
-JsonObject &Json::as_object() {
-    if (kind_ != JsonKind::Object) __builtin_trap();
-    return *ensure_object();
-}
-
-const JsonObject &Json::as_object() const noexcept {
-    if (kind_ == JsonKind::Object) {
-        return storage_.obj ? *storage_.obj : empty_object((flags_ & kSortedFlag) != 0);
-    }
-    return empty_object(false);
-}
-
 Json *Json::find(StrView key) noexcept {
-    if (kind_ != JsonKind::Object || !storage_.obj) return nullptr;
-    auto it = storage_.obj->find(key);
-    return it != storage_.obj->end() ? &it->second : nullptr;
+    if (kind_ != JsonKind::Object) return nullptr;
+    return object_ptr()->find_value(key);
 }
 
 const Json *Json::find(StrView key) const noexcept {
-    if (kind_ != JsonKind::Object || !storage_.obj) return nullptr;
-    auto it = storage_.obj->find(key);
-    return it != storage_.obj->end() ? &it->second : nullptr;
+    if (kind_ != JsonKind::Object) return nullptr;
+    return object_ptr()->find_value(key);
 }
 
 Json &Json::operator[](StrView key) {
-    if (kind_ == JsonKind::Null) {
-        kind_ = JsonKind::Object;
-        flags_ = 0;
-        storage_.obj = nullptr;
-    } else if (kind_ != JsonKind::Object) {
-        __builtin_trap();
-    }
-    return (*ensure_object())[key];
+    detail::debug_assert(kind_ == JsonKind::Object);
+    return (*object_ptr())[key];
 }
 
-const Json &Json::operator[](StrView key) const noexcept {
-    if (const Json *found = find(key)) return *found;
-    return empty_null();
+Json &Json::set(StrView key, Json value) {
+    detail::debug_assert(kind_ == JsonKind::Object);
+    return object_ptr()->insert_or_assign(key, base::move(value));
 }
 
 Json &Json::operator[](usize index) noexcept {
-    if (kind_ != JsonKind::Array || !storage_.arr || index >= storage_.arr->size()) __builtin_trap();
-    return (*storage_.arr)[index];
+    detail::debug_assert(kind_ == JsonKind::Array && index < array_ptr()->size());
+    return (*array_ptr())[index];
 }
 
 const Json &Json::operator[](usize index) const noexcept {
-    if (kind_ != JsonKind::Array || !storage_.arr || index >= storage_.arr->size()) __builtin_trap();
-    return (*storage_.arr)[index];
+    detail::debug_assert(kind_ == JsonKind::Array && index < array_ptr()->size());
+    return (*array_ptr())[index];
 }
 
 void Json::push_back(Json value) {
-    if (kind_ == JsonKind::Null) {
-        kind_ = JsonKind::Array;
-        storage_.arr = nullptr;
-    } else if (kind_ != JsonKind::Array) {
-        __builtin_trap();
-    }
-    ensure_array()->push_back(base::move(value));
+    detail::debug_assert(kind_ == JsonKind::Array);
+    array_ptr()->push_back(base::move(value));
 }
 
 usize Json::size() const noexcept {
     switch (kind_) {
         case JsonKind::String: return storage_.s.size();
-        case JsonKind::Array: return storage_.arr ? storage_.arr->size() : 0;
-        case JsonKind::Object: return storage_.obj ? storage_.obj->size() : 0;
+        case JsonKind::Array: return array_ptr()->size();
+        case JsonKind::Object: return object_ptr()->size();
         case JsonKind::Null:
         case JsonKind::Bool:
         case JsonKind::Int:
@@ -521,8 +674,8 @@ bool Json::empty() const noexcept {
     switch (kind_) {
         case JsonKind::Null: return true;
         case JsonKind::String: return storage_.s.empty();
-        case JsonKind::Array: return !storage_.arr || storage_.arr->empty();
-        case JsonKind::Object: return !storage_.obj || storage_.obj->empty();
+        case JsonKind::Array: return array_ptr()->empty();
+        case JsonKind::Object: return object_ptr()->empty();
         case JsonKind::Bool:
         case JsonKind::Int:
         case JsonKind::Uint:
@@ -537,19 +690,52 @@ JsonArray &JsonArray::operator=(const JsonArray &other) {
     if (this == &other) return *this;
     // Clone before replacing so assigning a child array back into its parent cannot UAF.
     JsonArray copy(other);
-    Vec<Json>::operator=(base::move(copy));
+    elems_ = base::move(copy.elems_);
     return *this;
 }
 
 JsonArray &JsonArray::operator=(JsonArray &&other) noexcept {
     if (this == &other) return *this;
     // Detach incoming storage before destroying old elements: other may live inside *this.
-    JsonArray detached(base::move(other));
-    Vec<Json>::operator=(base::move(detached));
+    Vec<Json> incoming = base::move(other.elems_);
+    elems_ = base::move(incoming);
     return *this;
 }
 
+bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept {
+    if (lhs.size() != rhs.size()) return false;
+    for (usize i = 0; i < lhs.size(); ++i) {
+        if (!json_equal(lhs[i], rhs[i], false)) return false;
+    }
+    return true;
+}
+
 // --- JsonObject ---
+
+JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_flags_ & kSortedFlag) {
+    const usize n = other.size_;
+    if (n == 0) return;
+    void *mem = base::alloc_bytes(n * sizeof(value_type), alignof(value_type));
+    if (!mem) base::oom_abort();
+    value_type *dst = static_cast<value_type *>(mem);
+    usize constructed = 0;
+    auto guard = base::make_defer([dst, n, &constructed]() noexcept {
+        base::destroy_n(dst, constructed);
+        base::free_bytes(dst, n * sizeof(value_type), alignof(value_type));
+    });
+    for (; constructed < n; ++constructed) {
+        base::construct_at(dst + constructed, other.data_[constructed]);
+    }
+    guard.dismiss();
+    data_ = dst;
+    size_ = n;
+    cap_and_flags_ = n | (other.cap_and_flags_ & kSortedFlag);
+}
+
+JsonObject::JsonObject(JsonObject &&other) noexcept
+    : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
+    other.cap_and_flags_ &= kSortedFlag;
+}
 
 JsonObject &JsonObject::operator=(const JsonObject &other) {
     if (this == &other) return *this;
@@ -560,126 +746,251 @@ JsonObject &JsonObject::operator=(const JsonObject &other) {
 
 JsonObject &JsonObject::operator=(JsonObject &&other) noexcept {
     if (this == &other) return *this;
-    // Detach incoming entries before destroying old entries in case other lives inside *this.
-    Vec<Pair<String, Json>> incoming = base::move(other.entries);
-    const bool incoming_sorted = other.sorted;
-    entries = base::move(incoming);
-    sorted = incoming_sorted;
+    // Detach incoming storage before destroying old entries: other may live inside *this.
+    value_type *new_data = base::exchange(other.data_, nullptr);
+    const usize new_size = base::exchange(other.size_, 0);
+    const usize new_cf = other.cap_and_flags_;
+    other.cap_and_flags_ = new_cf & kSortedFlag;
+
+    value_type *old_data = data_;
+    const usize old_size = size_;
+    const usize old_cap = capacity();
+
+    data_ = new_data;
+    size_ = new_size;
+    cap_and_flags_ = new_cf;
+
+    if (old_data) {
+        base::destroy_n(old_data, old_size);
+        base::free_bytes(old_data, old_cap * sizeof(value_type), alignof(value_type));
+    }
     return *this;
 }
 
+JsonObject::~JsonObject() noexcept {
+    if (data_) {
+        base::destroy_n(data_, size_);
+        base::free_bytes(data_, capacity() * sizeof(value_type), alignof(value_type));
+    }
+}
+
+void JsonObject::clear() noexcept {
+    if (size_ > 0) {
+        base::destroy_n(data_, size_);
+        size_ = 0;
+    }
+}
+
+usize JsonObject::grow_capacity(usize min_cap) const noexcept {
+    constexpr usize kMax = max_size();
+    if (min_cap > kMax) return 0;
+    const usize cur = capacity();
+    if (cur == 0) {
+        constexpr usize kInit = 4;
+        const usize c = min_cap > kInit ? min_cap : kInit;
+        return c > kMax ? kMax : c;
+    }
+    const usize half = cur >> 1;
+    usize grown = (half > kMax - cur) ? kMax : (cur + half);
+    if (grown < min_cap) grown = min_cap;
+    return grown;
+}
+
+void JsonObject::reallocate_to(usize new_cap) {
+    if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
+    const usize cur_cap = capacity();
+    void *p = base::realloc_bytes(data_, cur_cap * sizeof(value_type), new_cap * sizeof(value_type), alignof(value_type));
+    if (!p) base::oom_abort();
+    data_ = static_cast<value_type *>(p);
+    cap_and_flags_ = (cap_and_flags_ & kSortedFlag) | new_cap;
+}
+
+void JsonObject::reserve(usize n) {
+    if (n <= capacity()) return;
+    reallocate_to(grow_capacity(n));
+}
+
+JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value) {
+    if (size_ == capacity()) {
+        reallocate_to(grow_capacity(size_ + 1));
+    }
+    if (idx < size_) {
+        base::relocate_backward_n(data_ + idx, size_ - idx, data_ + idx + 1);
+    }
+    value_type *slot = base::construct_at(data_ + idx, value_type{base::move(key), base::move(value)});
+    ++size_;
+    return slot;
+}
+
 JsonObject::iterator JsonObject::find(StrView key) noexcept {
-    if (sorted) {
-        auto it = base::lower_bound(entries.begin(), entries.end(), key,
-                                    [](const Pair<String, Json> &entry, StrView k) noexcept { return entry.first.view() < k; });
-        if (it != entries.end() && it->first.view() == key) return it;
-        return entries.end();
+    if (is_sorted()) {
+        iterator it =
+            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+        if (it != end() && it->first.view() == key) return it;
+        return end();
     }
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->first.view() == key) return it;
+    for (usize i = 0; i < size_; ++i) {
+        if (data_[i].first.view() == key) return data_ + i;
     }
-    return entries.end();
+    return end();
 }
 
 JsonObject::const_iterator JsonObject::find(StrView key) const noexcept {
-    if (sorted) {
-        auto it = base::lower_bound(entries.begin(), entries.end(), key,
-                                    [](const Pair<String, Json> &entry, StrView k) noexcept { return entry.first.view() < k; });
-        if (it != entries.end() && it->first.view() == key) return it;
-        return entries.end();
+    if (is_sorted()) {
+        const_iterator it =
+            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+        if (it != end() && it->first.view() == key) return it;
+        return end();
     }
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->first.view() == key) return it;
+    for (usize i = 0; i < size_; ++i) {
+        if (data_[i].first.view() == key) return data_ + i;
     }
-    return entries.end();
+    return end();
 }
 
 Json &JsonObject::operator[](StrView key) {
-    if (sorted) {
-        auto it = base::lower_bound(entries.begin(), entries.end(), key,
-                                    [](const Pair<String, Json> &entry, StrView k) noexcept { return entry.first.view() < k; });
-        if (it != entries.end() && it->first.view() == key) return it->second;
-        Pair<String, Json> entry{String(key), Json{}};
-        return entries.insert(it, base::move(entry))->second;
+    if (is_sorted()) {
+        iterator it =
+            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+        if (it != end() && it->first.view() == key) return it->second;
+        const usize idx = static_cast<usize>(it - data_);
+        // Copy key before possible reallocation (key may alias a string inside *this).
+        String owned_key(key);
+        return insert_at(idx, base::move(owned_key), Json{})->second;
     }
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->first.view() == key) return it->second;
+    for (usize i = 0; i < size_; ++i) {
+        if (data_[i].first.view() == key) return data_[i].second;
     }
-    Pair<String, Json> entry{String(key), Json{}};
-    return entries.emplace_back(base::move(entry)).second;
+    String owned_key(key);
+    return insert_at(size_, base::move(owned_key), Json{})->second;
 }
 
 Json &JsonObject::insert_or_assign(StrView key, Json value) {
-    if (sorted) {
-        auto it = base::lower_bound(entries.begin(), entries.end(), key,
-                                    [](const Pair<String, Json> &entry, StrView k) noexcept { return entry.first.view() < k; });
-        if (it != entries.end() && it->first.view() == key) {
+    if (is_sorted()) {
+        iterator it =
+            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+        if (it != end() && it->first.view() == key) {
             it->second = base::move(value);
             return it->second;
         }
-        Pair<String, Json> entry{String(key), base::move(value)};
-        return entries.insert(it, base::move(entry))->second;
+        const usize idx = static_cast<usize>(it - data_);
+        String owned_key(key);
+        return insert_at(idx, base::move(owned_key), base::move(value))->second;
     }
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->first.view() == key) {
-            it->second = base::move(value);
-            return it->second;
+    for (usize i = 0; i < size_; ++i) {
+        if (data_[i].first.view() == key) {
+            data_[i].second = base::move(value);
+            return data_[i].second;
         }
     }
-    Pair<String, Json> entry{String(key), base::move(value)};
-    return entries.emplace_back(base::move(entry)).second;
+    String owned_key(key);
+    return insert_at(size_, base::move(owned_key), base::move(value))->second;
 }
 
 bool JsonObject::erase(StrView key) noexcept {
-    auto it = find(key);
-    if (it == entries.end()) return false;
-    entries.erase(it);
+    iterator it = find(key);
+    if (it == end()) return false;
+    const usize idx = static_cast<usize>(it - data_);
+    base::destroy_at(data_ + idx);
+    const usize tail = size_ - idx - 1;
+    if (tail > 0) {
+        base::relocate_n(data_ + idx + 1, tail, data_ + idx);
+    }
+    --size_;
     return true;
+}
+
+void JsonObject::push_back(String key, Json value) {
+    if (size_ == capacity()) {
+        reallocate_to(grow_capacity(size_ + 1));
+    }
+    base::construct_at(data_ + size_, value_type{base::move(key), base::move(value)});
+    ++size_;
+    cap_and_flags_ &= kCapMask;
+}
+
+void JsonObject::deduplicate() {
+    if (size_ <= 1 || is_sorted()) return;
+    if (size_ <= 16) {
+        usize write = 0;
+        for (usize read = 0; read < size_; ++read) {
+            const StrView k = data_[read].first.view();
+            usize existing = write;
+            for (usize j = 0; j < write; ++j) {
+                if (data_[j].first.view() == k) {
+                    existing = j;
+                    break;
+                }
+            }
+            if (existing < write) {
+                data_[existing].second = base::move(data_[read].second);
+            } else {
+                if (write != read) {
+                    data_[write] = base::move(data_[read]);
+                }
+                ++write;
+            }
+        }
+        if (write < size_) {
+            base::destroy_n(data_ + write, size_ - write);
+            size_ = write;
+        }
+        return;
+    }
+    if (size_ < 0xFFFFFFFFu) {
+        dedup_hash_impl<u32>(data_, size_);
+    } else {
+        dedup_hash_impl<usize>(data_, size_);
+    }
 }
 
 void JsonObject::sort_keys() {
-    if (entries.size() > 1) {
-        base::stable_sort(entries.begin(), entries.end(), [](const Pair<String, Json> &a, const Pair<String, Json> &b) noexcept {
-            return a.first.view() < b.first.view();
-        });
+    if (size_ <= 1) {
+        cap_and_flags_ |= kSortedFlag;
+        return;
+    }
+    // Single-pass fast path: already strictly sorted and unique needs zero work and zero allocation.
+    bool strictly_sorted = true;
+    for (usize i = 1; i < size_; ++i) {
+        if (!(data_[i - 1].first.view() < data_[i].first.view())) {
+            strictly_sorted = false;
+            break;
+        }
+    }
+    if (strictly_sorted) {
+        cap_and_flags_ |= kSortedFlag;
+        return;
+    }
+
+    if (size_ <= 16) {
+        base::insertion_sort(data_, data_ + size_,
+                             [](const value_type &a, const value_type &b) noexcept { return a.first.view() < b.first.view(); });
         usize write = 0;
-        for (usize read = 0; read < entries.size(); ++read) {
-            if (read + 1 < entries.size() && entries[read].first == entries[read + 1].first) {
+        for (usize read = 0; read < size_; ++read) {
+            if (read + 1 < size_ && data_[read].first == data_[read + 1].first) {
                 continue;
             }
             if (write != read) {
-                entries[write] = base::move(entries[read]);
+                data_[write] = base::move(data_[read]);
             }
             ++write;
         }
-        entries.erase(entries.begin() + write, entries.end());
+        if (write < size_) {
+            base::destroy_n(data_ + write, size_ - write);
+            size_ = write;
+        }
+        cap_and_flags_ |= kSortedFlag;
+        return;
     }
-    sorted = true;
+
+    if (size_ <= 0xFFFFFFFFu) {
+        sort_keys_indexed_impl<u32>(data_, size_, cap_and_flags_, kSortedFlag, kCapMask);
+    } else {
+        sort_keys_indexed_impl<usize>(data_, size_, cap_and_flags_, kSortedFlag, kCapMask);
+    }
 }
 
-bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept {
-    if (lhs.size() != rhs.size()) return false;
-    if (lhs.empty()) return true;
-    if (lhs.sorted && rhs.sorted) {
-        for (usize i = 0; i < lhs.entries.size(); ++i) {
-            if (lhs.entries[i].first != rhs.entries[i].first || !json_equal(lhs.entries[i].second, rhs.entries[i].second, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    for (const auto &[key, val] : lhs.entries) {
-        const auto it = rhs.find(key.view());
-        if (it == rhs.end() || !json_equal(val, it->second, false)) return false;
-    }
-    if (!lhs.sorted) {
-        for (const auto &[key, val] : rhs.entries) {
-            base::ignore = val;
-            if (!lhs.contains(key.view())) return false;
-        }
-    }
-    return true;
-}
+bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept { return objects_equal(lhs, rhs, false); }
 
 bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noexcept {
     if (a.is_number() && b.is_number()) {
@@ -717,32 +1028,7 @@ bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noex
             }
             return true;
         }
-        case JsonKind::Object: {
-            const JsonObject &oa = a.as_object();
-            const JsonObject &ob = b.as_object();
-            if (oa.size() != ob.size()) return false;
-            if (oa.empty()) return true;
-            if (order_sensitive_objects || (oa.sorted && ob.sorted)) {
-                for (usize i = 0; i < oa.entries.size(); ++i) {
-                    if (oa.entries[i].first != ob.entries[i].first ||
-                        !json_equal(oa.entries[i].second, ob.entries[i].second, order_sensitive_objects)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            for (const auto &[key, val] : oa.entries) {
-                const auto it = ob.find(key.view());
-                if (it == ob.end() || !json_equal(val, it->second, false)) return false;
-            }
-            if (!oa.sorted) {
-                for (const auto &[key, val] : ob.entries) {
-                    base::ignore = val;
-                    if (!oa.contains(key.view())) return false;
-                }
-            }
-            return true;
-        }
+        case JsonKind::Object: return objects_equal(a.as_object(), b.as_object(), order_sensitive_objects);
         case JsonKind::Int:
         case JsonKind::Uint:
         case JsonKind::Double: base::unreachable();
@@ -760,9 +1046,20 @@ JsonReader::JsonReader(StrView input, JsonReadOptions opts) noexcept : input_(in
 }
 
 void JsonReader::skip_ws() noexcept {
-    while (pos_ < input_.size() && is_ws(input_[pos_])) {
-        ++pos_;
+    const char *const p = input_.data();
+    const usize n = input_.size();
+    usize i = pos_;
+    if (i >= n || !is_ws(p[i])) return;
+    ++i;
+    while (i < n) {
+        if (i + 8 <= n && load_u64_unaligned(p + i) == kRepeatSpace) {
+            i += 8;
+            continue;
+        }
+        if (!is_ws(p[i])) break;
+        ++i;
     }
+    pos_ = i;
 }
 
 bool JsonReader::expect_eof() noexcept {
@@ -837,15 +1134,18 @@ bool JsonReader::read_bool(bool &out) noexcept {
     return false;
 }
 
-bool JsonReader::scan_number(NumberSpan &span, JsonErrorCode wrong_start) noexcept {
+bool JsonReader::scan_number_fast(ParsedNumber &num, JsonErrorCode wrong_start) noexcept {
     if (has_error()) return false;
     skip_ws();
-    if (pos_ >= input_.size()) {
+    const char *const p = input_.data();
+    const usize n = input_.size();
+    usize i = pos_;
+    if (i >= n) {
         fail_here(JsonErrorCode::UnexpectedEof, "expected number");
         return false;
     }
-    const usize start = pos_;
-    const char first = input_[pos_];
+    const usize start = i;
+    const char first = p[i];
     if (first == '"' || first == 't' || first == 'f' || first == 'n' || first == '[' || first == '{') {
         fail(wrong_start, start, "expected number");
         return false;
@@ -856,65 +1156,85 @@ bool JsonReader::scan_number(NumberSpan &span, JsonErrorCode wrong_start) noexce
     }
 
     bool has_minus = false;
-    if (input_[pos_] == '-') {
+    if (first == '-') {
         has_minus = true;
-        ++pos_;
-        if (pos_ >= input_.size() || !is_digit(input_[pos_])) {
+        ++i;
+        if (i >= n || !is_digit(p[i])) {
+            pos_ = i;
             fail(JsonErrorCode::InvalidNumber, start, "expected digit after '-'");
             return false;
         }
     }
 
-    if (input_[pos_] == '0') {
-        ++pos_;
-        if (pos_ < input_.size() && is_digit(input_[pos_])) {
+    u64 mag = 0;
+    bool mag_overflow = false;
+    if (p[i] == '0') {
+        ++i;
+        if (i < n && is_digit(p[i])) {
+            pos_ = i;
             fail(JsonErrorCode::InvalidNumber, start, "leading zero in number");
             return false;
         }
     } else {
-        while (pos_ < input_.size() && is_digit(input_[pos_])) {
-            ++pos_;
+        constexpr u64 kMaxDiv10 = 1844674407370955161ULL; // UINT64_MAX / 10
+        constexpr u64 kMaxMod10 = 5ULL;                   // UINT64_MAX % 10
+        while (i < n && is_digit(p[i])) {
+            const u64 d = static_cast<u64>(p[i] - '0');
+            if (!mag_overflow) {
+                if (mag > kMaxDiv10 || (mag == kMaxDiv10 && d > kMaxMod10)) {
+                    mag_overflow = true;
+                } else {
+                    mag = mag * 10ULL + d;
+                }
+            }
+            ++i;
         }
     }
 
     bool has_frac = false;
-    if (pos_ < input_.size() && input_[pos_] == '.') {
+    if (i < n && p[i] == '.') {
         has_frac = true;
-        ++pos_;
-        if (pos_ >= input_.size() || !is_digit(input_[pos_])) {
+        ++i;
+        if (i >= n || !is_digit(p[i])) {
+            pos_ = i;
             fail(JsonErrorCode::InvalidNumber, start, "expected digit after '.'");
             return false;
         }
-        while (pos_ < input_.size() && is_digit(input_[pos_])) {
-            ++pos_;
+        while (i < n && is_digit(p[i])) {
+            ++i;
         }
     }
 
     bool has_exp = false;
-    if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
         has_exp = true;
-        ++pos_;
-        if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) {
-            ++pos_;
+        ++i;
+        if (i < n && (p[i] == '+' || p[i] == '-')) {
+            ++i;
         }
-        if (pos_ >= input_.size() || !is_digit(input_[pos_])) {
+        if (i >= n || !is_digit(p[i])) {
+            pos_ = i;
             fail(JsonErrorCode::InvalidNumber, start, "expected digit in exponent");
             return false;
         }
-        while (pos_ < input_.size() && is_digit(input_[pos_])) {
-            ++pos_;
+        while (i < n && is_digit(p[i])) {
+            ++i;
         }
     }
 
-    if (pos_ < input_.size()) {
-        const char next = input_[pos_];
+    if (i < n) {
+        const char next = p[i];
         if (next == '.' || next == 'e' || next == 'E' || next == 'x' || next == 'X' || next == '_' || is_digit(next)) {
+            pos_ = i;
             fail(JsonErrorCode::InvalidNumber, start, "malformed number");
             return false;
         }
     }
 
-    span = NumberSpan{start, pos_, has_minus, has_frac, has_exp};
+    pos_ = i;
+    num.span = NumberSpan{start, i, has_minus, has_frac, has_exp};
+    num.mag = mag;
+    num.mag_overflow = mag_overflow;
     return true;
 }
 
@@ -983,52 +1303,38 @@ bool JsonReader::parse_f64_span(const NumberSpan &span, f64 &out) noexcept {
 }
 
 bool JsonReader::read_i64(i64 &out) noexcept {
-    NumberSpan span{};
-    if (!scan_number(span, JsonErrorCode::ExpectedInt)) return false;
-    if (span.has_frac || span.has_exp) {
-        fail(JsonErrorCode::ExpectedInt, span.start, "expected integer");
+    ParsedNumber num{};
+    if (!scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
+    if (num.span.has_frac || num.span.has_exp) {
+        fail(JsonErrorCode::ExpectedInt, num.span.start, "expected integer");
         return false;
     }
-    const char *begin_p = input_.data() + span.start;
-    const char *end_p = input_.data() + span.end;
-    i64 val = 0;
-    const std::from_chars_result res = std::from_chars(begin_p, end_p, val);
-    if (res.ec == std::errc::result_out_of_range) {
-        fail(JsonErrorCode::NumberOutOfRange, span.start, "integer out of i64 range");
+    constexpr u64 kI64Max = 0x7FFFFFFFFFFFFFFFULL;
+    constexpr u64 kI64MinMag = 0x8000000000000000ULL;
+    if (num.mag_overflow || (num.span.has_minus ? (num.mag > kI64MinMag) : (num.mag > kI64Max))) {
+        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of i64 range");
         return false;
     }
-    if (res.ec != std::errc{} || res.ptr != end_p) {
-        fail(JsonErrorCode::InvalidNumber, span.start, "invalid integer");
-        return false;
-    }
-    out = val;
+    out = num.span.has_minus ? static_cast<i64>(0ULL - num.mag) : static_cast<i64>(num.mag);
     return true;
 }
 
 bool JsonReader::read_u64(u64 &out) noexcept {
-    NumberSpan span{};
-    if (!scan_number(span, JsonErrorCode::ExpectedInt)) return false;
-    if (span.has_frac || span.has_exp) {
-        fail(JsonErrorCode::ExpectedInt, span.start, "expected unsigned integer");
+    ParsedNumber num{};
+    if (!scan_number_fast(num, JsonErrorCode::ExpectedInt)) return false;
+    if (num.span.has_frac || num.span.has_exp) {
+        fail(JsonErrorCode::ExpectedInt, num.span.start, "expected unsigned integer");
         return false;
     }
-    if (span.has_minus) {
-        fail(JsonErrorCode::NumberOutOfRange, span.start, "negative integer out of u64 range");
+    if (num.span.has_minus) {
+        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "negative integer out of u64 range");
         return false;
     }
-    const char *begin_p = input_.data() + span.start;
-    const char *end_p = input_.data() + span.end;
-    u64 val = 0;
-    const std::from_chars_result res = std::from_chars(begin_p, end_p, val);
-    if (res.ec == std::errc::result_out_of_range) {
-        fail(JsonErrorCode::NumberOutOfRange, span.start, "integer out of u64 range");
+    if (num.mag_overflow) {
+        fail(JsonErrorCode::NumberOutOfRange, num.span.start, "integer out of u64 range");
         return false;
     }
-    if (res.ec != std::errc{} || res.ptr != end_p) {
-        fail(JsonErrorCode::InvalidNumber, span.start, "invalid unsigned integer");
-        return false;
-    }
-    out = val;
+    out = num.mag;
     return true;
 }
 
@@ -1047,9 +1353,9 @@ bool JsonReader::read_int(int &out) noexcept {
 }
 
 bool JsonReader::read_f64(f64 &out) noexcept {
-    NumberSpan span{};
-    if (!scan_number(span, JsonErrorCode::ExpectedNumber)) return false;
-    return parse_f64_span(span, out);
+    ParsedNumber num{};
+    if (!scan_number_fast(num, JsonErrorCode::ExpectedNumber)) return false;
+    return parse_f64_span(num.span, out);
 }
 
 bool JsonReader::parse_hex4(usize esc_pos, u32 &out) noexcept {
@@ -1071,6 +1377,52 @@ bool JsonReader::parse_hex4(usize esc_pos, u32 &out) noexcept {
     return true;
 }
 
+bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
+    const char *const p = input_.data();
+    const usize n = input_.size();
+    for (;;) {
+        while (pos_ + 8 <= n) {
+            const u64 stop = swar_string_stop(load_u64_unaligned(p + pos_));
+            if (stop != 0) {
+                pos_ += static_cast<usize>(__builtin_ctzll(stop)) >> 3;
+                break;
+            }
+            pos_ += 8;
+        }
+        while (pos_ < n) {
+            const u8 c = static_cast<u8>(p[pos_]);
+            if (c == '"' || c == '\\') return true;
+            if (c < 0x20u) {
+                fail(JsonErrorCode::InvalidString, pos_, "unescaped control character in string");
+                return false;
+            }
+            if (c >= 0x80u) {
+                if (opts_.validate_utf8) {
+                    bool valid = false;
+                    const usize step = utf8_step(input_, pos_, valid);
+                    if (!valid) {
+                        fail(JsonErrorCode::InvalidUtf8, pos_, "invalid UTF-8 in string");
+                        return false;
+                    }
+                    pos_ += step;
+                } else {
+                    ++pos_;
+                }
+                if (pos_ + 8 <= n) {
+                    const u8 next = static_cast<u8>(p[pos_]);
+                    if (next >= 0x20u && next < 0x80u && next != '"' && next != '\\') break;
+                }
+                continue;
+            }
+            ++pos_;
+        }
+        if (pos_ >= n) {
+            fail(JsonErrorCode::UnexpectedEof, quote_pos, "unterminated string");
+            return false;
+        }
+    }
+}
+
 bool JsonReader::read_string(String &out) {
     if (has_error()) return false;
     skip_ws();
@@ -1087,33 +1439,12 @@ bool JsonReader::read_string(String &out) {
     ++pos_;
     const usize content_start = pos_;
 
-    // Fast path: escape-free string copies directly in one memcpy.
-    while (pos_ < input_.size()) {
-        const u8 c = static_cast<u8>(input_[pos_]);
-        if (c == '"') {
-            const StrView raw(input_.data() + content_start, pos_ - content_start);
-            if (opts_.validate_utf8) {
-                const usize bad = find_invalid_utf8(raw);
-                if (bad != StrView::npos) {
-                    fail(JsonErrorCode::InvalidUtf8, content_start + bad, "invalid UTF-8 in string");
-                    return false;
-                }
-            }
-            out.assign(raw);
-            ++pos_;
-            return true;
-        }
-        if (c == '\\') break;
-        if (c < 0x20u) {
-            fail(JsonErrorCode::InvalidString, pos_, "unescaped control character in string");
-            return false;
-        }
+    // Single-pass scan validates UTF-8 and control characters inline; escape-free strings copy once.
+    if (!scan_string_chunk(quote_pos)) return false;
+    if (input_[pos_] == '"') {
+        out.assign(input_.data() + content_start, pos_ - content_start);
         ++pos_;
-    }
-
-    if (pos_ >= input_.size()) {
-        fail(JsonErrorCode::UnexpectedEof, quote_pos, "unterminated string");
-        return false;
+        return true;
     }
 
     // Slow path: decode escape sequences chunk by chunk.
@@ -1122,20 +1453,7 @@ bool JsonReader::read_string(String &out) {
 
     for (;;) {
         if (pos_ > chunk_start) {
-            const StrView chunk(input_.data() + chunk_start, pos_ - chunk_start);
-            if (opts_.validate_utf8) {
-                const usize bad = find_invalid_utf8(chunk);
-                if (bad != StrView::npos) {
-                    fail(JsonErrorCode::InvalidUtf8, chunk_start + bad, "invalid UTF-8 in string");
-                    return false;
-                }
-            }
-            out.append(chunk);
-        }
-
-        if (pos_ >= input_.size()) {
-            fail(JsonErrorCode::UnexpectedEof, quote_pos, "unterminated string");
-            return false;
+            out.append(input_.data() + chunk_start, pos_ - chunk_start);
         }
 
         if (input_[pos_] == '"') {
@@ -1143,7 +1461,6 @@ bool JsonReader::read_string(String &out) {
             return true;
         }
 
-        // Handle '\\' escape.
         const usize esc_pos = pos_;
         ++pos_;
         if (pos_ >= input_.size()) {
@@ -1189,15 +1506,7 @@ bool JsonReader::read_string(String &out) {
         }
 
         chunk_start = pos_;
-        while (pos_ < input_.size()) {
-            const u8 c = static_cast<u8>(input_[pos_]);
-            if (c == '"' || c == '\\') break;
-            if (c < 0x20u) {
-                fail(JsonErrorCode::InvalidString, pos_, "unescaped control character in string");
-                return false;
-            }
-            ++pos_;
-        }
+        if (!scan_string_chunk(quote_pos)) return false;
     }
 }
 
@@ -1209,30 +1518,9 @@ bool JsonReader::skip_string() noexcept {
     }
     const usize quote_pos = pos_;
     ++pos_;
-    usize chunk_start = pos_;
 
     for (;;) {
-        while (pos_ < input_.size()) {
-            const u8 c = static_cast<u8>(input_[pos_]);
-            if (c == '"' || c == '\\') break;
-            if (c < 0x20u) {
-                fail(JsonErrorCode::InvalidString, pos_, "unescaped control character in string");
-                return false;
-            }
-            ++pos_;
-        }
-        if (opts_.validate_utf8 && pos_ > chunk_start) {
-            const StrView chunk(input_.data() + chunk_start, pos_ - chunk_start);
-            const usize bad = find_invalid_utf8(chunk);
-            if (bad != StrView::npos) {
-                fail(JsonErrorCode::InvalidUtf8, chunk_start + bad, "invalid UTF-8 in string");
-                return false;
-            }
-        }
-        if (pos_ >= input_.size()) {
-            fail(JsonErrorCode::UnexpectedEof, quote_pos, "unterminated string");
-            return false;
-        }
+        if (!scan_string_chunk(quote_pos)) return false;
         if (input_[pos_] == '"') {
             ++pos_;
             return true;
@@ -1278,7 +1566,6 @@ bool JsonReader::skip_string() noexcept {
             }
             default: fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence"); return false;
         }
-        chunk_start = pos_;
     }
 }
 
@@ -1455,8 +1742,8 @@ bool JsonReader::skip_value() noexcept {
                 if (!read_bool(ignored)) return false;
                 expecting_value = false;
             } else if (c == '-' || is_digit(c)) {
-                NumberSpan span{};
-                if (!scan_number(span, JsonErrorCode::InvalidNumber)) return false;
+                ParsedNumber num{};
+                if (!scan_number_fast(num, JsonErrorCode::InvalidNumber)) return false;
                 expecting_value = false;
             } else if (c == '+' || c == '.' || c == 'N' || c == 'I') {
                 fail_here(JsonErrorCode::InvalidNumber, "invalid number");
@@ -1563,28 +1850,27 @@ bool JsonReader::read_dom(Json &out, bool sorted_objects) {
         return true;
     }
     if (c == '-' || is_digit(c)) {
-        NumberSpan span{};
-        if (!scan_number(span, JsonErrorCode::InvalidNumber)) return false;
-        const char *begin_p = input_.data() + span.start;
-        const char *end_p = input_.data() + span.end;
-        if (!span.has_frac && !span.has_exp) {
-            i64 iv = 0;
-            const auto ires = std::from_chars(begin_p, end_p, iv);
-            if (ires.ec == std::errc{} && ires.ptr == end_p) {
-                out = Json(iv);
-                return true;
-            }
-            if (!span.has_minus) {
-                u64 uv = 0;
-                const auto ures = std::from_chars(begin_p, end_p, uv);
-                if (ures.ec == std::errc{} && ures.ptr == end_p) {
-                    out = Json(uv);
+        ParsedNumber num{};
+        if (!scan_number_fast(num, JsonErrorCode::InvalidNumber)) return false;
+        if (!num.span.has_frac && !num.span.has_exp && !num.mag_overflow) {
+            constexpr u64 kI64Max = 0x7FFFFFFFFFFFFFFFULL;
+            constexpr u64 kI64MinMag = 0x8000000000000000ULL;
+            if (num.span.has_minus) {
+                if (num.mag <= kI64MinMag) {
+                    out = Json(static_cast<i64>(0ULL - num.mag));
                     return true;
                 }
+            } else {
+                if (num.mag <= kI64Max) {
+                    out = Json(static_cast<i64>(num.mag));
+                    return true;
+                }
+                out = Json(num.mag);
+                return true;
             }
         }
         f64 dv = 0.0;
-        if (!parse_f64_span(span, dv)) return false;
+        if (!parse_f64_span(num.span, dv)) return false;
         out = Json(dv);
         return true;
     }
@@ -1598,7 +1884,7 @@ bool JsonReader::read_dom(Json &out, bool sorted_objects) {
             arr.push_back(base::move(elem));
         }
         if (has_error()) return false;
-        out = arr.empty() ? Json::array() : Json(base::move(arr));
+        out = Json(base::move(arr));
         return true;
     }
     if (c == '{') {
@@ -1606,28 +1892,18 @@ bool JsonReader::read_dom(Json &out, bool sorted_objects) {
         JsonObject obj(sorted_objects);
         String key;
         bool first = true;
-        if (sorted_objects) {
-            while (next_object_key(first, key)) {
-                Json val;
-                if (!read_dom(val, sorted_objects)) return false;
-                obj.entries.emplace_back(base::move(key), base::move(val));
-            }
-            if (has_error()) return false;
-            if (obj.entries.empty()) {
-                out = Json::sorted_object();
-            } else {
-                obj.sort_keys();
-                out = Json(base::move(obj));
-            }
-        } else {
-            while (next_object_key(first, key)) {
-                Json val;
-                if (!read_dom(val, sorted_objects)) return false;
-                obj.insert_or_assign(key.view(), base::move(val));
-            }
-            if (has_error()) return false;
-            out = obj.entries.empty() ? Json::object() : Json(base::move(obj));
+        while (next_object_key(first, key)) {
+            Json val;
+            if (!read_dom(val, sorted_objects)) return false;
+            obj.push_back(base::move(key), base::move(val));
         }
+        if (has_error()) return false;
+        if (sorted_objects) {
+            obj.sort_keys();
+        } else {
+            obj.deduplicate();
+        }
+        out = Json(base::move(obj));
         return true;
     }
     if (c == '+' || c == '.' || c == 'N' || c == 'I') {
@@ -1675,16 +1951,36 @@ void JsonWriter::write_escaped_string(StrView s) {
         s = copy.view();
     }
 
+    const char *const p = s.data();
+    const usize n = s.size();
+    const bool esc_slash = opts_.escape_slash;
+    const bool esc_del = opts_.escape_del;
+    const bool repair = opts_.repair_invalid_utf8;
+
     out_->push_back('"');
     usize chunk_start = 0;
-    for (usize i = 0; i < s.size();) {
-        const u8 c = static_cast<u8>(s[i]);
-        if (c >= 0x20u && c < 0x80u && c != '"' && c != '\\' && (c != '/' || !opts_.escape_slash) && (c != 0x7Fu || !opts_.escape_del)) {
+    usize i = 0;
+    while (i < n) {
+        while (i + 8 <= n) {
+            const u64 w = load_u64_unaligned(p + i);
+            u64 stop = swar_string_stop(w);
+            if (esc_slash) stop |= swar_has_byte(w, kRepeatSlash);
+            if (esc_del) stop |= swar_has_byte(w, kRepeatDel);
+            if (stop != 0) {
+                i += static_cast<usize>(__builtin_ctzll(stop)) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if (i >= n) break;
+
+        const u8 c = static_cast<u8>(p[i]);
+        if (c >= 0x20u && c < 0x80u && c != '"' && c != '\\' && (c != '/' || !esc_slash) && (c != 0x7Fu || !esc_del)) {
             ++i;
             continue;
         }
         if (c >= 0x80u) {
-            if (!opts_.repair_invalid_utf8) {
+            if (!repair) {
                 ++i;
                 continue;
             }
@@ -1695,7 +1991,7 @@ void JsonWriter::write_escaped_string(StrView s) {
                 continue;
             }
             if (i > chunk_start) {
-                out_->append(s.data() + chunk_start, i - chunk_start);
+                out_->append(p + chunk_start, i - chunk_start);
             }
             out_->append(kUtf8Replacement);
             i += step;
@@ -1703,7 +1999,7 @@ void JsonWriter::write_escaped_string(StrView s) {
             continue;
         }
         if (i > chunk_start) {
-            out_->append(s.data() + chunk_start, i - chunk_start);
+            out_->append(p + chunk_start, i - chunk_start);
         }
         switch (c) {
             case '"': out_->append("\\\"", 2); break;
@@ -1724,8 +2020,8 @@ void JsonWriter::write_escaped_string(StrView s) {
         ++i;
         chunk_start = i;
     }
-    if (s.size() > chunk_start) {
-        out_->append(s.data() + chunk_start, s.size() - chunk_start);
+    if (n > chunk_start) {
+        out_->append(p + chunk_start, n - chunk_start);
     }
     out_->push_back('"');
 }
@@ -1877,17 +2173,20 @@ void JsonWriter::write_dom(const Json &value) {
         case JsonKind::Object: {
             begin_object();
             const JsonObject &obj = value.as_object();
-            if (opts_.sort_keys && !obj.sorted && obj.size() > 1) {
+            if (opts_.sort_keys && !obj.is_sorted() && obj.size() > 1) {
+                const auto *entries = obj.data();
                 SmallVec<usize, 16> order;
                 order.reserve(obj.size());
                 for (usize i = 0; i < obj.size(); ++i) {
                     order.push_back(i);
                 }
-                base::stable_sort(order.begin(), order.end(),
-                                  [&obj](usize a, usize b) noexcept { return obj.entries[a].first.view() < obj.entries[b].first.view(); });
+                base::sort(order.begin(), order.end(), [entries](usize a, usize b) noexcept {
+                    const int cmp = entries[a].first.view().compare(entries[b].first.view());
+                    return cmp != 0 ? (cmp < 0) : (a < b);
+                });
                 for (usize idx : order) {
-                    key(obj.entries[idx].first.view());
-                    write_dom(obj.entries[idx].second);
+                    key(entries[idx].first.view());
+                    write_dom(entries[idx].second);
                 }
             } else {
                 for (const auto &[k, v] : obj) {

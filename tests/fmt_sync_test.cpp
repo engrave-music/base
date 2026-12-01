@@ -432,4 +432,72 @@ TEST(ThreadTest, TrySpawnAndNativeHandle) {
     EXPECT_TRUE(stopped.load(std::memory_order_acquire));
 }
 
+TEST(ThreadTest, PrefersStopTokenOverloadForDefaultedAndGenericCallables) {
+    // Defaulted StopToken parameter must select the StopToken overload in Thread ctor.
+    std::atomic<bool> ctor_stop_possible{false};
+    std::atomic<bool> ctor_saw_stop{false};
+    std::atomic<bool> ctor_started{false};
+    {
+        base::Thread t([&](base::StopToken st = {}) {
+            ctor_stop_possible.store(st.stop_possible(), std::memory_order_release);
+            ctor_started.store(true, std::memory_order_release);
+            while (!st.stop_requested()) {
+                base::this_thread::yield();
+            }
+            ctor_saw_stop.store(true, std::memory_order_release);
+        });
+        while (!ctor_started.load(std::memory_order_acquire)) {
+            base::this_thread::yield();
+        }
+        EXPECT_TRUE(ctor_stop_possible.load(std::memory_order_acquire));
+    }
+    EXPECT_TRUE(ctor_saw_stop.load(std::memory_order_acquire));
+
+    // Defaulted StopToken parameter in try_spawn.
+    std::atomic<bool> spawn_stop_possible{false};
+    std::atomic<bool> spawn_saw_stop{false};
+    std::atomic<bool> spawn_started{false};
+    {
+        auto opt_t = base::Thread::try_spawn([&](base::StopToken st = {}) {
+            spawn_stop_possible.store(st.stop_possible(), std::memory_order_release);
+            spawn_started.store(true, std::memory_order_release);
+            while (!st.stop_requested()) {
+                base::this_thread::yield();
+            }
+            spawn_saw_stop.store(true, std::memory_order_release);
+        });
+        ASSERT_TRUE(opt_t.has_value());
+        while (!spawn_started.load(std::memory_order_acquire)) {
+            base::this_thread::yield();
+        }
+        EXPECT_TRUE(spawn_stop_possible.load(std::memory_order_acquire));
+    }
+    EXPECT_TRUE(spawn_saw_stop.load(std::memory_order_acquire));
+
+    // Variadic generic lambda must receive the StopToken argument.
+    std::atomic<int> arg_count{-1};
+    std::atomic<bool> generic_saw_stop{false};
+    std::atomic<bool> generic_started{false};
+    {
+        base::Thread t([&](auto &&...args) {
+            arg_count.store(static_cast<int>(sizeof...(args)), std::memory_order_release);
+            if constexpr (sizeof...(args) == 1) {
+                auto check = [&](const base::StopToken &st) {
+                    generic_started.store(true, std::memory_order_release);
+                    while (!st.stop_requested()) {
+                        base::this_thread::yield();
+                    }
+                    generic_saw_stop.store(true, std::memory_order_release);
+                };
+                check(args...);
+            }
+        });
+        while (!generic_started.load(std::memory_order_acquire)) {
+            base::this_thread::yield();
+        }
+    }
+    EXPECT_EQ(arg_count.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(generic_saw_stop.load(std::memory_order_acquire));
+}
+
 } // namespace

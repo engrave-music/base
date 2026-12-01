@@ -43,9 +43,15 @@ struct Array {
 
     [[nodiscard]] constexpr const T &back() const noexcept { return elems[N - 1]; }
 
-    [[nodiscard]] constexpr T &operator[](usize i) noexcept { return elems[i]; }
+    [[nodiscard]] constexpr T &operator[](usize i) noexcept {
+        detail::debug_assert(i < N);
+        return elems[i];
+    }
 
-    [[nodiscard]] constexpr const T &operator[](usize i) const noexcept { return elems[i]; }
+    [[nodiscard]] constexpr const T &operator[](usize i) const noexcept {
+        detail::debug_assert(i < N);
+        return elems[i];
+    }
 
     constexpr void fill(const T &val) {
         for (usize i = 0; i < N; ++i) {

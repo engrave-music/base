@@ -54,7 +54,7 @@ struct Vec {
     Vec(const T *first, const T *last)
         requires(is_copy_constructible_v<T>)
     {
-        debug_assert(first <= last);
+        detail::debug_assert(first <= last);
         const usize n = static_cast<usize>(last - first);
         if (n == 0) return;
         reserve_exact(n);
@@ -177,12 +177,12 @@ struct Vec {
     [[nodiscard]] Span<const T> as_span() const noexcept { return Span<const T>(data_, size_); }
 
     [[nodiscard]] T &operator[](usize i) noexcept {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         return data_[i];
     }
 
     [[nodiscard]] const T &operator[](usize i) const noexcept {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         return data_[i];
     }
 
@@ -191,22 +191,22 @@ struct Vec {
     [[nodiscard]] const T *get(usize i) const noexcept { return i < size_ ? data_ + i : nullptr; }
 
     [[nodiscard]] T &front() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data_[0];
     }
 
     [[nodiscard]] const T &front() const noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data_[0];
     }
 
     [[nodiscard]] T &back() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data_[size_ - 1];
     }
 
     [[nodiscard]] const T &back() const noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         return data_[size_ - 1];
     }
 
@@ -330,13 +330,13 @@ struct Vec {
     }
 
     void pop_back() noexcept {
-        debug_assert(size_ > 0);
+        detail::debug_assert(size_ > 0);
         --size_;
         base::destroy_at(data_ + size_);
     }
 
     void swap_remove(usize i) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        debug_assert(i < size_);
+        detail::debug_assert(i < size_);
         const usize last = size_ - 1;
         base::destroy_at(data_ + i);
         if (i != last) {
@@ -419,7 +419,7 @@ struct Vec {
     void assign(const T *first, const T *last)
         requires(is_copy_constructible_v<T>)
     {
-        debug_assert(first <= last);
+        detail::debug_assert(first <= last);
         assign(Span<const T>(first, static_cast<usize>(last - first)));
     }
 
@@ -462,7 +462,7 @@ struct Vec {
     }
 
     T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        debug_assert(pos >= data_ && pos < data_ + size_);
+        detail::debug_assert(pos >= data_ && pos < data_ + size_);
         const usize idx = static_cast<usize>(pos - data_);
         base::destroy_at(data_ + idx);
         const usize tail = size_ - idx - 1;
@@ -474,7 +474,7 @@ struct Vec {
     }
 
     T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        debug_assert(first >= data_ && first <= last && last <= data_ + size_);
+        detail::debug_assert(first >= data_ && first <= last && last <= data_ + size_);
         const usize idx = static_cast<usize>(first - data_);
         const usize count = static_cast<usize>(last - first);
         if (count == 0) return data_ + idx;
@@ -492,8 +492,6 @@ struct Vec {
         base::swap(size_, other.size_);
         base::swap(cap_, other.cap_);
     }
-
-    friend void swap(Vec &a, Vec &b) noexcept { a.swap(b); }
 
     friend bool operator==(const Vec &lhs, const Vec &rhs) {
         if (lhs.size_ != rhs.size_) return false;
@@ -521,12 +519,6 @@ struct Vec {
     friend bool operator>=(const Vec &lhs, const Vec &rhs) { return !(lhs < rhs); }
 
 private:
-    static void debug_assert([[maybe_unused]] bool cond) noexcept {
-#ifndef NDEBUG
-        if (!cond) __builtin_trap();
-#endif
-    }
-
     static void default_construct_range(T *dst, usize n) {
         if constexpr (is_trivially_default_constructible_v<T>) {
             base::mem_set(dst, 0, n * sizeof(T));
@@ -660,7 +652,7 @@ private:
 
     template <class U>
     T *insert_impl(const T *pos, U &&val) {
-        debug_assert(pos >= data_ && pos <= data_ + size_);
+        detail::debug_assert(pos >= data_ && pos <= data_ + size_);
         const usize idx = static_cast<usize>(pos - data_);
         constexpr bool kNothrowReloc = TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>;
         constexpr bool kCanStageInPlace = kNothrowReloc && (is_nothrow_constructible_v<T, U &&> || is_nothrow_move_constructible_v<T>);
@@ -742,6 +734,11 @@ private:
     usize size_ = 0;
     usize cap_ = 0;
 };
+
+template <class T>
+inline void swap(Vec<T> &lhs, Vec<T> &rhs) noexcept {
+    lhs.swap(rhs);
+}
 
 template <class T>
 struct IsTriviallyRelocatable<Vec<T>> : true_type {};

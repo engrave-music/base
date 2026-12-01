@@ -31,6 +31,19 @@ static_assert(!base::is_convertible_v<base::Span<const int>, base::Span<int>>);
 static_assert(!base::is_convertible_v<base::Span<DerivedItem>, base::Span<BaseItem>>);
 static_assert(!base::is_constructible_v<base::StrView, base::nullptr_t>);
 
+template <class S>
+concept HasFront = requires(const S &s) { s.front(); };
+
+template <class S>
+concept HasBack = requires(const S &s) { s.back(); };
+
+static_assert(!HasFront<base::Span<int, 0>>);
+static_assert(!HasBack<base::Span<int, 0>>);
+static_assert(HasFront<base::Span<int, 1>>);
+static_assert(HasBack<base::Span<int, 1>>);
+static_assert(HasFront<base::Span<int>>);
+static_assert(HasBack<base::Span<int>>);
+
 // Official FNV-1a 64-bit reference vectors.
 static_assert(base::fnv1a_64("") == 0xcbf29ce484222325ULL);
 static_assert(base::fnv1a_64("a") == 0xaf63dc4c8601ec8cULL);
@@ -39,6 +52,7 @@ static_assert(base::fnv1a_64("foobar") == 0x85944171f73967e8ULL);
 constexpr bool constexpr_str_view_checks() {
     base::StrView sv = "hello, engrave world!";
     if (sv.size() != 21 || sv.empty()) return false;
+    if (sv.front() != 'h' || sv.back() != '!' || sv[7] != 'e') return false;
     if (!sv.starts_with("hello") || !sv.starts_with('h')) return false;
     if (!sv.ends_with("world!") || !sv.ends_with('!')) return false;
     if (!sv.contains("engrave") || !sv.contains(',')) return false;
@@ -60,10 +74,17 @@ static_assert(constexpr_str_view_checks());
 constexpr int constexpr_array_span_checks() {
     base::Array a{10, 20, 30, 40};
     base::Span s(a);
-    auto mid = s.subspan(1, 2);
+    base::Span<int, 4> from_ptr(a.data(), 4);
+    base::Span<int, 4> from_it(a.data(), a.data() + 4);
+    base::Span<int, 4> from_rng(a);
+    base::Span<int> dyn = s;
+    base::Span<int, 4> from_dyn(dyn);
+    auto mid = dyn.subspan(1, 2);
     int sum = 0;
     for (int x : mid) sum += x;
-    return sum + a.front() + a.back();
+    if (from_ptr[0] != 10 || from_it.back() != 40 || from_rng.front() != 10 || from_dyn.first(2)[1] != 20) return -1;
+    if (dyn.first<2>()[1] != 20 || dyn.last<2>()[0] != 30 || dyn.subspan<1, 2>()[1] != 30) return -2;
+    return sum + a[0] + a[3];
 }
 
 static_assert(constexpr_array_span_checks() == 100);

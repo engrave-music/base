@@ -29,6 +29,7 @@ template <class T>
 }
 
 template <class T>
+    requires(TriviallyRelocatable<T>)
 [[nodiscard]] inline T *realloc_array(T *ptr, usize old_n, usize new_n) noexcept {
     if (old_n > (~usize(0)) / sizeof(T)) return nullptr;
     if (new_n == 0) {
