@@ -1,6 +1,7 @@
 // Deliberately includes ONLY <base/*.h> with ZERO C/C++ standard library
 // headers and compiles under -fno-exceptions -Wall -Wextra -Wpedantic -Werror.
 #include <base/base.h>
+#include <base/charconv.h>
 #include <base/json_reflect.h>
 #include <base/reflect.h>
 
@@ -41,6 +42,9 @@ static_assert(base::TriviallyRelocatable<base::JsonObject>);
 static_assert(sizeof(base::Json) == 32);
 static_assert(!base::is_constructible_v<base::Json, int *>);
 static_assert(base::SameAs<base::MakeIndexSeq<3>, base::IndexSeq<0, 1, 2>>);
+static_assert(base::CharconvInt<base::i32> && base::CharconvInt<base::u64> && !base::CharconvInt<bool> && !base::CharconvInt<char>);
+static_assert(base::CharconvFloat<base::f32> && base::CharconvFloat<base::f64> && !base::CharconvFloat<base::i32>);
+static_assert(base::CharconvNumber<base::i64> && base::CharconvNumber<base::f64>);
 
 constexpr int zero_std_switch(int v) noexcept {
     switch (v & 1) {
@@ -253,6 +257,40 @@ int main() {
     auto decoded = base::from_json<ZeroStdDto>("{\"count\":7,\"label\":\"ok\"}");
     if (!decoded || decoded->count != 7 || decoded->label.view() != "ok" || decoded->flag.has_value()) return 42;
     if (base::to_json(*decoded).view() != "{\"count\":7,\"label\":\"ok\"}") return 43;
+
+    // v0.6.0 smoke checks: charconv.h under -fno-exceptions and zero std headers.
+    auto pi32 = base::from_chars<base::i32>("-42");
+    auto pi64 = base::from_chars<base::i64>("ff", 16);
+    auto pu64 = base::from_chars<base::u64>("18446744073709551615");
+    auto pf32 = base::from_chars<base::f32>("1.5");
+    auto pf64 = base::from_chars<base::f64>("-2.25e+02");
+    if (!pi32 || *pi32 != -42 || !pi64 || *pi64 != 255 || !pu64 || *pu64 != ~base::u64{0}) return 44;
+    if (!pf32 || *pf32 != 1.5f || !pf64 || *pf64 != -225.0) return 45;
+
+    auto pfx_i = base::from_chars_prefix<base::i32>("123px");
+    auto pfx_f = base::from_chars_prefix<base::f64>("3.5em");
+    if (!pfx_i || pfx_i->value != 123 || pfx_i->rest != "px") return 46;
+    if (!pfx_f || pfx_f->value != 3.5 || pfx_f->rest != "em") return 47;
+
+    char cbuf[base::kMaxFloatChars];
+    auto ti = base::to_chars(base::Span<char>(cbuf), -42);
+    if (!ti || *ti != "-42") return 48;
+    auto tu = base::to_chars(base::Span<char>(cbuf), base::u64{255}, 16);
+    if (!tu || *tu != "ff") return 48;
+    auto tf32 = base::to_chars(base::Span<char>(cbuf), 1.5f);
+    if (!tf32 || *tf32 != "1.5") return 48;
+    auto tf64 = base::to_chars(base::Span<char>(cbuf), -0.0);
+    if (!tf64 || *tf64 != "-0") return 48;
+
+    base::StrBuf csb;
+    base::append_chars(csb, base::i32{-7});
+    csb.push_back(',');
+    base::append_chars(csb, base::u64{15}, 16);
+    csb.push_back(',');
+    base::append_chars(csb, 2.5f);
+    csb.push_back(',');
+    base::append_chars(csb, 0.25);
+    if (csb.view() != "-7,f,2.5,0.25") return 49;
 
     return 0;
 }

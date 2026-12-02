@@ -1,8 +1,9 @@
 #include "base/fmt.h"
 
 #include <charconv>
-#include <cmath>
 #include <system_error>
+
+#include "charconv_internal.h"
 
 namespace base {
 
@@ -186,17 +187,17 @@ std::to_chars_result to_chars_float(char *first, char *last, double abs_val, con
             return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
         }
         default: {
-            if (spec.precision >= 0) {
-                const int prec = spec.precision == 0 ? 1 : static_cast<int>(spec.precision);
-                return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
-            }
-            return std::to_chars(first, last, abs_val);
+            const int prec = spec.precision <= 0 ? 1 : static_cast<int>(spec.precision);
+            return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
         }
     }
 }
 
 void format_f64(StrBuf &out, double val, const FormatSpec &spec) {
-    const bool neg = std::signbit(val);
+    const u64 bits = __builtin_bit_cast(u64, val);
+    const bool neg = (bits >> 63) != 0;
+    const u32 exp_bits = static_cast<u32>((bits >> 52) & 0x7FFULL);
+    const u64 sig_bits = bits & ((u64{1} << 52) - 1ULL);
     const bool upper = spec.type == 'F' || spec.type == 'E' || spec.type == 'G';
 
     char prefix_buf[2];
@@ -210,35 +211,40 @@ void format_f64(StrBuf &out, double val, const FormatSpec &spec) {
     }
     const StrView prefix(prefix_buf, prefix_len);
 
-    if (std::isnan(val)) {
-        emit_aligned(out, prefix, upper ? StrView("NAN") : StrView("nan"), spec, true, false);
-        return;
-    }
-    if (std::isinf(val)) {
-        emit_aligned(out, prefix, upper ? StrView("INF") : StrView("inf"), spec, true, false);
+    if (exp_bits == 0x7FFu) {
+        if (sig_bits != 0) {
+            emit_aligned(out, prefix, upper ? StrView("NAN") : StrView("nan"), spec, true, false);
+        } else {
+            emit_aligned(out, prefix, upper ? StrView("INF") : StrView("inf"), spec, true, false);
+        }
         return;
     }
 
-    const double abs_val = neg ? -val : val;
+    const double abs_val = __builtin_bit_cast(double, bits & 0x7FFFFFFFFFFFFFFFULL);
 
     char stack_buf[512];
     String heap_buf;
     char *begin_ptr = stack_buf;
-    char *end_ptr = stack_buf + sizeof(stack_buf);
+    usize len = 0;
 
-    std::to_chars_result res = to_chars_float(begin_ptr, end_ptr, abs_val, spec);
-    if (res.ec == std::errc::value_too_large) {
-        usize cap = 1024;
-        while (res.ec == std::errc::value_too_large) {
-            heap_buf.resize_for_overwrite(cap);
-            begin_ptr = heap_buf.data();
-            end_ptr = begin_ptr + heap_buf.size();
-            res = to_chars_float(begin_ptr, end_ptr, abs_val, spec);
-            cap *= 2;
+    if (spec.type == '\0' && spec.precision < 0) {
+        char *end_written = detail::charconv::write_f64_to(stack_buf, abs_val);
+        len = static_cast<usize>(end_written - stack_buf);
+    } else {
+        char *end_ptr = stack_buf + sizeof(stack_buf);
+        std::to_chars_result res = to_chars_float(begin_ptr, end_ptr, abs_val, spec);
+        if (res.ec == std::errc::value_too_large) {
+            usize cap = 1024;
+            while (res.ec == std::errc::value_too_large) {
+                heap_buf.resize_for_overwrite(cap);
+                begin_ptr = heap_buf.data();
+                end_ptr = begin_ptr + heap_buf.size();
+                res = to_chars_float(begin_ptr, end_ptr, abs_val, spec);
+                cap *= 2;
+            }
         }
+        len = static_cast<usize>(res.ptr - begin_ptr);
     }
-
-    usize len = static_cast<usize>(res.ptr - begin_ptr);
 
     if (upper) {
         for (usize i = 0; i < len; ++i) {

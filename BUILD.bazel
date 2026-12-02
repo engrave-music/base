@@ -42,6 +42,8 @@ label_flag(
 cc_library(
     name = "base",
     srcs = [
+        "src/charconv.cpp",
+        "src/charconv_internal.h",
         "src/fmt.cpp",
         "src/json.cpp",
         "src/json_zmij.h",
@@ -49,6 +51,7 @@ cc_library(
         "src/sync.cpp",
         "src/thread.cpp",
         "src/time.cpp",
+        "src/zmij_internal.h",
     ],
     hdrs = [
         "include/base/algo.h",
@@ -56,6 +59,7 @@ cc_library(
         "include/base/array.h",
         "include/base/base.h",
         "include/base/box.h",
+        "include/base/charconv.h",
         "include/base/expected.h",
         "include/base/fmt.h",
         "include/base/fn.h",
@@ -93,6 +97,7 @@ cc_test(
     srcs = [
         "tests/alloc_reloc_box_test.cpp",
         "tests/allocators_test.cpp",
+        "tests/charconv_test.cpp",
         "tests/containers_test.cpp",
         "tests/fmt_sync_test.cpp",
         "tests/fn_algo_test.cpp",
