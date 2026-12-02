@@ -4,19 +4,33 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["LICENSE"])
 
+# Additive x86-64-v2 ISA baseline (SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/CX16/SAHF).
+# Uses additive -m* flags rather than -march=x86-64-v2 because Bazel places user
+# --copt flags before target copts, so -march= in copts would downgrade user
+# --copt=-march=x86-64-v3 / -march=native.
+ARCH_COPTS = select({
+    "@platforms//cpu:x86_64": [
+        "-msse4.2",
+        "-mpopcnt",
+        "-mcx16",
+        "-msahf",
+    ],
+    "//conditions:default": [],
+})
+
 LIB_COPTS = [
     "-Wall",
     "-Wextra",
     "-Wpedantic",
     "-Werror",
-]
+] + ARCH_COPTS
 
 TEST_COPTS = [
     "-Wall",
     "-Wextra",
     "-Wpedantic",
     "-Werror",
-]
+] + ARCH_COPTS
 
 cc_library(
     name = "allocator_hdr",
