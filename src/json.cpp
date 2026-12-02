@@ -3972,24 +3972,26 @@ bool JsonReader::read_dom(Json &out) {
 namespace detail {
 
 struct JsonFastAccess {
+    [[gnu::noinline]] static void session_enter(JsonWriter &w) noexcept {
+        if (!w.cur_.pos) w.attach_cursor();
+        ++w.fast_depth_;
+    }
+
+    [[gnu::noinline]] static void session_exit(JsonWriter &w) noexcept {
+        --w.fast_depth_;
+        if (w.fast_depth_ == 0 && w.cur_.pos) {
+            // Keep output synced so view() const is purely read-only, and clear cur_ so direct StrBuf fast paths never see a stale cursor.
+            StringBufAccess::sync(StrBufAccess::buffer(*w.out_), w.cur_);
+            w.cur_ = {};
+        }
+    }
+
     struct WriterSession {
         JsonWriter &w;
 
-        explicit WriterSession(JsonWriter &writer) noexcept : w(writer) {
-            if (!w.cur_.pos) w.attach_cursor();
-            ++w.fast_depth_;
-        }
+        explicit WriterSession(JsonWriter &writer) noexcept : w(writer) { session_enter(w); }
 
-        ~WriterSession() noexcept {
-            --w.fast_depth_;
-            if (w.fast_depth_ == 0 && w.cur_.pos) {
-                // Keep owned_ synced between calls so view() const is purely read-only; detach external StrBuf.
-                StringBufAccess::sync(StrBufAccess::buffer(*w.out_), w.cur_);
-                if (w.out_ != &w.owned_) {
-                    w.cur_ = {};
-                }
-            }
-        }
+        ~WriterSession() noexcept { session_exit(w); }
     };
 
     // Suspends an active cursor session around user callbacks (JsonCodec::write) so nested writes
@@ -4195,14 +4197,110 @@ struct JsonFastAccess {
         usize i = 0;
         if (!esc_slash && !esc_del) [[likely]] {
             // Single-pass copy-while-scanning fast path; maintains invariant: cur_end - dst >= (n - i) + 1.
+#if defined(__AVX2__)
+            if (n >= 32) {
+                const __m256i v20_256 = _mm256_set1_epi8(0x20);
+                const __m256i vq_256 = _mm256_set1_epi8('"');
+                const __m256i vb_256 = _mm256_set1_epi8('\\');
+                while (i < n) {
+                    u32 mask = 0;
+                    __m256i vchunk;
+                    while (i + 64 <= n) {
+                        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+                        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i + 32));
+                        const __m256i m0 = _mm256_or_si256(_mm256_cmpgt_epi8(v20_256, v0),
+                                                           _mm256_or_si256(_mm256_cmpeq_epi8(v0, vq_256), _mm256_cmpeq_epi8(v0, vb_256)));
+                        const __m256i m1 = _mm256_or_si256(_mm256_cmpgt_epi8(v20_256, v1),
+                                                           _mm256_or_si256(_mm256_cmpeq_epi8(v1, vq_256), _mm256_cmpeq_epi8(v1, vb_256)));
+                        if (_mm256_movemask_epi8(_mm256_or_si256(m0, m1)) == 0) [[likely]] {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), v0);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 32), v1);
+                            i += 64;
+                            dst += 64;
+                            continue;
+                        }
+                        mask = static_cast<u32>(_mm256_movemask_epi8(m0));
+                        if (mask != 0) {
+                            vchunk = v0;
+                        } else {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), v0);
+                            i += 32;
+                            dst += 32;
+                            vchunk = v1;
+                            mask = static_cast<u32>(_mm256_movemask_epi8(m1));
+                        }
+                        goto drain_avx2_chunk;
+                    }
+                    while (i + 32 <= n) {
+                        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+                        const __m256i m = _mm256_or_si256(_mm256_cmpgt_epi8(v20_256, v),
+                                                          _mm256_or_si256(_mm256_cmpeq_epi8(v, vq_256), _mm256_cmpeq_epi8(v, vb_256)));
+                        mask = static_cast<u32>(_mm256_movemask_epi8(m));
+                        if (mask == 0) [[likely]] {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), v);
+                            i += 32;
+                            dst += 32;
+                            continue;
+                        }
+                        vchunk = v;
+                        goto drain_avx2_chunk;
+                    }
+                    break;
+
+                drain_avx2_chunk:
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), vchunk);
+                    const usize chunk_start = i;
+                    const usize chunk_end = i + 32;
+                    unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    dst += bit;
+                    i += bit;
+                    for (;;) {
+                        const usize target = chunk_start + bit;
+                        while (i < target) {
+                            *dst++ = p[i++];
+                        }
+                        const u8 c = static_cast<u8>(p[i]);
+                        if (c < 0x80u) [[likely]] {
+                            if (static_cast<usize>(cur_end - dst) < (n - i) + 7) [[unlikely]] {
+                                w.cur_.pos = dst;
+                                ensure_space(w, (n - i) + 64);
+                                dst = w.cur_.pos;
+                                cur_end = w.cur_.end;
+                            }
+                            dst = write_ascii_escape_to(dst, c);
+                            ++i;
+                            mask &= mask - 1u;
+                        } else if (!repair) {
+                            do {
+                                *dst++ = p[i++];
+                            } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
+                            if (i >= chunk_end) break;
+                            mask &= ~((u32{1} << static_cast<unsigned>(i - chunk_start)) - 1u);
+                        } else {
+                            i = write_utf8_run_cur(w, p, n, i, dst);
+                            dst = w.cur_.pos;
+                            cur_end = w.cur_.end;
+                            if (i >= chunk_end) break;
+                            mask &= ~((u32{1} << static_cast<unsigned>(i - chunk_start)) - 1u);
+                        }
+                        if (mask == 0) break;
+                        bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    }
+                    while (i < chunk_end) {
+                        *dst++ = p[i++];
+                    }
+                }
+            }
+#endif
 #if defined(__SSE2__)
-            if (n >= 16) {
+            if (i + 16 <= n) {
                 const __m128i v20 = _mm_set1_epi8(0x20);
                 const __m128i vq = _mm_set1_epi8('"');
                 const __m128i vb = _mm_set1_epi8('\\');
                 while (i < n) {
                     unsigned mask = 0;
                     __m128i vchunk;
+#if !defined(__AVX2__)
                     while (i + 32 <= n) {
                         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
                         const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i + 16));
@@ -4229,6 +4327,7 @@ struct JsonFastAccess {
                         }
                         goto drain_sse2_chunk;
                     }
+#endif
                     while (i + 16 <= n) {
                         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
                         const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
@@ -4406,6 +4505,303 @@ struct JsonFastAccess {
         }
         *dst++ = '"';
         w.cur_.pos = dst;
+    }
+
+    [[gnu::always_inline]] static inline void sync_known_long(String &buf, char *base_p, char *dst) noexcept {
+        if (!buf.is_long() || buf.data() != base_p) __builtin_unreachable();
+        StringBufAccess::sync(buf, StringBufAccess::Cursor{base_p, dst, nullptr});
+    }
+
+    [[gnu::always_inline]] static inline char *write_u32_lt10000_to(char *dst, u32 uv) noexcept {
+        if (uv < 10u) [[likely]] {
+            *dst = static_cast<char>('0' + uv);
+            return dst + 1;
+        }
+        if (uv < 100u) [[likely]] {
+            const u32 idx = uv * 2u;
+            __builtin_memcpy(dst, kDigits100 + idx, 2);
+            return dst + 2;
+        }
+        const u32 hi = uv / 100u;
+        const u32 lo = (uv % 100u) * 2u;
+        if (hi >= 10u) {
+            const u32 hidx = hi * 2u;
+            __builtin_memcpy(dst, kDigits100 + hidx, 2);
+            __builtin_memcpy(dst + 2, kDigits100 + lo, 2);
+            return dst + 4;
+        }
+        dst[0] = static_cast<char>('0' + hi);
+        __builtin_memcpy(dst + 1, kDigits100 + lo, 2);
+        return dst + 3;
+    }
+
+    // Compact-mode prefix emitter for direct StrBuf fast paths (caller guarantees >= 1 spare byte for ',').
+    [[gnu::always_inline]] static inline char *before_value_compact(JsonWriter &w, char *dst) noexcept {
+        if (w.after_key_) [[likely]] {
+            if (!w.stack_.empty()) [[likely]] {
+                w.after_key_ = false;
+            }
+            return dst;
+        }
+        if (!w.stack_.empty()) {
+            u8 &top = w.stack_.back();
+            detail::debug_assert((top & 0x01u) == 0);
+            if ((top & 0x02u) != 0) {
+                *dst++ = ',';
+            } else {
+                top |= 0x02u;
+            }
+        }
+        return dst;
+    }
+
+    [[gnu::noinline]] static void finish_u64_large(String &buf, char *base_p, char *dst, u64 uv) noexcept {
+        dst = write_u64_to(dst, uv);
+        sync_known_long(buf, base_p, dst);
+    }
+
+    [[gnu::noinline]] static void finish_f64_zmij(String &buf, char *base_p, char *dst, f64 v) noexcept {
+        if (!std::isfinite(v)) [[unlikely]] {
+            __builtin_memcpy(dst, "null", 4);
+            dst += 4;
+        } else {
+            dst = detail::zmij::write_f64(dst, v);
+        }
+        sync_known_long(buf, base_p, dst);
+    }
+
+    [[gnu::noinline]] static void write_literal_slow(JsonWriter &w, const char *lit, usize n) {
+        WriterSession sess(w);
+        before_value_cur(w);
+        put_bytes(w, lit, n);
+    }
+
+    [[gnu::noinline]] static void write_i64_slow(JsonWriter &w, i64 v) {
+        WriterSession sess(w);
+        before_value_cur(w);
+        write_i64_cur(w, v);
+    }
+
+    [[gnu::noinline]] static void write_u64_slow(JsonWriter &w, u64 v) {
+        WriterSession sess(w);
+        before_value_cur(w);
+        write_u64_cur(w, v);
+    }
+
+    [[gnu::noinline]] static void write_f64_slow(JsonWriter &w, f64 v) {
+        WriterSession sess(w);
+        before_value_cur(w);
+        write_f64_cur(w, v);
+    }
+
+    [[gnu::noinline]] static void write_string_aliased(JsonWriter &w, const char *p, usize n) {
+        String copy(p, n);
+        write_string_slow(w, copy.data(), copy.size());
+    }
+
+    [[gnu::noinline]] static void write_string_slow(JsonWriter &w, const char *p, usize n) {
+        const StrView s(p, n);
+        if (aliases_output(w, s)) [[unlikely]] {
+            write_string_aliased(w, p, n);
+            return;
+        }
+        WriterSession sess(w);
+        before_value_cur(w);
+        write_escaped_string_cur(w, s);
+    }
+
+    [[gnu::noinline]] static void write_raw_aliased(JsonWriter &w, const char *p, usize n) {
+        String copy(p, n);
+        write_raw_slow(w, copy.data(), copy.size());
+    }
+
+    [[gnu::noinline]] static void write_raw_slow(JsonWriter &w, const char *p, usize n) {
+        const StrView raw_json(p, n);
+        if (aliases_output(w, raw_json)) [[unlikely]] {
+            write_raw_aliased(w, p, n);
+            return;
+        }
+        WriterSession sess(w);
+        before_value_cur(w);
+        put_bytes(w, p, n);
+    }
+
+    [[gnu::noinline]] static void begin_container_slow(JsonWriter &w, char ch, u8 frame) {
+        WriterSession sess(w);
+        before_value_cur(w);
+        put_char(w, ch);
+        w.stack_.push_back(frame);
+    }
+
+    [[gnu::noinline]] static void end_container_slow(JsonWriter &w, char ch) {
+        WriterSession sess(w);
+        if (ch == '}') w.after_key_ = false;
+        if (!w.stack_.empty()) {
+            const u8 top = w.stack_.back();
+            w.stack_.pop_back();
+            if (w.opts_.indent >= 0 && (top & 0x02u) != 0) {
+                put_char(w, '\n');
+                write_indent_cur(w, w.stack_.size());
+            }
+        }
+        put_char(w, ch);
+    }
+
+    [[gnu::noinline]] static void key_aliased(JsonWriter &w, const char *p, usize n) {
+        String copy(p, n);
+        key_slow(w, copy.data(), copy.size());
+    }
+
+    [[gnu::noinline]] static void key_slow(JsonWriter &w, const char *p, usize n) {
+        const StrView k(p, n);
+        if (aliases_output(w, k)) [[unlikely]] {
+            key_aliased(w, p, n);
+            return;
+        }
+        WriterSession sess(w);
+        if (!w.stack_.empty()) {
+            u8 &top = w.stack_.back();
+            if ((top & 0x02u) != 0) {
+                put_char(w, ',');
+                if (w.opts_.indent >= 0) {
+                    put_char(w, '\n');
+                    write_indent_cur(w, w.stack_.size());
+                }
+            } else {
+                top |= 0x02u;
+                if (w.opts_.indent >= 0) {
+                    put_char(w, '\n');
+                    write_indent_cur(w, w.stack_.size());
+                }
+            }
+        }
+        write_escaped_string_cur(w, k);
+        put_char(w, ':');
+        if (w.opts_.indent >= 0) {
+            put_char(w, ' ');
+        }
+        w.after_key_ = true;
+    }
+
+    // Fast compact emitter for short unescaped ASCII keys/strings (0..15B).
+    // Validates input FIRST (before loading buf/stack pointers) using one shared 128-bit SSE2 check on x86-64
+    // (<= 3 volatile XMMs, fits in Win64 volatile GPRs -> zero callee-saved pushes).
+    // Since clean ASCII cannot contain '\0' at buf[len] and no reallocation occurs (cap - len >= n + overhead),
+    // any slice of view() is strictly disjoint from dst.
+    template <bool IsKey>
+    [[gnu::always_inline]] static inline bool try_emit_short_str_compact(JsonWriter &w, const char *p, usize n) noexcept {
+        if (n > 15) [[unlikely]]
+            return false;
+
+        if (n > 0) [[likely]] {
+#if defined(__SSE2__)
+            __m128i v;
+            if (n >= 4) [[likely]] {
+                if (n <= 7) [[likely]] {
+                    u32 a = 0;
+                    u32 b = 0;
+                    __builtin_memcpy(&a, p, 4);
+                    __builtin_memcpy(&b, p + n - 4, 4);
+                    const u64 combined = static_cast<u64>(a) | (static_cast<u64>(b) << 32);
+                    v = _mm_set1_epi64x(static_cast<long long>(combined));
+                } else {
+                    const u64 w0 = load_u64_unaligned(p);
+                    const u64 w1 = load_u64_unaligned(p + n - 8);
+                    v = _mm_set_epi64x(static_cast<long long>(w1), static_cast<long long>(w0));
+                }
+            } else {
+                const u32 c0 = static_cast<u8>(p[0]);
+                const u32 c1 = static_cast<u8>(p[n >> 1]);
+                const u32 c2 = static_cast<u8>(p[n - 1]);
+                const u32 packed = c0 | (c1 << 8) | (c2 << 16) | 0x20000000u;
+                v = _mm_set1_epi32(static_cast<int>(packed));
+            }
+            const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, _mm_set1_epi8(0x20)),
+                                           _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+            if (_mm_movemask_epi8(m) != 0) [[unlikely]]
+                return false;
+#else
+            if (n >= 4) [[likely]] {
+                if (n <= 7) [[likely]] {
+                    u32 a = 0;
+                    u32 b = 0;
+                    __builtin_memcpy(&a, p, 4);
+                    __builtin_memcpy(&b, p + n - 4, 4);
+                    if (swar_string_stop(static_cast<u64>(a) | (static_cast<u64>(b) << 32)) != 0) [[unlikely]]
+                        return false;
+                } else {
+                    const u64 w0 = load_u64_unaligned(p);
+                    const u64 w1 = load_u64_unaligned(p + n - 8);
+                    if ((swar_string_stop(w0) | swar_string_stop(w1)) != 0) [[unlikely]]
+                        return false;
+                }
+            } else {
+                const u64 c0 = static_cast<u8>(p[0]);
+                const u64 c1 = static_cast<u8>(p[n >> 1]);
+                const u64 c2 = static_cast<u8>(p[n - 1]);
+                if (swar_string_stop(c0 | (c1 << 8) | (c2 << 16) | 0x2020202020000000ULL) != 0) [[unlikely]]
+                    return false;
+            }
+#endif
+        }
+
+        String &buf = StrBufAccess::buffer(*w.out_);
+        if (!buf.is_long()) [[unlikely]]
+            return false;
+        char *const base_p = buf.data();
+        const usize len = buf.size();
+        const usize cap = buf.capacity();
+        constexpr usize kOverhead = IsKey ? 4u : 3u;
+        if (cap - len < n + kOverhead) [[unlikely]]
+            return false;
+
+        char *dst = base_p + len;
+        if constexpr (IsKey) {
+            if (!w.stack_.empty()) [[likely]] {
+                u8 &top = w.stack_.back();
+                if ((top & 0x02u) != 0) {
+                    *dst++ = ',';
+                } else {
+                    top |= 0x02u;
+                }
+            }
+        } else {
+            dst = before_value_compact(w, dst);
+        }
+        *dst++ = '"';
+
+        if (n >= 4) [[likely]] {
+            if (n <= 7) [[likely]] {
+                u32 a = 0;
+                u32 b = 0;
+                __builtin_memcpy(&a, p, 4);
+                __builtin_memcpy(&b, p + n - 4, 4);
+                __builtin_memcpy(dst, &a, 4);
+                __builtin_memcpy(dst + n - 4, &b, 4);
+            } else {
+                const u64 w0 = load_u64_unaligned(p);
+                const u64 w1 = load_u64_unaligned(p + n - 8);
+                __builtin_memcpy(dst, &w0, 8);
+                __builtin_memcpy(dst + n - 8, &w1, 8);
+            }
+            dst += n;
+        } else if (n > 0) [[likely]] {
+            dst[0] = p[0];
+            dst[n >> 1] = p[n >> 1];
+            dst[n - 1] = p[n - 1];
+            dst += n;
+        }
+
+        if constexpr (IsKey) {
+            dst[0] = '"';
+            dst[1] = ':';
+            dst += 2;
+            w.after_key_ = true;
+        } else {
+            *dst++ = '"';
+        }
+        sync_known_long(buf, base_p, dst);
+        return true;
     }
 
     static inline void write_f64_cur(JsonWriter &w, f64 v) {
@@ -4754,11 +5150,18 @@ struct JsonFastAccess {
         return true;
     }
 
+    enum class ArrayOpenStatus : u8 { Error = 0, Empty = 1, HasElements = 2 };
+
+    [[gnu::noinline]] static ArrayOpenStatus open_array_text_fast(JsonReader &r, const char *&cur_io, const char *end) noexcept;
+    [[gnu::noinline]] static bool fail_vec_elem_text(JsonReader &r, JsonDecodeError &err, usize idx);
     template <class T, class FastElemFn, class SlowElemFn>
-    static bool decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem, SlowElemFn &&slow_elem);
+    [[gnu::noinline]] static bool decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem,
+                                                       SlowElemFn &&slow_elem);
     static bool decode_vec_nested_text(JsonReader &r, const char *&cur_io, const char *end, const JsonFieldDesc &f, void *member,
                                        JsonDecodeError &err);
-    static bool decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err);
+    [[gnu::noinline]] static bool decode_direct_text_opt_field(JsonReader &r, const JsonFieldDesc &f, unsigned char *member,
+                                                               JsonDecodeError &err);
+    [[gnu::noinline]] static bool decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err);
     template <bool Wide>
     static bool decode_object_text_body(JsonReader &r, const char *&cur_io, const char *end, const JsonObjectDesc &desc, void *obj,
                                         JsonDecodeError &err, usize obj_start);
@@ -4778,132 +5181,300 @@ void JsonWriter::attach_cursor() noexcept { cur_ = detail::StringBufAccess::atta
 void JsonWriter::grow_cursor(usize need) { detail::StringBufAccess::grow(detail::StrBufAccess::buffer(*out_), cur_, need); }
 
 void JsonWriter::write_null() {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::put_bytes(*this, "null", 4);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 5) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                __builtin_memcpy(dst, "null", 4);
+                dst += 4;
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_literal_slow(*this, "null", 4);
 }
 
 void JsonWriter::write_bool(bool v) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::write_bool_cur(*this, v);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 6) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                if (v) {
+                    __builtin_memcpy(dst, "true", 4);
+                    dst += 4;
+                } else {
+                    __builtin_memcpy(dst, "false", 5);
+                    dst += 5;
+                }
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_literal_slow(*this, v ? "true" : "false", v ? 4 : 5);
 }
 
 void JsonWriter::write_i64(i64 v) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::write_i64_cur(*this, v);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 24) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                u64 uv = static_cast<u64>(v);
+                if (v < 0) {
+                    *dst++ = '-';
+                    uv = 0ULL - uv;
+                }
+                if (uv < 10000ULL) [[likely]] {
+                    dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, static_cast<u32>(uv));
+                    detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                    return;
+                }
+                detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, uv);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_i64_slow(*this, v);
 }
 
 void JsonWriter::write_u64(u64 v) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::write_u64_cur(*this, v);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 24) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                if (v < 10000ULL) [[likely]] {
+                    dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, static_cast<u32>(v));
+                    detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                    return;
+                }
+                detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, v);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_u64_slow(*this, v);
 }
 
-void JsonWriter::write_int(int v) { write_i64(static_cast<i64>(v)); }
+void JsonWriter::write_int(int v) {
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 16) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                u32 uv = static_cast<u32>(v);
+                if (v < 0) {
+                    *dst++ = '-';
+                    uv = 0u - uv;
+                }
+                if (uv < 10000u) [[likely]] {
+                    dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, uv);
+                    detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                    return;
+                }
+                detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, static_cast<u64>(uv));
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_i64_slow(*this, static_cast<i64>(v));
+}
 
 void JsonWriter::write_f64(f64 v) {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::write_f64_cur(*this, v);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= detail::zmij::kDoubleBufferSize + 1) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                const u64 bits = __builtin_bit_cast(u64, v);
+                if (bits == 0) {
+                    *dst++ = '0';
+                    detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                    return;
+                }
+                const u64 abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+                const u32 exp_bits = static_cast<u32>(abs_bits >> 52);
+                if (static_cast<u32>(exp_bits - 1023u) <= 19u) {
+                    const u32 shift = 1075u - exp_bits;
+                    const u64 full_sig = (u64{1} << 52) | (abs_bits & ((u64{1} << 52) - 1u));
+                    if ((full_sig & ((u64{1} << shift) - 1u)) == 0) {
+                        const u64 iv = full_sig >> shift;
+                        if (iv < 10000ULL) [[likely]] {
+                            if ((bits >> 63) != 0) *dst++ = '-';
+                            dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, static_cast<u32>(iv));
+                            detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                            return;
+                        }
+                        if (iv < 1000000ULL) {
+                            if ((bits >> 63) != 0) *dst++ = '-';
+                            detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, iv);
+                            return;
+                        }
+                    }
+                }
+                detail::JsonFastAccess::finish_f64_zmij(buf, base_p, dst, v);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::write_f64_slow(*this, v);
 }
 
 void JsonWriter::write_string(StrView s) {
-    String copy;
-    if (detail::JsonFastAccess::aliases_output(*this, s)) {
-        copy = String(s);
-        s = copy.view();
+    const char *const p = s.data();
+    const usize n = s.size();
+    const u32 flags =
+        (~static_cast<u32>(opts_.indent) >> 31) | static_cast<u32>(opts_.escape_slash) | static_cast<u32>(opts_.escape_del) | fast_depth_;
+    if (flags == 0) [[likely]] {
+        if (detail::JsonFastAccess::try_emit_short_str_compact<false>(*this, p, n)) [[likely]] {
+            return;
+        }
     }
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::write_escaped_string_cur(*this, s);
+    detail::JsonFastAccess::write_string_slow(*this, p, n);
 }
 
 void JsonWriter::write_raw(StrView raw_json) {
-    String copy;
-    if (detail::JsonFastAccess::aliases_output(*this, raw_json)) {
-        copy = String(raw_json);
-        raw_json = copy.view();
+    const char *const p = raw_json.data();
+    const usize n = raw_json.size();
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= n + 1 && !view_aliases_string(raw_json, buf)) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                if (n > 0) {
+                    __builtin_memcpy(dst, p, n);
+                    dst += n;
+                }
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                return;
+            }
+        }
     }
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::put_bytes(*this, raw_json.data(), raw_json.size());
+    detail::JsonFastAccess::write_raw_slow(*this, p, n);
 }
 
 void JsonWriter::begin_array() {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::put_char(*this, '[');
-    stack_.push_back(0x00u);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0 && stack_.size() < stack_.capacity()) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 2) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                *dst++ = '[';
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                static constexpr u8 kArrFrame = 0x00u;
+                (void) stack_.try_push_back(kArrFrame);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::begin_container_slow(*this, '[', 0x00u);
 }
 
 void JsonWriter::end_array() {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) == 0);
-    detail::JsonFastAccess::WriterSession sess(*this);
-    if (!stack_.empty()) {
-        const u8 top = stack_.back();
-        stack_.pop_back();
-        if (opts_.indent >= 0 && (top & 0x02u) != 0) {
-            detail::JsonFastAccess::put_char(*this, '\n');
-            detail::JsonFastAccess::write_indent_cur(*this, stack_.size());
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 1) [[likely]] {
+                if (!stack_.empty()) [[likely]] {
+                    stack_.pop_back();
+                }
+                char *dst = base_p + len;
+                *dst++ = ']';
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                return;
+            }
         }
     }
-    detail::JsonFastAccess::put_char(*this, ']');
+    detail::JsonFastAccess::end_container_slow(*this, ']');
 }
 
 void JsonWriter::begin_object() {
-    detail::JsonFastAccess::WriterSession sess(*this);
-    detail::JsonFastAccess::before_value_cur(*this);
-    detail::JsonFastAccess::put_char(*this, '{');
-    stack_.push_back(0x01u);
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0 && stack_.size() < stack_.capacity()) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 2) [[likely]] {
+                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                *dst++ = '{';
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                static constexpr u8 kObjFrame = 0x01u;
+                (void) stack_.try_push_back(kObjFrame);
+                return;
+            }
+        }
+    }
+    detail::JsonFastAccess::begin_container_slow(*this, '{', 0x01u);
 }
 
 void JsonWriter::key(StrView k) {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
-    String copy;
-    if (detail::JsonFastAccess::aliases_output(*this, k)) {
-        copy = String(k);
-        k = copy.view();
-    }
-    detail::JsonFastAccess::WriterSession sess(*this);
-    if (!stack_.empty()) {
-        u8 &top = stack_.back();
-        if ((top & 0x02u) != 0) {
-            detail::JsonFastAccess::put_char(*this, ',');
-            if (opts_.indent >= 0) {
-                detail::JsonFastAccess::put_char(*this, '\n');
-                detail::JsonFastAccess::write_indent_cur(*this, stack_.size());
-            }
-        } else {
-            top |= 0x02u;
-            if (opts_.indent >= 0) {
-                detail::JsonFastAccess::put_char(*this, '\n');
-                detail::JsonFastAccess::write_indent_cur(*this, stack_.size());
-            }
+    const char *const p = k.data();
+    const usize n = k.size();
+    const u32 flags =
+        (~static_cast<u32>(opts_.indent) >> 31) | static_cast<u32>(opts_.escape_slash) | static_cast<u32>(opts_.escape_del) | fast_depth_;
+    if (flags == 0) [[likely]] {
+        if (detail::JsonFastAccess::try_emit_short_str_compact<true>(*this, p, n)) [[likely]] {
+            return;
         }
     }
-    detail::JsonFastAccess::write_escaped_string_cur(*this, k);
-    detail::JsonFastAccess::put_char(*this, ':');
-    if (opts_.indent >= 0) {
-        detail::JsonFastAccess::put_char(*this, ' ');
-    }
-    after_key_ = true;
+    detail::JsonFastAccess::key_slow(*this, p, n);
 }
 
 void JsonWriter::end_object() {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
-    detail::JsonFastAccess::WriterSession sess(*this);
-    after_key_ = false;
-    if (!stack_.empty()) {
-        const u8 top = stack_.back();
-        stack_.pop_back();
-        if (opts_.indent >= 0 && (top & 0x02u) != 0) {
-            detail::JsonFastAccess::put_char(*this, '\n');
-            detail::JsonFastAccess::write_indent_cur(*this, stack_.size());
+    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+        String &buf = detail::StrBufAccess::buffer(*out_);
+        if (buf.is_long()) [[likely]] {
+            char *const base_p = buf.data();
+            const usize len = buf.size();
+            const usize cap = buf.capacity();
+            if (cap - len >= 1) [[likely]] {
+                after_key_ = false;
+                if (!stack_.empty()) [[likely]] {
+                    stack_.pop_back();
+                }
+                char *dst = base_p + len;
+                *dst++ = '}';
+                detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                return;
+            }
         }
     }
-    detail::JsonFastAccess::put_char(*this, '}');
+    detail::JsonFastAccess::end_container_slow(*this, '}');
 }
 
 void JsonWriter::write_dom(const Json &value) {
@@ -4981,11 +5552,15 @@ usize find_field_with_hint(Span<const JsonFieldDesc> fields, StrView key, usize 
 
 namespace {
 
-inline bool decode_text_u32(JsonReader &r, u32 &out, JsonDecodeError &err) noexcept {
+[[gnu::noinline]] bool decode_text_i64(JsonReader &r, i64 &out) noexcept { return r.read_i64(out); }
+
+[[gnu::noinline]] bool decode_text_u64(JsonReader &r, u64 &out) noexcept { return r.read_u64(out); }
+
+[[gnu::noinline]] bool decode_text_u32(JsonReader &r, u32 &out, JsonDecodeError &err) noexcept {
     JsonFastAccess::skip_ws_fast(r);
     const usize start = r.offset();
     u64 v = 0;
-    if (!r.read_u64(v)) return false;
+    if (!decode_text_u64(r, v)) return false;
     if (v > 0xFFFFFFFFULL) {
         err.code = JsonErrorCode::NumberOutOfRange;
         err.offset = start;
@@ -4996,7 +5571,7 @@ inline bool decode_text_u32(JsonReader &r, u32 &out, JsonDecodeError &err) noexc
     return true;
 }
 
-inline bool decode_text_f32(JsonReader &r, f32 &out, JsonDecodeError &err) noexcept {
+[[gnu::noinline]] bool decode_text_f32(JsonReader &r, f32 &out, JsonDecodeError &err) noexcept {
     JsonFastAccess::skip_ws_fast(r);
     const usize start = r.offset();
     f64 v = 0.0;
@@ -5018,7 +5593,7 @@ inline bool decode_text_f32(JsonReader &r, f32 &out, JsonDecodeError &err) noexc
     return true;
 }
 
-inline bool decode_text_f64(JsonReader &r, f64 &out, JsonDecodeError &err) noexcept {
+[[gnu::noinline]] bool decode_text_f64(JsonReader &r, f64 &out, JsonDecodeError &err) noexcept {
     JsonFastAccess::skip_ws_fast(r);
     const usize start = r.offset();
     f64 v = 0.0;
@@ -5030,21 +5605,6 @@ inline bool decode_text_f64(JsonReader &r, f64 &out, JsonDecodeError &err) noexc
         return false;
     }
     out = v;
-    return true;
-}
-
-template <class T, class ReadFn>
-inline bool decode_text_opt(JsonReader &r, Optional<T> &opt, ReadFn &&read_elem) {
-    JsonFastAccess::skip_ws_fast(r);
-    const StrView in = r.input();
-    if (r.offset() < in.size() && in[r.offset()] == 'n') {
-        if (!r.read_null()) return false;
-        opt.reset();
-        return true;
-    }
-    T v{};
-    if (!read_elem(v)) return false;
-    opt.emplace(base::move(v));
     return true;
 }
 
@@ -5231,19 +5791,16 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
 
 } // namespace
 
-template <class T, class FastElemFn, class SlowElemFn>
-bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem,
-                                          SlowElemFn &&slow_elem) {
-    vec.clear();
+JsonFastAccess::ArrayOpenStatus JsonFastAccess::open_array_text_fast(JsonReader &r, const char *&cur_io, const char *end) noexcept {
     if (r.has_error()) [[unlikely]]
-        return false;
+        return ArrayOpenStatus::Error;
     const char *const p = r.input_.data();
-    const char *cur = p + r.pos_;
-    const char *const end = p + r.input_.size();
+    const char *cur = cur_io;
     skip_ws_ptr(cur, end);
     if (cur >= end || *cur != '[' || r.depth_ >= r.opts_.max_depth) [[unlikely]] {
         r.pos_ = static_cast<usize>(cur - p);
-        return r.begin_array();
+        (void) r.begin_array();
+        return ArrayOpenStatus::Error;
     }
     ++r.depth_;
     ++cur;
@@ -5251,17 +5808,39 @@ bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecode
     if (cur >= end) [[unlikely]] {
         r.pos_ = static_cast<usize>(cur - p);
         r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated array");
-        return false;
+        return ArrayOpenStatus::Error;
     }
     if (*cur == ']') {
         r.pos_ = static_cast<usize>(cur - p) + 1;
         if (r.depth_ > 0) --r.depth_;
-        return true;
+        cur_io = cur + 1;
+        return ArrayOpenStatus::Empty;
     }
     if (*cur == ',') [[unlikely]] {
         r.pos_ = static_cast<usize>(cur - p);
         r.fail_here(JsonErrorCode::UnexpectedChar, "unexpected ',' at start of array");
-        return false;
+        return ArrayOpenStatus::Error;
+    }
+    cur_io = cur;
+    return ArrayOpenStatus::HasElements;
+}
+
+bool JsonFastAccess::fail_vec_elem_text(JsonReader &r, JsonDecodeError &err, usize idx) {
+    if (!err) populate_from_reader(r, err);
+    err.prepend_index(idx);
+    return false;
+}
+
+template <class T, class FastElemFn, class SlowElemFn>
+bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecodeError &err, FastElemFn &&fast_elem,
+                                          SlowElemFn &&slow_elem) {
+    vec.clear();
+    const char *const p = r.input_.data();
+    const char *cur = p + r.pos_;
+    const char *const end = p + r.input_.size();
+    const ArrayOpenStatus open = open_array_text_fast(r, cur, end);
+    if (open != ArrayOpenStatus::HasElements) {
+        return open == ArrayOpenStatus::Empty;
     }
 
     usize idx = 0;
@@ -5270,9 +5849,7 @@ bool JsonFastAccess::decode_vec_text_fast(JsonReader &r, Vec<T> &vec, JsonDecode
             r.pos_ = static_cast<usize>(cur - p);
             T &elem = vec.emplace_back();
             if (!slow_elem(elem)) {
-                if (!err) populate_from_reader(r, err);
-                err.prepend_index(idx);
-                return false;
+                return fail_vec_elem_text(r, err, idx);
             }
             cur = p + r.pos_;
         }
@@ -5368,40 +5945,69 @@ bool JsonFastAccess::decode_vec_nested_text(JsonReader &r, const char *&cur_io, 
     }
 }
 
-bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
-    unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
+bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonFieldDesc &f, unsigned char *member, JsonDecodeError &err) {
+    skip_ws_fast(r);
+    const StrView in = r.input();
+    if (r.offset() < in.size() && in[r.offset()] == 'n') {
+        if (!r.read_null()) return false;
+        switch (f.kind) {
+            case JsonFieldKind::OptBool: reinterpret_cast<Optional<bool> *>(member)->reset(); return true;
+            case JsonFieldKind::OptI32: reinterpret_cast<Optional<i32> *>(member)->reset(); return true;
+            case JsonFieldKind::OptI64: reinterpret_cast<Optional<i64> *>(member)->reset(); return true;
+            case JsonFieldKind::OptU32: reinterpret_cast<Optional<u32> *>(member)->reset(); return true;
+            case JsonFieldKind::OptU64: reinterpret_cast<Optional<u64> *>(member)->reset(); return true;
+            case JsonFieldKind::OptF32: reinterpret_cast<Optional<f32> *>(member)->reset(); return true;
+            case JsonFieldKind::OptF64: reinterpret_cast<Optional<f64> *>(member)->reset(); return true;
+            case JsonFieldKind::OptBaseString: reinterpret_cast<Optional<String> *>(member)->reset(); return true;
+            case JsonFieldKind::OptNestedObject: f.mutate_fn(member, true); return true;
+            default: base::unreachable();
+        }
+    }
     switch (f.kind) {
-        case JsonFieldKind::Bool: return r.read_bool(*reinterpret_cast<bool *>(member));
-        case JsonFieldKind::I32: return r.read_int(*reinterpret_cast<i32 *>(member));
-        case JsonFieldKind::I64: return r.read_i64(*reinterpret_cast<i64 *>(member));
-        case JsonFieldKind::U32: return decode_text_u32(r, *reinterpret_cast<u32 *>(member), err);
-        case JsonFieldKind::U64: return r.read_u64(*reinterpret_cast<u64 *>(member));
-        case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
-        case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
-        case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
-        case JsonFieldKind::OptBool:
-            return decode_text_opt(r, *reinterpret_cast<Optional<bool> *>(member), [&](bool &v) { return r.read_bool(v); });
-        case JsonFieldKind::OptI32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<i32> *>(member), [&](i32 &v) { return r.read_int(v); });
-        case JsonFieldKind::OptI64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<i64> *>(member), [&](i64 &v) { return r.read_i64(v); });
-        case JsonFieldKind::OptU32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<u32> *>(member), [&](u32 &v) { return decode_text_u32(r, v, err); });
-        case JsonFieldKind::OptU64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<u64> *>(member), [&](u64 &v) { return r.read_u64(v); });
-        case JsonFieldKind::OptF32:
-            return decode_text_opt(r, *reinterpret_cast<Optional<f32> *>(member), [&](f32 &v) { return decode_text_f32(r, v, err); });
-        case JsonFieldKind::OptF64:
-            return decode_text_opt(r, *reinterpret_cast<Optional<f64> *>(member), [&](f64 &v) { return decode_text_f64(r, v, err); });
+        case JsonFieldKind::OptBool: {
+            bool v{};
+            if (!r.read_bool(v)) return false;
+            reinterpret_cast<Optional<bool> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptI32: {
+            i32 v{};
+            if (!r.read_int(v)) return false;
+            reinterpret_cast<Optional<i32> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptI64: {
+            i64 v{};
+            if (!decode_text_i64(r, v)) return false;
+            reinterpret_cast<Optional<i64> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptU32: {
+            u32 v{};
+            if (!decode_text_u32(r, v, err)) return false;
+            reinterpret_cast<Optional<u32> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptU64: {
+            u64 v{};
+            if (!decode_text_u64(r, v)) return false;
+            reinterpret_cast<Optional<u64> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptF32: {
+            f32 v{};
+            if (!decode_text_f32(r, v, err)) return false;
+            reinterpret_cast<Optional<f32> *>(member)->emplace(v);
+            return true;
+        }
+        case JsonFieldKind::OptF64: {
+            f64 v{};
+            if (!decode_text_f64(r, v, err)) return false;
+            reinterpret_cast<Optional<f64> *>(member)->emplace(v);
+            return true;
+        }
         case JsonFieldKind::OptBaseString: {
             auto &opt = *reinterpret_cast<Optional<String> *>(member);
-            skip_ws_fast(r);
-            const StrView in = r.input();
-            if (r.offset() < in.size() && in[r.offset()] == 'n') {
-                if (!r.read_null()) return false;
-                opt.reset();
-                return true;
-            }
             String &s = opt.emplace();
             if (!r.read_string(s)) {
                 opt.reset();
@@ -5409,6 +6015,38 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
             }
             return true;
         }
+        case JsonFieldKind::OptNestedObject: {
+            void *inner = f.mutate_fn(member, false);
+            if (!decode_object_text_impl(r, *f.sub.ptr, inner, err)) {
+                f.mutate_fn(member, true);
+                return false;
+            }
+            return true;
+        }
+        default: base::unreachable();
+    }
+}
+
+bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFieldDesc &f, void *obj, JsonDecodeError &err) {
+    unsigned char *member = static_cast<unsigned char *>(obj) + f.offset;
+    switch (f.kind) {
+        case JsonFieldKind::Bool: return r.read_bool(*reinterpret_cast<bool *>(member));
+        case JsonFieldKind::I32: return r.read_int(*reinterpret_cast<i32 *>(member));
+        case JsonFieldKind::I64: return decode_text_i64(r, *reinterpret_cast<i64 *>(member));
+        case JsonFieldKind::U32: return decode_text_u32(r, *reinterpret_cast<u32 *>(member), err);
+        case JsonFieldKind::U64: return decode_text_u64(r, *reinterpret_cast<u64 *>(member));
+        case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
+        case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
+        case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
+        case JsonFieldKind::OptBool:
+        case JsonFieldKind::OptI32:
+        case JsonFieldKind::OptI64:
+        case JsonFieldKind::OptU32:
+        case JsonFieldKind::OptU64:
+        case JsonFieldKind::OptF32:
+        case JsonFieldKind::OptF64:
+        case JsonFieldKind::OptBaseString:
+        case JsonFieldKind::OptNestedObject: return decode_direct_text_opt_field(r, f, member, err);
         case JsonFieldKind::VecI32:
             return decode_vec_text_fast(
                 r, *reinterpret_cast<Vec<i32> *>(member), err,
@@ -5432,7 +6070,7 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
                     }
                     return false;
                 },
-                [&](i64 &v) { return r.read_i64(v); });
+                [&](i64 &v) { return decode_text_i64(r, v); });
         case JsonFieldKind::VecF64:
             return decode_vec_text_fast(
                 r, *reinterpret_cast<Vec<f64> *>(member), err,
@@ -5460,21 +6098,6 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
                 },
                 [&](String &v) { return r.read_string(v); });
         case JsonFieldKind::NestedObject: return decode_object_text_impl(r, *f.sub.ptr, member, err);
-        case JsonFieldKind::OptNestedObject: {
-            skip_ws_fast(r);
-            const StrView in = r.input();
-            if (r.offset() < in.size() && in[r.offset()] == 'n') {
-                if (!r.read_null()) return false;
-                f.mutate_fn(member, true);
-                return true;
-            }
-            void *inner = f.mutate_fn(member, false);
-            if (!decode_object_text_impl(r, *f.sub.ptr, inner, err)) {
-                f.mutate_fn(member, true);
-                return false;
-            }
-            return true;
-        }
         case JsonFieldKind::VecNestedObject: {
             const char *const p = r.input_.data();
             const char *cur = p + r.pos_;
