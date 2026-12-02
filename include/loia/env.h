@@ -8,6 +8,8 @@
 
 namespace loia::env {
 
+// All loia::env calls are internally synchronized; callers mutating the process
+// environment directly via POSIX setenv/putenv must synchronize externally.
 [[nodiscard]] Optional<String> get(StrView name);
 [[nodiscard]] bool has(StrView name) noexcept;
 IoResult<void> set(StrView name, StrView value);

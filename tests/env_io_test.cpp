@@ -9,6 +9,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <cstdlib>
+
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -300,6 +302,38 @@ TEST(EnvTest, ExePathAndCurrentPid) {
 #endif
 }
 
+#if defined(_WIN32)
+TEST(EnvTest, WindowsCrtGetenvInterop) {
+    const loia::String name = make_test_var_name("CRT_INTEROP");
+    EnvVarGuard guard(name);
+
+    ASSERT_TRUE(loia::env::set(name, "crt_visible").has_value());
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    const char *got = std::getenv(name.c_str());
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(got, "crt_visible");
+
+    // Setting an empty value clears any stale CRT entry while keeping the Win32 variable empty.
+    ASSERT_TRUE(loia::env::set(name, "").has_value());
+    EXPECT_TRUE(loia::env::has(name));
+    EXPECT_EQ(std::getenv(name.c_str()), nullptr);
+
+    ASSERT_TRUE(loia::env::set(name, "crt_visible_2").has_value());
+    const char *got2 = std::getenv(name.c_str());
+    ASSERT_NE(got2, nullptr);
+    EXPECT_STREQ(got2, "crt_visible_2");
+
+    ASSERT_TRUE(loia::env::unset(name).has_value());
+    EXPECT_EQ(std::getenv(name.c_str()), nullptr);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+}
+#endif
+
 TEST(IoTest, EmptyWritesAndFlushAndBinaryMode) {
     EXPECT_TRUE(loia::io::write_stdout(loia::Span<const loia::u8>{}).has_value());
     EXPECT_TRUE(loia::io::write_stdout(loia::StrView{}).has_value());
@@ -313,15 +347,22 @@ TEST(IoTest, EmptyWritesAndFlushAndBinaryMode) {
 }
 
 TEST(IoTest, WriteStdoutStderrAndPrintHelpers) {
+    static_assert(loia::is_void_v<decltype(loia::print("{}", 1))>);
+    static_assert(loia::is_void_v<decltype(loia::println("{}", 1))>);
+    static_assert(loia::is_void_v<decltype(loia::println())>);
+    static_assert(loia::is_void_v<decltype(loia::eprint("{}", 1))>);
+    static_assert(loia::is_void_v<decltype(loia::eprintln("{}", 1))>);
+    static_assert(loia::is_void_v<decltype(loia::eprintln())>);
+
     const loia::String out = capture_stdout([]() {
         const loia::u8 raw_bytes[3] = {'a', 'b', 'c'};
         EXPECT_TRUE(loia::io::write_stdout(loia::Span<const loia::u8>(raw_bytes, 3)).has_value());
         EXPECT_TRUE(loia::io::write_stdout(loia::StrView("!")).has_value());
-        EXPECT_TRUE(loia::print(" n={} hex={:#x}", 42, 0x2a).has_value());
-        EXPECT_TRUE(loia::println(" str={}", "ok").has_value());
-        EXPECT_TRUE(loia::println().has_value());
-        EXPECT_TRUE(loia::io::print("io").has_value());
-        EXPECT_TRUE(loia::io::println("!").has_value());
+        loia::print(" n={} hex={:#x}", 42, 0x2a);
+        loia::println(" str={}", "ok");
+        loia::println();
+        loia::io::print("io");
+        loia::io::println("!");
         EXPECT_TRUE(loia::io::flush_stdout().has_value());
     });
     EXPECT_EQ(out, "abc! n=42 hex=0x2a str=ok\n\nio!\n");
@@ -330,11 +371,11 @@ TEST(IoTest, WriteStdoutStderrAndPrintHelpers) {
         const loia::u8 raw_bytes[2] = {'e', 'r'};
         EXPECT_TRUE(loia::io::write_stderr(loia::Span<const loia::u8>(raw_bytes, 2)).has_value());
         EXPECT_TRUE(loia::io::write_stderr(loia::StrView("r:")).has_value());
-        EXPECT_TRUE(loia::eprint(" code={}", 7).has_value());
-        EXPECT_TRUE(loia::eprintln(" msg={}", "bad").has_value());
-        EXPECT_TRUE(loia::eprintln().has_value());
-        EXPECT_TRUE(loia::io::eprint("end").has_value());
-        EXPECT_TRUE(loia::io::eprintln("!").has_value());
+        loia::eprint(" code={}", 7);
+        loia::eprintln(" msg={}", "bad");
+        loia::eprintln();
+        loia::io::eprint("end");
+        loia::io::eprintln("!");
         EXPECT_TRUE(loia::io::flush_stderr().has_value());
     });
     EXPECT_EQ(err, "err: code=7 msg=bad\n\nend!\n");

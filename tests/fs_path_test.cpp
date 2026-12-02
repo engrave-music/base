@@ -10,6 +10,7 @@
 #include <loia/vec.h>
 
 #if !defined(_WIN32)
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -22,11 +23,14 @@ namespace lfs = loia::fs;
 
 struct TempDir {
     loia::String path;
+    loia::String error;
 
     TempDir() {
         auto temp = lfs::temp_directory_path();
-        EXPECT_TRUE(temp.is_ok()) << (temp.is_ok() ? "" : temp.error().message.c_str());
-        if (!temp.is_ok()) return;
+        if (!temp.is_ok()) {
+            error = temp.error().message;
+            return;
+        }
         auto rng = loia::Xoshiro256::from_os().value_or(loia::Xoshiro256(reinterpret_cast<loia::uptr>(this)));
         for (int i = 0; i < 64; ++i) {
             const loia::String name = loia::format("loia-fs-test-{:08x}-{:08x}", rng.next_u32(), rng.next_u32());
@@ -37,8 +41,10 @@ struct TempDir {
                 return;
             }
         }
-        ADD_FAILURE() << "failed to allocate temp test directory";
+        error = "failed to allocate temp test directory";
     }
+
+    [[nodiscard]] bool ok() const noexcept { return !path.empty(); }
 
     ~TempDir() {
         if (!path.empty()) {
@@ -52,35 +58,34 @@ struct TempDir {
 
 #if defined(_WIN32)
 
+static_assert(loia::TriviallyRelocatable<lfs::WideString>);
+
 loia::usize wide_cstr_len(const wchar_t *s) noexcept {
     loia::usize n = 0;
     while (s[n] != L'\0') ++n;
     return n;
 }
 
-bool wide_z_eq(const loia::Vec<wchar_t> &w, const wchar_t *expected) noexcept {
-    if (w.empty() || w.back() != L'\0') return false;
+bool wide_eq(const lfs::WideString &w, const wchar_t *expected) noexcept {
     const loia::usize n = wide_cstr_len(expected);
-    if (w.size() != n + 1) return false;
+    if (w.size() != n || w.c_str()[n] != L'\0') return false;
     for (loia::usize i = 0; i < n; ++i) {
         if (w[i] != expected[i]) return false;
     }
     return true;
 }
 
-bool wide_z_starts_with(const loia::Vec<wchar_t> &w, const wchar_t *prefix) noexcept {
-    if (w.empty() || w.back() != L'\0') return false;
+bool wide_starts_with(const lfs::WideString &w, const wchar_t *prefix) noexcept {
     const loia::usize n = wide_cstr_len(prefix);
-    if (w.size() - 1 < n) return false;
+    if (w.size() < n) return false;
     for (loia::usize i = 0; i < n; ++i) {
         if (w[i] != prefix[i]) return false;
     }
     return true;
 }
 
-bool wide_z_contains(const loia::Vec<wchar_t> &w, const wchar_t *needle) noexcept {
-    if (w.empty() || w.back() != L'\0') return false;
-    const loia::usize len = w.size() - 1;
+bool wide_contains(const lfs::WideString &w, const wchar_t *needle) noexcept {
+    const loia::usize len = w.size();
     const loia::usize nlen = wide_cstr_len(needle);
     if (nlen == 0) return true;
     if (nlen > len) return false;
@@ -228,35 +233,53 @@ TEST(LoiaPath, LexicalSlicesNormalizationAndJoin) {
 
 #if defined(_WIN32)
 TEST(LoiaFs, WindowsWideConversionsAndLongPaths) {
+    // Default-constructed WideString is empty and safely NUL-terminated.
+    {
+        lfs::WideString empty_default;
+        EXPECT_TRUE(empty_default.empty());
+        EXPECT_EQ(empty_default.size(), 0u);
+        EXPECT_EQ(empty_default.c_str()[0], L'\0');
+        EXPECT_EQ(empty_default.data()[0], L'\0');
+        EXPECT_TRUE(empty_default.view().empty());
+        EXPECT_EQ(empty_default.begin(), empty_default.end());
+    }
+
     const loia::String utf8 = "C:/dir/\xE9\x9F\xB3\xF0\x9D\x84\x9E/test.dat";
-    auto w = lfs::to_wide_z(utf8);
+    auto w = lfs::to_wide(utf8);
     ASSERT_TRUE(w.is_ok()) << w.error().message.c_str();
     ASSERT_FALSE(w->empty());
-    EXPECT_EQ(w->back(), L'\0');
+    EXPECT_EQ(w->back(), L't');
+    EXPECT_EQ((*w)[0], L'C');
+    EXPECT_EQ(w->c_str()[w->size()], L'\0');
+    EXPECT_EQ(static_cast<loia::usize>(w->end() - w->begin()), w->size());
 
-    auto back = lfs::from_wide(loia::Span<const wchar_t>(w->data(), w->size() - 1));
+    auto back = lfs::from_wide(w->view());
     ASSERT_TRUE(back.is_ok()) << back.error().message.c_str();
     EXPECT_EQ(*back, utf8);
 
-    auto back_z = lfs::from_wide_z(w->data());
+    auto back_z = lfs::from_wide_z(w->c_str());
     ASSERT_TRUE(back_z.is_ok()) << back_z.error().message.c_str();
     EXPECT_EQ(*back_z, utf8);
 
     // Empty and null handling.
-    auto empty_w = lfs::to_wide_z("");
+    auto empty_w = lfs::to_wide("");
     ASSERT_TRUE(empty_w.is_ok());
-    ASSERT_EQ(empty_w->size(), 1u);
-    EXPECT_EQ((*empty_w)[0], L'\0');
+    EXPECT_TRUE(empty_w->empty());
+    EXPECT_EQ(empty_w->size(), 0u);
+    EXPECT_EQ(empty_w->c_str()[0], L'\0');
+    auto empty_roundtrip = lfs::from_wide(empty_w->view());
+    ASSERT_TRUE(empty_roundtrip.is_ok());
+    EXPECT_TRUE(empty_roundtrip->empty());
     auto empty_back = lfs::from_wide_z(nullptr);
     ASSERT_TRUE(empty_back.is_ok());
     EXPECT_TRUE(empty_back->empty());
 
     // Embedded NUL and invalid UTF-8 rejected.
-    auto nul_u8 = lfs::to_wide_z(loia::StrView("a\0b", 3));
+    auto nul_u8 = lfs::to_wide(loia::StrView("a\0b", 3));
     ASSERT_TRUE(nul_u8.is_err());
     EXPECT_EQ(nul_u8.error().code, loia::IoErrorCode::InvalidInput);
 
-    auto bad_u8 = lfs::to_wide_z("\xFF\xFE");
+    auto bad_u8 = lfs::to_wide("\xFF\xFE");
     ASSERT_TRUE(bad_u8.is_err());
     EXPECT_EQ(bad_u8.error().code, loia::IoErrorCode::InvalidUtf8);
 
@@ -275,37 +298,59 @@ TEST(LoiaFs, WindowsWideConversionsAndLongPaths) {
     ASSERT_TRUE(r2.is_err());
     EXPECT_EQ(r2.error().code, loia::IoErrorCode::InvalidUtf8);
 
-    // to_native_wide_z normalizes long paths before adding \\?\ and preserves explicit device paths.
+    // Short path converts '/' -> '\\' without adding '\\?\\'.
+    auto native_short = lfs::to_native_wide("C:/a/b/c.txt");
+    ASSERT_TRUE(native_short.is_ok()) << native_short.error().message.c_str();
+    EXPECT_TRUE(wide_eq(*native_short, L"C:\\a\\b\\c.txt"));
+
+    // 247 vs 248 code-unit boundary for extended-length '\\?\\' prefixing.
+    const loia::String len247 = "C:/" + loia::String::repeated('a', 244);
+    ASSERT_EQ(len247.size(), 247u);
+    auto native_247 = lfs::to_native_wide(len247);
+    ASSERT_TRUE(native_247.is_ok()) << native_247.error().message.c_str();
+    EXPECT_EQ(native_247->size(), 247u);
+    EXPECT_TRUE(wide_starts_with(*native_247, L"C:\\"));
+    EXPECT_FALSE(wide_starts_with(*native_247, L"\\\\?\\"));
+
+    const loia::String len248 = "C:/" + loia::String::repeated('a', 245);
+    ASSERT_EQ(len248.size(), 248u);
+    auto native_248 = lfs::to_native_wide(len248);
+    ASSERT_TRUE(native_248.is_ok()) << native_248.error().message.c_str();
+    EXPECT_TRUE(wide_starts_with(*native_248, L"\\\\?\\C:\\"));
+    EXPECT_EQ(native_248->size(), 252u);
+
+    // to_native_wide normalizes long paths before adding \\?\ and preserves explicit device paths.
     const loia::String long_seg = loia::String::repeated('a', 130);
     const loia::String long_drive = "C:/" + long_seg + "/skip/../" + long_seg + "//file.txt";
-    auto native_drive = lfs::to_native_wide_z(long_drive);
+    auto native_drive = lfs::to_native_wide(long_drive);
     ASSERT_TRUE(native_drive.is_ok()) << native_drive.error().message.c_str();
-    EXPECT_TRUE(wide_z_starts_with(*native_drive, L"\\\\?\\C:\\"));
-    EXPECT_FALSE(wide_z_contains(*native_drive, L".."));
-    EXPECT_FALSE(wide_z_contains(*native_drive, L"skip"));
-    EXPECT_FALSE(wide_z_contains(*native_drive, L"/"));
+    EXPECT_TRUE(wide_starts_with(*native_drive, L"\\\\?\\C:\\"));
+    EXPECT_FALSE(wide_contains(*native_drive, L".."));
+    EXPECT_FALSE(wide_contains(*native_drive, L"skip"));
+    EXPECT_FALSE(wide_contains(*native_drive, L"/"));
 
     const loia::String long_unc = "//server/share/" + long_seg + "/skip/../" + long_seg + "/file.txt";
-    auto native_unc = lfs::to_native_wide_z(long_unc);
+    auto native_unc = lfs::to_native_wide(long_unc);
     ASSERT_TRUE(native_unc.is_ok()) << native_unc.error().message.c_str();
-    EXPECT_TRUE(wide_z_starts_with(*native_unc, L"\\\\?\\UNC\\server\\share\\"));
-    EXPECT_FALSE(wide_z_contains(*native_unc, L".."));
-    EXPECT_FALSE(wide_z_contains(*native_unc, L"skip"));
+    EXPECT_TRUE(wide_starts_with(*native_unc, L"\\\\?\\UNC\\server\\share\\"));
+    EXPECT_FALSE(wide_contains(*native_unc, L".."));
+    EXPECT_FALSE(wide_contains(*native_unc, L"skip"));
 
     const loia::String verbatim = R"(\\?\C:\keep\..\verbatim)";
-    auto native_verbatim = lfs::to_native_wide_z(verbatim);
+    auto native_verbatim = lfs::to_native_wide(verbatim);
     ASSERT_TRUE(native_verbatim.is_ok()) << native_verbatim.error().message.c_str();
-    EXPECT_TRUE(wide_z_eq(*native_verbatim, L"\\\\?\\C:\\keep\\..\\verbatim"));
+    EXPECT_TRUE(wide_eq(*native_verbatim, L"\\\\?\\C:\\keep\\..\\verbatim"));
 
     const loia::String device = R"(\\.\NUL)";
-    auto native_device = lfs::to_native_wide_z(device);
+    auto native_device = lfs::to_native_wide(device);
     ASSERT_TRUE(native_device.is_ok()) << native_device.error().message.c_str();
-    EXPECT_TRUE(wide_z_eq(*native_device, L"\\\\.\\NUL"));
+    EXPECT_TRUE(wide_eq(*native_device, L"\\\\.\\NUL"));
 }
 #endif
 
 TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String path = lpath::join(root.path, "stream.bin");
 
     // Default-constructed File is closed and rejects I/O cleanly.
@@ -315,9 +360,11 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
         EXPECT_FALSE(static_cast<bool>(closed));
         loia::Array<loia::u8, 4> buf{};
         EXPECT_EQ(closed.read(buf).error().code, loia::IoErrorCode::InvalidInput);
+        EXPECT_EQ(closed.read_full(buf).error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_EQ(closed.write_all(buf).error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_EQ(closed.seek(0).error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_EQ(closed.tell().error().code, loia::IoErrorCode::InvalidInput);
+        EXPECT_EQ(closed.size().error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_EQ(closed.flush().error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_EQ(closed.sync_data().error().code, loia::IoErrorCode::InvalidInput);
         EXPECT_TRUE(closed.close().is_ok()); // idempotent
@@ -337,6 +384,7 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
         const loia::Array<loia::u8, 6> initial = {loia::u8{1}, loia::u8{2}, loia::u8{3}, loia::u8{4}, loia::u8{5}, loia::u8{6}};
         ASSERT_TRUE(f->write_all(initial).is_ok());
         EXPECT_EQ(f->tell().value_or(0), 6u);
+        EXPECT_EQ(f->size().value_or(0), 6u);
         ASSERT_TRUE(f->seek(2).is_ok());
         EXPECT_EQ(f->tell().value_or(0), 2u);
         const loia::Array<loia::u8, 2> patch = {loia::u8{99}, loia::u8{100}};
@@ -365,14 +413,43 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
         ASSERT_TRUE(f.is_ok()) << f.error().message.c_str();
         const loia::Array<loia::u8, 2> tail = {loia::u8{7}, loia::u8{8}};
         ASSERT_TRUE(f->write_all(tail).is_ok());
+        EXPECT_EQ(f->size().value_or(0), 8u);
         ASSERT_TRUE(f->sync_data().is_ok());
         ASSERT_TRUE(f->close().is_ok());
     }
 
-    // Read verifies exact bytes after patch + append.
+    // Read & read_full & size verify exact bytes after patch + append.
     {
         auto f = lfs::File::open(path, lfs::OpenMode::Read);
         ASSERT_TRUE(f.is_ok()) << f.error().message.c_str();
+        auto fsz = f->size();
+        ASSERT_TRUE(fsz.is_ok()) << fsz.error().message.c_str();
+        EXPECT_EQ(*fsz, 8u);
+
+        loia::Array<loia::u8, 3> head{};
+        auto n1 = f->read_full(head);
+        ASSERT_TRUE(n1.is_ok()) << n1.error().message.c_str();
+        ASSERT_EQ(*n1, 3u);
+        EXPECT_EQ(head[0], loia::u8{1});
+        EXPECT_EQ(head[1], loia::u8{2});
+        EXPECT_EQ(head[2], loia::u8{99});
+
+        loia::Array<loia::u8, 10> rest{};
+        auto n2 = f->read_full(rest);
+        ASSERT_TRUE(n2.is_ok()) << n2.error().message.c_str();
+        ASSERT_EQ(*n2, 5u);
+        EXPECT_EQ(rest[0], loia::u8{100});
+        EXPECT_EQ(rest[1], loia::u8{5});
+        EXPECT_EQ(rest[2], loia::u8{6});
+        EXPECT_EQ(rest[3], loia::u8{7});
+        EXPECT_EQ(rest[4], loia::u8{8});
+
+        auto n3 = f->read_full(head);
+        ASSERT_TRUE(n3.is_ok());
+        EXPECT_EQ(*n3, 0u);
+
+        // Single-read loop from beginning.
+        ASSERT_TRUE(f->seek(0).is_ok());
         loia::Array<loia::u8, 3> buf{};
         loia::Vec<loia::u8> all;
         for (;;) {
@@ -383,12 +460,7 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
         }
         ASSERT_EQ(all.size(), 8u);
         EXPECT_EQ(all[0], loia::u8{1});
-        EXPECT_EQ(all[1], loia::u8{2});
         EXPECT_EQ(all[2], loia::u8{99});
-        EXPECT_EQ(all[3], loia::u8{100});
-        EXPECT_EQ(all[4], loia::u8{5});
-        EXPECT_EQ(all[5], loia::u8{6});
-        EXPECT_EQ(all[6], loia::u8{7});
         EXPECT_EQ(all[7], loia::u8{8});
     }
 
@@ -398,6 +470,7 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
         ASSERT_TRUE(f.is_ok()) << f.error().message.c_str();
         const loia::Array<loia::u8, 2> small = {loia::u8{42}, loia::u8{43}};
         ASSERT_TRUE(f->write_all(small).is_ok());
+        EXPECT_EQ(f->size().value_or(0), 2u);
         ASSERT_TRUE(f->close().is_ok());
     }
     auto bytes = lfs::read_file_bytes(path);
@@ -416,6 +489,7 @@ TEST(LoiaFs, FileAllModesSeekTellSyncCloseAndMove) {
 
 TEST(LoiaFs, WholeFileHelpersMaxBytesAndAtomicWrite) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String target = lpath::join(root.path, "atomic-\xC3\xA9.bin");
 
     // Atomic create of new file.
@@ -425,6 +499,13 @@ TEST(LoiaFs, WholeFileHelpersMaxBytesAndAtomicWrite) {
     ASSERT_TRUE(r1.is_ok()) << r1.error().message.c_str();
     EXPECT_EQ(*r1, v1);
 
+#if !defined(_WIN32)
+    // New POSIX atomic file is created with restrictive 0600 permissions.
+    auto st_new = lfs::status(target);
+    ASSERT_TRUE(st_new.is_ok());
+    EXPECT_EQ(st_new->perms, 0600u);
+#endif
+
     // Atomic overwrite replaces existing file and leaves no stray temp files.
     const loia::String v2("second-version");
     ASSERT_TRUE(lfs::write_file_atomic(target, v2.view().as_bytes()).is_ok());
@@ -432,24 +513,35 @@ TEST(LoiaFs, WholeFileHelpersMaxBytesAndAtomicWrite) {
     ASSERT_TRUE(r2.is_ok()) << r2.error().message.c_str();
     EXPECT_EQ(*r2, v2);
 
+#if !defined(_WIN32)
+    // Overwriting an existing regular file preserves its mode bits without widening.
+    ASSERT_EQ(::chmod(target.c_str(), 0640u), 0);
+    const loia::String v3("third-version-with-mode");
+    ASSERT_TRUE(lfs::write_file_atomic(target, v3.view().as_bytes()).is_ok());
+    auto st_preserved = lfs::status(target);
+    ASSERT_TRUE(st_preserved.is_ok());
+    EXPECT_EQ(st_preserved->perms, 0640u);
+    ASSERT_TRUE(lfs::write_file_atomic(target, v2.view().as_bytes()).is_ok());
+#endif
+
     auto entries = lfs::list_directory(root.path);
     ASSERT_TRUE(entries.is_ok()) << entries.error().message.c_str();
     EXPECT_EQ(entries->size(), 1u);
 
-    // max_bytes exact boundary succeeds; smaller limit fails cleanly.
+    // max_bytes exact boundary succeeds; smaller limit fails with FileTooLarge.
     auto exact_str = lfs::read_file_string(target, v2.size());
     ASSERT_TRUE(exact_str.is_ok());
     EXPECT_EQ(*exact_str, v2);
     auto over_str = lfs::read_file_string(target, v2.size() - 1);
     ASSERT_TRUE(over_str.is_err());
-    EXPECT_EQ(over_str.error().code, loia::IoErrorCode::InvalidInput);
+    EXPECT_EQ(over_str.error().code, loia::IoErrorCode::FileTooLarge);
 
     auto exact_bytes = lfs::read_file_bytes(target, v2.size());
     ASSERT_TRUE(exact_bytes.is_ok());
     EXPECT_EQ(exact_bytes->size(), v2.size());
     auto over_bytes = lfs::read_file_bytes(target, 0);
     ASSERT_TRUE(over_bytes.is_err());
-    EXPECT_EQ(over_bytes.error().code, loia::IoErrorCode::InvalidInput);
+    EXPECT_EQ(over_bytes.error().code, loia::IoErrorCode::FileTooLarge);
 
     // Empty file with max_bytes == 0 succeeds.
     const loia::String empty_path = lpath::join(root.path, "empty.bin");
@@ -464,6 +556,15 @@ TEST(LoiaFs, WholeFileHelpersMaxBytesAndAtomicWrite) {
     ASSERT_TRUE(bad_atomic.is_err());
     EXPECT_EQ(bad_atomic.error().code, loia::IoErrorCode::NotFound);
 
+    // Atomic write over an existing directory fails cleanly and leaves no stray temp files in parent.
+    const loia::String existing_dir = lpath::join(root.path, "subdir");
+    ASSERT_TRUE(lfs::create_directory(existing_dir).is_ok());
+    auto over_dir = lfs::write_file_atomic(existing_dir, v2.view().as_bytes());
+    ASSERT_TRUE(over_dir.is_err());
+    auto entries_after_err = lfs::list_directory(root.path);
+    ASSERT_TRUE(entries_after_err.is_ok()) << entries_after_err.error().message.c_str();
+    EXPECT_EQ(entries_after_err->size(), 3u); // target + empty.bin + subdir (no stray temp file)
+
     // Atomic write to directory-like trailing slash fails with InvalidInput.
     auto bad_slash = lfs::write_file_atomic(root.path + "/", v2.view().as_bytes());
     ASSERT_TRUE(bad_slash.is_err());
@@ -472,6 +573,7 @@ TEST(LoiaFs, WholeFileHelpersMaxBytesAndAtomicWrite) {
 
 TEST(LoiaFs, UnicodeDirectoriesMetadataAndMutations) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String sub = lpath::join(root.path, "dir-\xE9\x9F\xB3\xE6\xA5\xBD", "nested-\xF0\x9D\x84\x9E");
     auto created = lfs::create_directories(sub);
     ASSERT_TRUE(created.is_ok()) << created.error().message.c_str();
@@ -511,10 +613,27 @@ TEST(LoiaFs, UnicodeDirectoriesMetadataAndMutations) {
     EXPECT_EQ(missing->type, lfs::FileType::NotFound);
     EXPECT_FALSE(missing->exists());
 
-    // create_directory over regular file fails with AlreadyExists.
+    // create_directory / create_directories over regular file fails.
     auto over_file = lfs::create_directory(file_path);
     ASSERT_TRUE(over_file.is_err());
     EXPECT_EQ(over_file.error().code, loia::IoErrorCode::AlreadyExists);
+
+    auto mkdirs_over_file = lfs::create_directories(file_path);
+    ASSERT_TRUE(mkdirs_over_file.is_err());
+    EXPECT_EQ(mkdirs_over_file.error().code, loia::IoErrorCode::AlreadyExists);
+
+    auto mkdirs_under_file = lfs::create_directories(lpath::join(file_path, "child"));
+    ASSERT_TRUE(mkdirs_under_file.is_err());
+#if defined(_WIN32)
+    EXPECT_EQ(mkdirs_under_file.error().code, loia::IoErrorCode::AlreadyExists);
+#else
+    EXPECT_EQ(mkdirs_under_file.error().code, loia::IoErrorCode::NotADirectory);
+#endif
+
+    // remove on non-empty directory fails with DirectoryNotEmpty.
+    auto rm_nonempty = lfs::remove(sub);
+    ASSERT_TRUE(rm_nonempty.is_err());
+    EXPECT_EQ(rm_nonempty.error().code, loia::IoErrorCode::DirectoryNotEmpty);
 
     // last_write_time_sec & available_space succeed.
     auto mtime = lfs::last_write_time_sec(file_path);
@@ -553,11 +672,19 @@ TEST(LoiaFs, UnicodeDirectoriesMetadataAndMutations) {
         EXPECT_TRUE(lpath::is_prefix(sub, entry.path));
     }
 
-    // rename moves and replaces destination.
+    // rename moves and overwrites an existing destination.
     const loia::String moved_path = lpath::join(sub, "moved.bin");
     ASSERT_TRUE(lfs::rename(copy_path, moved_path).is_ok());
     EXPECT_FALSE(lfs::exists(copy_path));
     EXPECT_TRUE(lfs::is_regular_file(moved_path));
+
+    const loia::String overwrite_src = lpath::join(sub, "replace_src.bin");
+    ASSERT_TRUE(lfs::write_file_string(overwrite_src, "replacement-data").is_ok());
+    ASSERT_TRUE(lfs::rename(overwrite_src, moved_path).is_ok());
+    EXPECT_FALSE(lfs::exists(overwrite_src));
+    auto replaced_content = lfs::read_file_string(moved_path);
+    ASSERT_TRUE(replaced_content.is_ok()) << replaced_content.error().message.c_str();
+    EXPECT_EQ(*replaced_content, "replacement-data");
 
     // Read-only toggle & set_permissions_all.
     ASSERT_TRUE(lfs::set_read_only(moved_path, true).is_ok());
@@ -607,6 +734,7 @@ TEST(LoiaFs, PathResolutionCurrentTempAbsoluteCanonicalRelative) {
     EXPECT_TRUE(lpath::is_absolute(*abs_rel));
 
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String sub = lpath::join(root.path, "alpha", "beta");
     ASSERT_TRUE(lfs::create_directories(sub).is_ok());
 
@@ -636,6 +764,7 @@ TEST(LoiaFs, PathResolutionCurrentTempAbsoluteCanonicalRelative) {
 
 TEST(LoiaFs, SymlinksAndRemoveAllDoesNotTraverseTarget) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String target_dir = lpath::join(root.path, "real_dir");
     const loia::String sentinel = lpath::join(target_dir, "keep.txt");
     ASSERT_TRUE(lfs::create_directory(target_dir).is_ok());
@@ -696,6 +825,7 @@ TEST(LoiaFs, SymlinksAndRemoveAllDoesNotTraverseTarget) {
 
 TEST(LoiaFs, WeaklyCanonicalResolvesSymlinkBeforeDotDot) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String real_dir = lpath::join(root.path, "real");
     const loia::String real_sub = lpath::join(real_dir, "sub");
     ASSERT_TRUE(lfs::create_directories(real_sub).is_ok());
@@ -722,6 +852,7 @@ TEST(LoiaFs, WeaklyCanonicalResolvesSymlinkBeforeDotDot) {
 
 TEST(LoiaFs, CopyFileRejectsSelfCopyWithoutTruncating) {
     TempDir root;
+    ASSERT_TRUE(root.ok()) << root.error.c_str();
     const loia::String file = lpath::join(root.path, "original.txt");
     ASSERT_TRUE(lfs::write_file_string(file, "keep-intact").is_ok());
 

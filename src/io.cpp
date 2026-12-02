@@ -67,7 +67,7 @@ IoResult<void> set_fd_binary(FILE *stream, StrView context) {
     if (_setmode(fd, _O_BINARY) == -1) {
         const int err = errno;
         const IoErrorCode code = (err == EBADF || err == EINVAL) ? IoErrorCode::InvalidInput : IoErrorCode::Io;
-        return detail::make_io_error(code, context, static_cast<i32>(err));
+        return detail::make_io_error(code, context);
     }
     return {};
 }

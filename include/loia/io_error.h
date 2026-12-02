@@ -22,10 +22,13 @@ enum class IoErrorCode : u8 {
     TooManyOpenFiles,
     TooManySymlinks,
     FilenameTooLong,
+    FileTooLarge,
     OutOfMemory,
     BrokenPipe,
     Interrupted,
     TimedOut,
+    WouldBlock,
+    Busy,
     Unsupported,
     Io,
     Other,
@@ -47,10 +50,13 @@ constexpr StrView io_error_code_name(IoErrorCode code) noexcept {
         case IoErrorCode::TooManyOpenFiles: return "too_many_open_files";
         case IoErrorCode::TooManySymlinks: return "too_many_symlinks";
         case IoErrorCode::FilenameTooLong: return "filename_too_long";
+        case IoErrorCode::FileTooLarge: return "file_too_large";
         case IoErrorCode::OutOfMemory: return "out_of_memory";
         case IoErrorCode::BrokenPipe: return "broken_pipe";
         case IoErrorCode::Interrupted: return "interrupted";
         case IoErrorCode::TimedOut: return "timed_out";
+        case IoErrorCode::WouldBlock: return "would_block";
+        case IoErrorCode::Busy: return "busy";
         case IoErrorCode::Unsupported: return "unsupported";
         case IoErrorCode::Io: return "io_error";
         case IoErrorCode::Other: return "other";

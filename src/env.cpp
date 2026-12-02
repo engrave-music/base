@@ -1,6 +1,7 @@
 #include "loia/env.h"
 
 #include "loia/small_vec.h"
+#include "loia/sync.h"
 #include "os_error_internal.h"
 
 #if defined(_WIN32)
@@ -10,6 +11,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <errno.h>
+#include <stdlib.h>
+
 #include <windows.h>
 #else
 #include <errno.h>
@@ -27,6 +31,8 @@
 namespace loia::env {
 
 namespace {
+
+loia::Mutex<void> g_env_mutex;
 
 constexpr bool is_valid_env_name(StrView name) noexcept { return !name.empty() && !name.contains('\0') && !name.contains('='); }
 
@@ -115,6 +121,7 @@ Optional<String> get(StrView name) {
     SmallVec<wchar_t, 256> buf;
     buf.resize_for_overwrite(256);
 
+    const auto guard = g_env_mutex.lock();
     for (;;) {
         SetLastError(ERROR_SUCCESS);
         const DWORD cap = static_cast<DWORD>(buf.size());
@@ -147,6 +154,7 @@ bool has(StrView name) noexcept {
     if (!utf8_to_wide(name, wname)) return false;
 
     wchar_t probe = L'\0';
+    const auto guard = g_env_mutex.lock();
     SetLastError(ERROR_SUCCESS);
     const DWORD rc = GetEnvironmentVariableW(wname.data(), &probe, 1);
     if (rc == 0) {
@@ -171,6 +179,30 @@ IoResult<void> set(StrView name, StrView value) {
         return detail::make_win32_error(err, "env::set");
     }
 
+    const auto guard = g_env_mutex.lock();
+    const usize wname_len = wname.size() - 1;
+    const usize wval_len = wval.size() - 1;
+    if (value.empty()) {
+        // _wputenv_s(name, L"") clears any stale CRT entry and deletes the Win32 var,
+        // so update CRT first and then set the empty string in Win32.
+        if (wname_len < _MAX_ENV) {
+            const errno_t crt_err = _wputenv_s(wname.data(), L"");
+            if (crt_err != 0) {
+                return detail::make_io_error(crt_err == ENOMEM ? IoErrorCode::OutOfMemory : IoErrorCode::InvalidInput, "env::set");
+            }
+        }
+        if (!SetEnvironmentVariableW(wname.data(), L"")) {
+            return detail::make_win32_error(GetLastError(), "env::set");
+        }
+        return {};
+    }
+
+    if (wname_len < _MAX_ENV && wval_len < _MAX_ENV) {
+        const errno_t crt_err = _wputenv_s(wname.data(), wval.data());
+        if (crt_err != 0) {
+            return detail::make_io_error(crt_err == ENOMEM ? IoErrorCode::OutOfMemory : IoErrorCode::InvalidInput, "env::set");
+        }
+    }
     if (!SetEnvironmentVariableW(wname.data(), wval.data())) {
         return detail::make_win32_error(GetLastError(), "env::set");
     }
@@ -188,6 +220,14 @@ IoResult<void> unset(StrView name) {
         return detail::make_win32_error(err, "env::unset");
     }
 
+    const auto guard = g_env_mutex.lock();
+    const usize wname_len = wname.size() - 1;
+    if (wname_len < _MAX_ENV) {
+        const errno_t crt_err = _wputenv_s(wname.data(), L"");
+        if (crt_err != 0) {
+            return detail::make_io_error(crt_err == ENOMEM ? IoErrorCode::OutOfMemory : IoErrorCode::InvalidInput, "env::unset");
+        }
+    }
     if (!SetEnvironmentVariableW(wname.data(), nullptr)) {
         const DWORD win_err = GetLastError();
         if (win_err != ERROR_ENVVAR_NOT_FOUND) {
@@ -236,6 +276,7 @@ Optional<String> get(StrView name) {
     SmallVec<char, 256> cname;
     if (!to_cstr(name, cname)) return nullopt;
 
+    const auto guard = g_env_mutex.lock();
     const char *val = ::getenv(cname.data());
     if (!val) return nullopt;
     return String(val);
@@ -247,6 +288,7 @@ bool has(StrView name) noexcept {
     SmallVec<char, 256> cname;
     if (!to_cstr(name, cname)) return false;
 
+    const auto guard = g_env_mutex.lock();
     return ::getenv(cname.data()) != nullptr;
 }
 
@@ -261,6 +303,7 @@ IoResult<void> set(StrView name, StrView value) {
         return detail::make_io_error(IoErrorCode::OutOfMemory, "env::set out of memory");
     }
 
+    const auto guard = g_env_mutex.lock();
     if (::setenv(cname.data(), cval.data(), 1) != 0) {
         return detail::make_errno_error(errno, "env::set");
     }
@@ -277,6 +320,7 @@ IoResult<void> unset(StrView name) {
         return detail::make_io_error(IoErrorCode::OutOfMemory, "env::unset out of memory");
     }
 
+    const auto guard = g_env_mutex.lock();
     if (::unsetenv(cname.data()) != 0) {
         return detail::make_errno_error(errno, "env::unset");
     }

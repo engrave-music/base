@@ -46,6 +46,7 @@ IoErrorCode map_win32_error(u32 err) noexcept {
         case ERROR_INVALID_PARAMETER:
         case ERROR_BAD_PATHNAME: return IoErrorCode::InvalidInput;
         case ERROR_FILENAME_EXCED_RANGE: return IoErrorCode::FilenameTooLong;
+        case ERROR_FILE_TOO_LARGE: return IoErrorCode::FileTooLarge;
         case ERROR_NO_UNICODE_TRANSLATION: return IoErrorCode::InvalidUtf8;
         case ERROR_NOT_SAME_DEVICE: return IoErrorCode::CrossDevice;
         case ERROR_DISK_FULL:
@@ -55,12 +56,18 @@ IoErrorCode map_win32_error(u32 err) noexcept {
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY: return IoErrorCode::OutOfMemory;
         case ERROR_BROKEN_PIPE:
+        case ERROR_PIPE_NOT_CONNECTED:
         case ERROR_NO_DATA: return IoErrorCode::BrokenPipe;
         case ERROR_OPERATION_ABORTED: return IoErrorCode::Interrupted;
         case ERROR_SEM_TIMEOUT:
         case WAIT_TIMEOUT: return IoErrorCode::TimedOut;
+        case ERROR_BUSY: return IoErrorCode::Busy;
         case ERROR_NOT_SUPPORTED:
         case ERROR_CALL_NOT_IMPLEMENTED: return IoErrorCode::Unsupported;
+        case ERROR_READ_FAULT:
+        case ERROR_WRITE_FAULT:
+        case ERROR_CRC:
+        case ERROR_IO_DEVICE: return IoErrorCode::Io;
         default: return IoErrorCode::Other;
     }
 }
@@ -68,9 +75,18 @@ IoErrorCode map_win32_error(u32 err) noexcept {
 String format_win32_message(u32 err) {
     wchar_t *buf = nullptr;
     const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
-    const DWORD len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err),
-                                     MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                                     reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    DWORD len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err),
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    if (len == 0 || buf == nullptr) {
+        if (buf != nullptr) {
+            LocalFree(buf);
+            buf = nullptr;
+        }
+        len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err),
+                             MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                             reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    }
     if (len == 0 || buf == nullptr) {
         return loia::format("Win32 error {}", err);
     }
@@ -102,7 +118,8 @@ Unexpected<IoError> make_win32_error(u32 err, StrView context) {
     if (!context.empty()) {
         msg = loia::format("{}: {}", context, msg);
     }
-    return Unexpected<IoError>(IoError{map_win32_error(err), static_cast<i32>(err), loia::move(msg)});
+    const IoErrorCode mapped = err == 0 ? IoErrorCode::Other : map_win32_error(err);
+    return Unexpected<IoError>(IoError{mapped, static_cast<i32>(err), loia::move(msg)});
 }
 
 #else
@@ -121,15 +138,26 @@ IoErrorCode map_errno(int err) noexcept {
         case EINVAL: return IoErrorCode::InvalidInput;
         case EILSEQ: return IoErrorCode::InvalidUtf8;
         case EXDEV: return IoErrorCode::CrossDevice;
-        case ENOSPC: return IoErrorCode::NoSpace;
+        case ENOSPC:
+#if defined(EDQUOT)
+        case EDQUOT:
+#endif
+            return IoErrorCode::NoSpace;
         case EMFILE:
         case ENFILE: return IoErrorCode::TooManyOpenFiles;
         case ELOOP: return IoErrorCode::TooManySymlinks;
         case ENAMETOOLONG: return IoErrorCode::FilenameTooLong;
+        case EFBIG: return IoErrorCode::FileTooLarge;
         case ENOMEM: return IoErrorCode::OutOfMemory;
         case EPIPE: return IoErrorCode::BrokenPipe;
         case EINTR: return IoErrorCode::Interrupted;
         case ETIMEDOUT: return IoErrorCode::TimedOut;
+        case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+            return IoErrorCode::WouldBlock;
+        case EBUSY: return IoErrorCode::Busy;
         case ENOTSUP:
 #if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
         case EOPNOTSUPP:
@@ -170,7 +198,8 @@ Unexpected<IoError> make_errno_error(int err, StrView context) {
     if (!context.empty()) {
         msg = loia::format("{}: {}", context, msg);
     }
-    return Unexpected<IoError>(IoError{map_errno(err), static_cast<i32>(err), loia::move(msg)});
+    const IoErrorCode mapped = err == 0 ? IoErrorCode::Other : map_errno(err);
+    return Unexpected<IoError>(IoError{mapped, static_cast<i32>(err), loia::move(msg)});
 }
 
 #endif

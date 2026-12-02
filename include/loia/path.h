@@ -29,7 +29,8 @@ namespace loia::path {
 [[nodiscard]] String lexically_normal(StrView path);
 [[nodiscard]] String lexically_relative(StrView path, StrView base);
 
-// Component-wise comparison (ASCII case-insensitive on Windows, exact on POSIX).
+// Component-wise lexical comparison (ASCII case-insensitive on Windows, exact on POSIX).
+// Does not collapse '.' or '..' components; call lexically_normal first if normalization is desired.
 [[nodiscard]] bool equal(StrView lhs, StrView rhs) noexcept;
 [[nodiscard]] bool is_prefix(StrView prefix, StrView path) noexcept;
 

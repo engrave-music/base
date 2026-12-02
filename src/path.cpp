@@ -20,9 +20,68 @@ constexpr bool is_ascii_alpha(char c) noexcept { return (c >= 'A' && c <= 'Z') |
 constexpr char ascii_lower(char c) noexcept { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
 #endif
 
-// Root geometry of a path slice:
+} // namespace
+
+namespace detail {
+
+// Shared internal root-geometry parser consumed by path.cpp and fs.cpp.
 //   [0, root_name_end)        = root_name ("C:" or "//server/share")
 //   [root_name_end, root_end) = root_directory ("/" or "\\")
+void parse_root_raw(StrView path, usize &root_name_end, usize &root_end, bool &is_unc, bool &has_unc_share) noexcept {
+    root_name_end = 0;
+    root_end = 0;
+    is_unc = false;
+    has_unc_share = false;
+#if defined(_WIN32)
+    if (path.size() >= 2 && is_ascii_alpha(path[0]) && path[1] == ':') {
+        root_name_end = 2;
+        root_end = 2;
+        if (path.size() > 2 && is_sep(path[2])) {
+            root_end = 3;
+            while (root_end < path.size() && is_sep(path[root_end])) ++root_end;
+        }
+        return;
+    }
+    if (path.size() >= 2 && is_sep(path[0]) && is_sep(path[1]) && (path.size() == 2 || !is_sep(path[2]))) {
+        // UNC root name: "//server/share" (or "\\server\\share"), followed by optional root directory "/".
+        usize i = 2;
+        while (i < path.size() && !is_sep(path[i])) ++i;
+        is_unc = true;
+        usize after_server_sep = i;
+        while (after_server_sep < path.size() && is_sep(path[after_server_sep])) ++after_server_sep;
+        if (i > 2 && after_server_sep > i && after_server_sep < path.size()) {
+            usize share_end = after_server_sep;
+            while (share_end < path.size() && !is_sep(path[share_end])) ++share_end;
+            root_name_end = share_end;
+            root_end = share_end;
+            has_unc_share = true;
+            if (share_end < path.size() && is_sep(path[share_end])) {
+                root_end = share_end + 1;
+                while (root_end < path.size() && is_sep(path[root_end])) ++root_end;
+            }
+        } else {
+            root_name_end = i;
+            root_end = after_server_sep;
+        }
+        return;
+    }
+    if (!path.empty() && is_sep(path[0])) {
+        root_end = 1;
+        while (root_end < path.size() && is_sep(path[root_end])) ++root_end;
+        return;
+    }
+#else
+    if (!path.empty() && path[0] == '/') {
+        root_end = 1;
+        while (root_end < path.size() && path[root_end] == '/') ++root_end;
+    }
+#endif
+}
+
+} // namespace detail
+
+namespace {
+
 struct RootSpan {
     usize root_name_end = 0;
     usize root_end = 0;
@@ -32,50 +91,7 @@ struct RootSpan {
 
 RootSpan parse_root(StrView path) noexcept {
     RootSpan r;
-#if defined(_WIN32)
-    if (path.size() >= 2 && is_ascii_alpha(path[0]) && path[1] == ':') {
-        r.root_name_end = 2;
-        r.root_end = 2;
-        if (path.size() > 2 && is_sep(path[2])) {
-            r.root_end = 3;
-            while (r.root_end < path.size() && is_sep(path[r.root_end])) ++r.root_end;
-        }
-        return r;
-    }
-    if (path.size() >= 2 && is_sep(path[0]) && is_sep(path[1]) && (path.size() == 2 || !is_sep(path[2]))) {
-        // UNC root name: "//server/share" (or "\\server\\share"), followed by optional root directory "/".
-        usize i = 2;
-        while (i < path.size() && !is_sep(path[i])) ++i;
-        r.is_unc = true;
-        usize after_server_sep = i;
-        while (after_server_sep < path.size() && is_sep(path[after_server_sep])) ++after_server_sep;
-        if (i > 2 && after_server_sep > i && after_server_sep < path.size()) {
-            usize share_end = after_server_sep;
-            while (share_end < path.size() && !is_sep(path[share_end])) ++share_end;
-            r.root_name_end = share_end;
-            r.root_end = share_end;
-            r.has_unc_share = true;
-            if (share_end < path.size() && is_sep(path[share_end])) {
-                r.root_end = share_end + 1;
-                while (r.root_end < path.size() && is_sep(path[r.root_end])) ++r.root_end;
-            }
-        } else {
-            r.root_name_end = i;
-            r.root_end = after_server_sep;
-        }
-        return r;
-    }
-    if (!path.empty() && is_sep(path[0])) {
-        r.root_end = 1;
-        while (r.root_end < path.size() && is_sep(path[r.root_end])) ++r.root_end;
-        return r;
-    }
-#else
-    if (!path.empty() && path[0] == '/') {
-        r.root_end = 1;
-        while (r.root_end < path.size() && path[r.root_end] == '/') ++r.root_end;
-    }
-#endif
+    detail::parse_root_raw(path, r.root_name_end, r.root_end, r.is_unc, r.has_unc_share);
     return r;
 }
 
