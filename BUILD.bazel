@@ -60,7 +60,6 @@ cc_library(
         "src/charconv_internal.h",
         "src/fmt.cpp",
         "src/json.cpp",
-        "src/json_zmij.h",
         "src/offset_allocator.cpp",
         "src/sync.cpp",
         "src/thread.cpp",
