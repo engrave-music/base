@@ -182,6 +182,10 @@ struct JsonArray {
     friend bool operator!=(const JsonArray &lhs, const JsonArray &rhs) noexcept { return !(lhs == rhs); }
 
 private:
+    template <class... Args>
+        requires(is_constructible_v<Json, Args &&...>)
+    [[gnu::noinline]] reference emplace_back_slow(Args &&...args);
+
     [[nodiscard]] static constexpr usize max_size() noexcept;
     [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
     void reallocate_to(usize new_cap);
@@ -787,11 +791,17 @@ inline JsonArray::const_pointer JsonArray::get(usize index) const noexcept { ret
 template <class... Args>
     requires(is_constructible_v<Json, Args &&...>)
 inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
-    if (size_ < cap_) {
+    if (size_ < cap_) [[likely]] {
         Json *slot = base::construct_at(data_ + size_, base::forward<Args>(args)...);
         ++size_;
         return *slot;
     }
+    return emplace_back_slow(base::forward<Args>(args)...);
+}
+
+template <class... Args>
+    requires(is_constructible_v<Json, Args &&...>)
+[[gnu::noinline]] JsonArray::reference JsonArray::emplace_back_slow(Args &&...args) {
     const usize new_cap = grow_capacity(size_ + 1);
     if (new_cap == 0) base::oom_abort();
     void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
@@ -800,9 +810,9 @@ inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
     auto guard = base::make_defer([new_data, new_cap]() noexcept { base::free_bytes(new_data, new_cap * sizeof(Json), alignof(Json)); });
     Json *slot = base::construct_at(new_data + size_, base::forward<Args>(args)...);
     guard.dismiss();
-    for (usize i = 0; i < size_; ++i) {
-        base::construct_at(new_data + i, base::move(data_[i]));
-        base::destroy_at(data_ + i);
+    if (size_ > 0) {
+        static_assert(TriviallyRelocatable<Json>, "JsonArray relocation assumes trivially relocatable Json");
+        __builtin_memcpy(static_cast<void *>(new_data), static_cast<const void *>(data_), size_ * sizeof(Json));
     }
     if (data_) {
         base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));

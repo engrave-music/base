@@ -782,17 +782,10 @@ usize JsonArray::grow_capacity(usize min_cap) const noexcept {
 
 void JsonArray::reallocate_to(usize new_cap) {
     if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
-    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
+    static_assert(TriviallyRelocatable<Json>, "JsonArray relocation assumes trivially relocatable Json");
+    void *mem = base::realloc_bytes(data_, cap_ * sizeof(Json), new_cap * sizeof(Json), alignof(Json));
     if (!mem) base::oom_abort();
-    Json *new_data = static_cast<Json *>(mem);
-    for (usize i = 0; i < size_; ++i) {
-        base::construct_at(new_data + i, base::move(data_[i]));
-        base::destroy_at(data_ + i);
-    }
-    if (data_) {
-        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
-    }
-    data_ = new_data;
+    data_ = static_cast<Json *>(mem);
     cap_ = new_cap;
 }
 
@@ -1214,29 +1207,36 @@ constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x060
         // and bytes >= 0x80 shuffle to 0x00 != byte, so v == pshufb(lut, v) is exact for all 256 byte values.
         const __m256i v_lut = _mm256_setr_epi8(' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0, ' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t',
                                                '\n', 0, 0, '\r', 0, 0);
+        // Keep ctz outside the loop so LLVM does not fold p += 32 into a loop-carried tzcnt dependency.
+        u32 hit = 0;
         while (end - p >= 32) {
             const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
             const __m256i ws = _mm256_cmpeq_epi8(v, _mm256_shuffle_epi8(v_lut, v));
             const u32 not_ws = ~static_cast<u32>(_mm256_movemask_epi8(ws));
             if (not_ws != 0u) {
-                return p + static_cast<usize>(__builtin_ctz(not_ws));
+                hit = not_ws;
+                break;
             }
             p += 32;
         }
+        if (hit != 0u) return p + static_cast<usize>(__builtin_ctz(hit));
     }
 #endif
 #if defined(__SSSE3__)
     if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
         const __m128i v_lut = _mm_setr_epi8(' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0);
+        unsigned hit = 0;
         while (end - p >= 16) {
             const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
             const __m128i ws = _mm_cmpeq_epi8(v, _mm_shuffle_epi8(v_lut, v));
             const unsigned not_ws = static_cast<unsigned>(~_mm_movemask_epi8(ws)) & 0xFFFFu;
-            if (not_ws != 0) {
-                return p + static_cast<usize>(__builtin_ctz(not_ws));
+            if (not_ws != 0u) {
+                hit = not_ws;
+                break;
             }
             p += 16;
         }
+        if (hit != 0u) return p + static_cast<usize>(__builtin_ctz(hit));
     }
 #elif defined(__SSE2__)
     if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
@@ -1244,16 +1244,19 @@ constexpr u64 swar_nondigit_mask_from_d(u64 d) noexcept { return (d | (d + 0x060
         const __m128i v_tb = _mm_set1_epi8('\t');
         const __m128i v_nl = _mm_set1_epi8('\n');
         const __m128i v_cr = _mm_set1_epi8('\r');
+        unsigned hit = 0;
         while (end - p >= 16) {
             const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
             const __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_nl)),
                                             _mm_or_si128(_mm_cmpeq_epi8(v, v_tb), _mm_cmpeq_epi8(v, v_cr)));
             const unsigned not_ws = static_cast<unsigned>(~_mm_movemask_epi8(ws)) & 0xFFFFu;
-            if (not_ws != 0) {
-                return p + static_cast<usize>(__builtin_ctz(not_ws));
+            if (not_ws != 0u) {
+                hit = not_ws;
+                break;
             }
             p += 16;
         }
+        if (hit != 0u) return p + static_cast<usize>(__builtin_ctz(hit));
     }
 #elif defined(__aarch64__)
     if (end - p >= 16 && static_cast<u8>(*p) <= 0x20u) {
@@ -2395,6 +2398,74 @@ bool JsonReader::parse_hex4(usize esc_pos, u32 &out) noexcept {
     return true;
 }
 
+#if defined(__AVX2__)
+// Scans [p + i, p + n) at 64 B/iter (2x32B AVX2) + 32 B tail until hitting '"', '\\', < 0x20, or >= 0x80.
+// Outlined so scan_string_chunk's short-string path stays within Win64 volatile ymm0..ymm5 (zero XMM spills),
+// and ctz stays out of the loop body so LLVM cannot fold i += 64 into a loop-carried tzcnt dependency.
+// Precondition: i <= n. Every 32B load is guarded by n - i >= 64 (for +0/+32) or n - i >= 32 (for +0).
+[[gnu::noinline]] static usize scan_ascii_bulk_avx2(const char *p, usize n, usize i) noexcept {
+    const __m256i v20 = _mm256_set1_epi8(0x20);
+    const __m256i vq = _mm256_set1_epi8('"');
+    const __m256i vb = _mm256_set1_epi8('\\');
+    while (n - i >= 64) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i + 32));
+        const __m256i m0 =
+            _mm256_or_si256(_mm256_cmpgt_epi8(v20, v0), _mm256_or_si256(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v0, vb)));
+        const __m256i m1 =
+            _mm256_or_si256(_mm256_cmpgt_epi8(v20, v1), _mm256_or_si256(_mm256_cmpeq_epi8(v1, vq), _mm256_cmpeq_epi8(v1, vb)));
+        if (_mm256_movemask_epi8(_mm256_or_si256(m0, m1)) != 0) [[unlikely]] {
+            u32 hit = static_cast<u32>(_mm256_movemask_epi8(m0));
+            if (hit == 0u) {
+                i += 32;
+                hit = static_cast<u32>(_mm256_movemask_epi8(m1));
+            }
+            return i + static_cast<usize>(__builtin_ctz(hit));
+        }
+        i += 64;
+    }
+    if (n - i >= 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+        const __m256i m = _mm256_or_si256(_mm256_cmpgt_epi8(v20, v), _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vb)));
+        const u32 hit = static_cast<u32>(_mm256_movemask_epi8(m));
+        if (hit != 0u) return i + static_cast<usize>(__builtin_ctz(hit));
+        i += 32;
+    }
+    return i;
+}
+#elif defined(__SSE2__)
+// Scans [p + i, p + n) at 32 B/iter (2x16B SSE2) + 16 B tail until hitting '"', '\\', < 0x20, or >= 0x80.
+// Precondition: i <= n. Every 16B load is guarded by n - i >= 32 (for +0/+16) or n - i >= 16 (for +0).
+[[gnu::noinline]] static usize scan_ascii_bulk_sse2(const char *p, usize n, usize i) noexcept {
+    const __m128i v20 = _mm_set1_epi8(0x20);
+    const __m128i vq = _mm_set1_epi8('"');
+    const __m128i vb = _mm_set1_epi8('\\');
+    while (n - i >= 32) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i + 16));
+        const __m128i m0 = _mm_or_si128(_mm_cmplt_epi8(v0, v20), _mm_or_si128(_mm_cmpeq_epi8(v0, vq), _mm_cmpeq_epi8(v0, vb)));
+        const __m128i m1 = _mm_or_si128(_mm_cmplt_epi8(v1, v20), _mm_or_si128(_mm_cmpeq_epi8(v1, vq), _mm_cmpeq_epi8(v1, vb)));
+        if (_mm_movemask_epi8(_mm_or_si128(m0, m1)) != 0) [[unlikely]] {
+            unsigned hit = static_cast<unsigned>(_mm_movemask_epi8(m0));
+            if (hit == 0u) {
+                i += 16;
+                hit = static_cast<unsigned>(_mm_movemask_epi8(m1));
+            }
+            return i + static_cast<usize>(__builtin_ctz(hit));
+        }
+        i += 32;
+    }
+    if (n - i >= 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+        const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
+        const unsigned hit = static_cast<unsigned>(_mm_movemask_epi8(m));
+        if (hit != 0u) return i + static_cast<usize>(__builtin_ctz(hit));
+        i += 16;
+    }
+    return i;
+}
+#endif
+
 bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
     const char *const p = input_.data();
     const usize n = input_.size();
@@ -2405,34 +2476,37 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
             const __m256i v20 = _mm256_set1_epi8(0x20);
             const __m256i vq = _mm256_set1_epi8('"');
             const __m256i vb = _mm256_set1_epi8('\\');
-            while (n - i >= 32) {
-                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
-                // Signed (0x20 > v) matches control chars (< 0x20) and non-ASCII bytes (>= 0x80).
-                const __m256i m =
-                    _mm256_or_si256(_mm256_cmpgt_epi8(v20, v), _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vb)));
-                const u32 mask = static_cast<u32>(_mm256_movemask_epi8(m));
-                if (mask != 0u) {
-                    i += static_cast<usize>(__builtin_ctz(mask));
-                    goto check_scalar;
-                }
-                i += 32;
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+            // Signed (0x20 > v) matches control chars (< 0x20) and non-ASCII bytes (>= 0x80).
+            const __m256i m =
+                _mm256_or_si256(_mm256_cmpgt_epi8(v20, v), _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vb)));
+            const u32 mask = static_cast<u32>(_mm256_movemask_epi8(m));
+            if (mask != 0u) [[likely]] {
+                i += static_cast<usize>(__builtin_ctz(mask));
+                goto check_scalar;
+            }
+            i += 32;
+            if (n - i >= 32) {
+                i = scan_ascii_bulk_avx2(p, n, i);
+                if (n - i >= 32) goto check_scalar;
             }
         }
-#endif
-#if defined(__SSE2__)
+#elif defined(__SSE2__)
         if (n - i >= 16) {
             const __m128i v20 = _mm_set1_epi8(0x20);
             const __m128i vq = _mm_set1_epi8('"');
             const __m128i vb = _mm_set1_epi8('\\');
-            while (n - i >= 16) {
-                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
-                const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
-                const int mask = _mm_movemask_epi8(m);
-                if (mask != 0) {
-                    i += static_cast<usize>(__builtin_ctz(static_cast<unsigned>(mask)));
-                    goto check_scalar;
-                }
-                i += 16;
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+            const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, v20), _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(m));
+            if (mask != 0u) [[likely]] {
+                i += static_cast<usize>(__builtin_ctz(mask));
+                goto check_scalar;
+            }
+            i += 16;
+            if (n - i >= 16) {
+                i = scan_ascii_bulk_sse2(p, n, i);
+                if (n - i >= 16) goto check_scalar;
             }
         }
 #elif defined(__aarch64__)
@@ -3223,9 +3297,9 @@ bool JsonReader::read_dom(Json &out) {
                     const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
                     if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
                         if (dn.kind == FastDomNumber::Kind::Int) {
-                            base::ignore = arr.emplace_back(dn.val.i);
+                            base::ignore = arr.emplace_back(static_cast<i64>(dn.val.i));
                         } else {
-                            base::ignore = arr.emplace_back(dn.val.d);
+                            base::ignore = arr.emplace_back(static_cast<f64>(dn.val.d));
                         }
                         goto dom_arr_sep;
                     }
