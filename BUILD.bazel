@@ -118,6 +118,7 @@ cc_test(
         "tests/json_reflect_test.cpp",
         "tests/json_test.cpp",
         "tests/json_v052_test.cpp",
+        "tests/json_v060_test.cpp",
         "tests/optional_expected_test.cpp",
         "tests/reflect_link_tu2.cpp",
         "tests/test_main.cpp",
