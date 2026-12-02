@@ -146,7 +146,7 @@ namespace {
 template <class Fn>
 StrView call_strerror_r(Fn fn, int err, char *buf, usize size) noexcept {
     using Ret = decltype(fn(err, buf, size));
-    if constexpr (IsSame<Ret, char *>) {
+    if constexpr (SameAs<Ret, char *>) {
         char *res = fn(err, buf, size);
         return res != nullptr ? StrView(res) : StrView{};
     } else {
