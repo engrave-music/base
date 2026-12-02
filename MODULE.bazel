@@ -1,6 +1,6 @@
 module(
     name = "base",
-    version = "0.5.2",
+    version = "0.6.0",
 )
 
 bazel_dep(name = "platforms", version = "1.0.0")
