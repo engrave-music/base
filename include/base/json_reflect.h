@@ -128,6 +128,7 @@ enum class JsonMissingPolicy : u8 { Error, Keep };
 enum class JsonUnknownPolicy : u8 { Error, Skip };
 enum class JsonDuplicatePolicy : u8 { Error, LastWins };
 enum class JsonFieldOrder : u8 { Declared, Sorted };
+enum class JsonNullPolicy : u8 { AsEmpty, Reject };
 
 // JSON value kind bitmask used by untagged by_kind variants and custom JsonCodec<T>::json_kind_mask.
 enum class JsonKindMask : u8 {
@@ -169,11 +170,14 @@ struct JsonKvMapTag {};
 
 struct JsonNonEmptyTag {};
 
+struct JsonRejectNullTag {};
+
 inline constexpr JsonDefaultTag json_default{};
 inline constexpr JsonEmitNullTag json_emit_null{};
 inline constexpr JsonSkipTag json_skip{};
 inline constexpr JsonKvMapTag json_kv_map{};
 inline constexpr JsonNonEmptyTag json_non_empty{};
+inline constexpr JsonRejectNullTag json_reject_null{};
 
 struct JsonKeyMod {
     StrView key{};
@@ -694,6 +698,15 @@ consteval bool meta_emit_null_optionals() noexcept {
 }
 
 template <class T>
+consteval JsonNullPolicy meta_null_policy() noexcept {
+    if constexpr (requires { JsonMeta<T>::null_policy; }) {
+        return JsonMeta<T>::null_policy;
+    } else {
+        return JsonNullPolicy::AsEmpty;
+    }
+}
+
+template <class T>
 consteval Span<const StrView> meta_ignored_keys() noexcept {
     if constexpr (requires { JsonMeta<T>::ignore; }) {
         if constexpr (requires {
@@ -1136,12 +1149,13 @@ Json encode_kv_map_dom(const Seq &seq) {
 }
 
 template <class Field>
-bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, JsonDecodeError &err) {
+bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, JsonDecodeError &err,
+                              [[maybe_unused]] bool reject_null = false) {
     if constexpr (OptionalLike<Field>) {
         using Inner = typename Field::value_type;
         static_assert(KvMapSequenceLike<Inner>, "json_kv_map requires a sequence of string-keyed pairs");
         r.skip_ws();
-        if (r.peek() == JsonToken::Null) {
+        if (!reject_null && r.peek() == JsonToken::Null) {
             if (!r.read_null()) {
                 copy_reader_error(r, err);
                 return false;
@@ -1176,11 +1190,12 @@ bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, J
 }
 
 template <class Field>
-bool decode_kv_map_field_dom(JsonRef ref, Field &out, bool allow_duplicate, JsonDecodeError &err) {
+bool decode_kv_map_field_dom(JsonRef ref, Field &out, bool allow_duplicate, JsonDecodeError &err,
+                             [[maybe_unused]] bool reject_null = false) {
     if constexpr (OptionalLike<Field>) {
         using Inner = typename Field::value_type;
         static_assert(KvMapSequenceLike<Inner>, "json_kv_map requires a sequence of string-keyed pairs");
-        if (ref.is_missing() || ref.is_null()) {
+        if (ref.is_missing() || (!reject_null && ref.is_null())) {
             out.reset();
             return true;
         }
@@ -1322,6 +1337,9 @@ consteval u16 compute_field_flags(const ModsPack &mods) noexcept {
         if constexpr (pack_has_mod<JsonEmitNullTag>(mods) || meta_emit_null_optionals<T>()) {
             flags |= kFieldEmitNull;
         }
+        if constexpr (pack_has_mod<JsonRejectNullTag>(mods) || meta_null_policy<T>() == JsonNullPolicy::Reject) {
+            flags |= kFieldRejectNull;
+        }
         return flags;
     } else {
         if constexpr (pack_has_mod<JsonDefaultTag>(mods) || meta_missing<T>() == JsonMissingPolicy::Keep) {
@@ -1369,6 +1387,37 @@ consteval StrView struct_field_wire_name() noexcept {
     }
 }
 
+template <OptionalLike Opt>
+bool decode_optional_non_null_text(JsonReader &r, Opt &out, JsonDecodeError &err) {
+    if constexpr (requires {
+                      { out.emplace() } -> ConvertibleTo<typename Opt::value_type &>;
+                  }) {
+        auto &inner = out.emplace();
+        if (!decode_value_text(r, inner, err)) {
+            out.reset();
+            return false;
+        }
+        return true;
+    } else {
+        typename Opt::value_type inner{};
+        if (!decode_value_text(r, inner, err)) return false;
+        out.emplace(base::move(inner));
+        return true;
+    }
+}
+
+template <OptionalLike Opt>
+bool decode_optional_non_null_dom(JsonRef ref, Opt &out, JsonDecodeError &err) {
+    if (ref.is_missing()) {
+        out.reset();
+        return true;
+    }
+    typename Opt::value_type inner{};
+    if (!decode_value_dom(ref, inner, err)) return false;
+    out.emplace(base::move(inner));
+    return true;
+}
+
 template <class T, usize FieldIdx, bool Reflected>
 bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) {
     T &obj = *static_cast<T *>(obj_ptr);
@@ -1378,6 +1427,8 @@ bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) 
     constexpr bool allow_dup = (meta_duplicate<T>() == JsonDuplicatePolicy::LastWins);
     constexpr bool has_constraints = pack_has_any_constraint(mods);
     constexpr bool is_kv_mod = pack_has_mod<JsonKvMapTag>(mods);
+    constexpr bool reject_null =
+        OptionalLike<FieldT> && (pack_has_mod<JsonRejectNullTag>(mods) || meta_null_policy<T>() == JsonNullPolicy::Reject);
 
     // Unconstrained built-in fields whose decoder fully overwrites/clears the destination can decode directly in place.
     constexpr bool can_decode_in_place =
@@ -1386,7 +1437,13 @@ bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) 
          OptionalLike<FieldT> || is_json_nullable_v<FieldT> || DynamicSequenceLike<FieldT> || Enum<FieldT>);
 
     if constexpr (can_decode_in_place) {
-        if (!decode_value_text(r, field, err)) {
+        bool ok = false;
+        if constexpr (reject_null) {
+            ok = decode_optional_non_null_text(r, field, err);
+        } else {
+            ok = decode_value_text(r, field, err);
+        }
+        if (!ok) {
             copy_reader_error(r, err);
             return false;
         }
@@ -1400,9 +1457,11 @@ bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) 
         FieldT tmp{};
         bool ok = false;
         if constexpr (is_kv_mod) {
-            ok = decode_kv_map_field_text(r, tmp, allow_dup, err);
+            ok = decode_kv_map_field_text(r, tmp, allow_dup, err, reject_null);
         } else if constexpr (is_json_kv_map_v<FieldT>) {
             ok = decode_kv_map_text(r, tmp.entries, allow_dup, err);
+        } else if constexpr (reject_null) {
+            ok = decode_optional_non_null_text(r, tmp, err);
         } else {
             ok = decode_value_text(r, tmp, err);
         }
@@ -1425,13 +1484,17 @@ bool struct_field_read_dom(JsonRef ref, void *obj_ptr, JsonDecodeError &err) {
     using FieldT = remove_cvref_t<decltype(field)>;
     constexpr const auto &mods = struct_field_mods<T, FieldIdx, Reflected>();
     constexpr bool allow_dup = (meta_duplicate<T>() == JsonDuplicatePolicy::LastWins);
+    constexpr bool reject_null =
+        OptionalLike<FieldT> && (pack_has_mod<JsonRejectNullTag>(mods) || meta_null_policy<T>() == JsonNullPolicy::Reject);
 
     FieldT tmp{};
     bool ok = false;
     if constexpr (pack_has_mod<JsonKvMapTag>(mods)) {
-        ok = decode_kv_map_field_dom(ref, tmp, allow_dup, err);
+        ok = decode_kv_map_field_dom(ref, tmp, allow_dup, err, reject_null);
     } else if constexpr (is_json_kv_map_v<FieldT>) {
         ok = decode_kv_map_dom(ref, tmp.entries, allow_dup, err);
+    } else if constexpr (reject_null) {
+        ok = decode_optional_non_null_dom(ref, tmp, err);
     } else {
         ok = decode_value_dom(ref, tmp, err);
     }
@@ -2778,7 +2841,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
         return true;
     } else if constexpr (SameAs<T, bool>) {
         const Optional<bool> v = ref.try_bool();
-        if (!v) {
+        if (!v.has_value()) {
             set_decode_error(err, JsonErrorCode::ExpectedBool, 0, "expected boolean");
             return false;
         }

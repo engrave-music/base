@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/span.h"
 #include "base/str_view.h"
 #include "base/string.h"
@@ -27,9 +28,9 @@ struct StrBuf {
 
     void push_back(char ch) { buf_.push_back(ch); }
 
-    [[nodiscard]] StrView view() const noexcept { return buf_.view(); }
+    [[nodiscard]] StrView view() const noexcept [[clang::lifetimebound]] { return buf_.view(); }
 
-    [[nodiscard]] const String &str() const noexcept { return buf_; }
+    [[nodiscard]] const String &str() const noexcept [[clang::lifetimebound]] { return buf_; }
 
     [[nodiscard]] String take() noexcept { return base::move(buf_); }
 
@@ -75,6 +76,72 @@ namespace detail {
 
 template <class T>
 concept HasCustomFormatter = requires(StrBuf &out, const T &val, const FormatSpec &spec) { Formatter<T>::format(out, val, spec); };
+
+struct FormatArg {
+    enum class Kind : u8 {
+        Bool,
+        Char,
+        I64,
+        U64,
+        F64,
+        Str,
+        Ptr,
+        Custom,
+    };
+
+    struct CustomRef {
+        const void *ptr;
+        void (*fn)(StrBuf &, const void *, const FormatSpec &);
+    };
+
+    Kind kind = Kind::Ptr;
+
+    union {
+        bool b;
+        char c;
+        i64 i;
+        u64 u;
+        double f;
+        StrView s;
+        const void *p;
+        CustomRef custom;
+    };
+
+    constexpr FormatArg() noexcept : kind(Kind::Ptr), p(nullptr) {}
+};
+
+template <class T>
+consteval FormatArg::Kind classify_format_arg() noexcept {
+    using U = remove_cvref_t<T>;
+    if constexpr (HasCustomFormatter<U>) {
+        return FormatArg::Kind::Custom;
+    } else if constexpr (SameAs<U, bool>) {
+        return FormatArg::Kind::Bool;
+    } else if constexpr (SameAs<U, char>) {
+        return FormatArg::Kind::Char;
+    } else if constexpr (Integral<U>) {
+        if constexpr (is_signed_v<U>) {
+            return FormatArg::Kind::I64;
+        } else {
+            return FormatArg::Kind::U64;
+        }
+    } else if constexpr (FloatingPoint<U>) {
+        return FormatArg::Kind::F64;
+    } else if constexpr (SameAs<U, nullptr_t>) {
+        return FormatArg::Kind::Ptr;
+    } else if constexpr (SameAs<U, const char *> || SameAs<U, char *>) {
+        return FormatArg::Kind::Str;
+    } else if constexpr (is_bounded_array_v<U> && SameAs<remove_cv_t<remove_extent_t<U>>, char>) {
+        return FormatArg::Kind::Str;
+    } else if constexpr (SameAs<U, StrView> || SameAs<U, String> || is_convertible_v<const U &, StrView>) {
+        return FormatArg::Kind::Str;
+    } else if constexpr (SameAs<U, const void *> || SameAs<U, void *>) {
+        return FormatArg::Kind::Ptr;
+    } else {
+        static_assert(always_false_v<U>, "Type is not formattable; specialize base::Formatter<T>");
+        return FormatArg::Kind::Custom;
+    }
+}
 
 constexpr bool is_align_char(char c) noexcept { return c == '<' || c == '>' || c == '^'; }
 
@@ -170,10 +237,96 @@ constexpr bool parse_format_spec(StrView spec, FormatSpec &out) noexcept {
     return pos == n;
 }
 
+constexpr const char *validate_spec_for_kind(const FormatSpec &spec, FormatArg::Kind kind) noexcept {
+    switch (kind) {
+        case FormatArg::Kind::Custom: return nullptr;
+        case FormatArg::Kind::I64:
+        case FormatArg::Kind::U64: {
+            if (spec.precision >= 0) {
+                return "precision is not allowed for integer arguments";
+            }
+            if (spec.type == 'c') {
+                if (spec.sign != '\0' || spec.alt || spec.zero_pad) {
+                    return "sign, '#', and '0' are not allowed with 'c' presentation";
+                }
+                return nullptr;
+            }
+            switch (spec.type) {
+                case '\0':
+                case 'd':
+                case 'x':
+                case 'X':
+                case 'o':
+                case 'b':
+                case 'B': return nullptr;
+                default: return "invalid presentation type for integer argument";
+            }
+        }
+        case FormatArg::Kind::F64: {
+            switch (spec.type) {
+                case '\0':
+                case 'f':
+                case 'F':
+                case 'e':
+                case 'E':
+                case 'g':
+                case 'G': return nullptr;
+                default: return "invalid presentation type for floating-point argument";
+            }
+        }
+        case FormatArg::Kind::Str: {
+            if (spec.type != '\0' && spec.type != 's') {
+                return "invalid presentation type for string argument";
+            }
+            if (spec.sign != '\0' || spec.alt || spec.zero_pad) {
+                return "sign, '#', and '0' are not allowed for string arguments";
+            }
+            return nullptr;
+        }
+        case FormatArg::Kind::Bool: {
+            if (spec.type != '\0' && spec.type != 's') {
+                return "invalid presentation type for bool argument";
+            }
+            if (spec.sign != '\0' || spec.alt || spec.zero_pad) {
+                return "sign, '#', and '0' are not allowed for bool arguments";
+            }
+            if (spec.precision >= 0) {
+                return "precision is not allowed for bool arguments";
+            }
+            return nullptr;
+        }
+        case FormatArg::Kind::Char: {
+            if (spec.type != '\0' && spec.type != 'c') {
+                return "invalid presentation type for char argument";
+            }
+            if (spec.sign != '\0' || spec.alt || spec.zero_pad) {
+                return "sign, '#', and '0' are not allowed for char arguments";
+            }
+            if (spec.precision >= 0) {
+                return "precision is not allowed for char arguments";
+            }
+            return nullptr;
+        }
+        case FormatArg::Kind::Ptr: {
+            if (spec.type != '\0' && spec.type != 'p') {
+                return "invalid presentation type for pointer argument";
+            }
+            if (spec.sign != '\0' || spec.alt || spec.zero_pad) {
+                return "sign, '#', and '0' are not allowed for pointer arguments";
+            }
+            if (spec.precision >= 0) {
+                return "precision is not allowed for pointer arguments";
+            }
+            return nullptr;
+        }
+    }
+    return "unknown format argument kind";
+}
+
 // Non-constexpr sink: invoking it inside consteval triggers a compile-time diagnostic.
 inline void format_string_error(const char *) noexcept {}
 
-constexpr void validate_format_string(StrView fmt, usize arg_count) {
+constexpr const char *validate_format_string_err(StrView fmt, const FormatArg::Kind *kinds, usize arg_count) noexcept {
     const usize n = fmt.size();
     usize i = 0;
     usize placeholders = 0;
@@ -193,21 +346,27 @@ constexpr void validate_format_string(StrView fmt, usize arg_count) {
                 ++i;
                 spec_start = i;
             } else if (i < n && fmt[i] != '}') {
-                format_string_error("unexpected characters before ':' or '}' in format string");
+                return "unexpected characters before ':' or '}' in format string";
             }
             while (i < n && fmt[i] != '}') {
                 if (fmt[i] == '{') {
-                    format_string_error("unescaped '{' inside format spec");
+                    return "unescaped '{' inside format spec";
                 }
                 ++i;
             }
             if (i >= n) {
-                format_string_error("unmatched '{' in format string");
+                return "unmatched '{' in format string";
+            }
+            if (placeholders >= arg_count) {
+                return "format placeholder count exceeds argument count";
             }
             if (has_spec) {
                 FormatSpec parsed{};
                 if (!parse_format_spec(fmt.substr(spec_start, i - spec_start), parsed)) {
-                    format_string_error("malformed format specification");
+                    return "malformed format specification";
+                }
+                if (const char *spec_err = validate_spec_for_kind(parsed, kinds[placeholders])) {
+                    return spec_err;
                 }
             }
             ++placeholders;
@@ -217,49 +376,27 @@ constexpr void validate_format_string(StrView fmt, usize arg_count) {
                 i += 2;
                 continue;
             }
-            format_string_error("unmatched '}' in format string");
+            return "unmatched '}' in format string";
         } else {
             ++i;
         }
     }
 
     if (placeholders != arg_count) {
-        format_string_error("format placeholder count does not match argument count");
+        return "format placeholder count does not match argument count";
     }
+    return nullptr;
 }
 
-struct FormatArg {
-    enum class Kind : u8 {
-        Bool,
-        Char,
-        I64,
-        U64,
-        F64,
-        Str,
-        Ptr,
-        Custom,
-    };
-
-    struct CustomRef {
-        const void *ptr;
-        void (*fn)(StrBuf &, const void *, const FormatSpec &);
-    };
-
-    Kind kind = Kind::Ptr;
-
-    union {
-        bool b;
-        char c;
-        i64 i;
-        u64 u;
-        double f;
-        StrView s;
-        const void *p;
-        CustomRef custom;
-    };
-
-    constexpr FormatArg() noexcept : kind(Kind::Ptr), p(nullptr) {}
-};
+template <class... Args>
+consteval bool is_valid_format_string(StrView fmt) noexcept {
+    if constexpr (sizeof...(Args) == 0) {
+        return validate_format_string_err(fmt, nullptr, 0) == nullptr;
+    } else {
+        constexpr FormatArg::Kind kinds[sizeof...(Args)] = {classify_format_arg<Args>()...};
+        return validate_format_string_err(fmt, kinds, sizeof...(Args)) == nullptr;
+    }
+}
 
 template <class T>
 [[nodiscard]] inline FormatArg make_format_arg(const T &val) noexcept {
@@ -315,6 +452,10 @@ template <class T>
     return arg;
 }
 
+void vformat_to(StrBuf &out, StrView fmt, Span<const FormatArg> args);
+void vformat_to(String &out, StrView fmt, Span<const FormatArg> args);
+[[nodiscard]] Optional<StrView> vformat_to(Span<char> buf, StrView fmt, Span<const FormatArg> args);
+
 } // namespace detail
 
 template <class... Args>
@@ -323,32 +464,53 @@ struct FormatString {
 
     template <usize N>
     consteval FormatString(const char (&lit)[N]) : str(lit, N > 0 && lit[N - 1] == '\0' ? N - 1 : N) {
-        detail::validate_format_string(str, sizeof...(Args));
+        check(str);
     }
 
-    consteval FormatString(StrView sv) : str(sv) { detail::validate_format_string(str, sizeof...(Args)); }
-};
+    consteval FormatString(StrView sv) : str(sv) { check(str); }
 
-void vformat_to(StrBuf &out, StrView fmt, Span<const detail::FormatArg> args);
-void vformat_to(String &out, StrView fmt, Span<const detail::FormatArg> args);
+private:
+    static consteval void check(StrView sv) {
+        if constexpr (sizeof...(Args) == 0) {
+            if (const char *err = detail::validate_format_string_err(sv, nullptr, 0)) {
+                detail::format_string_error(err);
+            }
+        } else {
+            constexpr detail::FormatArg::Kind kinds[sizeof...(Args)] = {detail::classify_format_arg<Args>()...};
+            if (const char *err = detail::validate_format_string_err(sv, kinds, sizeof...(Args))) {
+                detail::format_string_error(err);
+            }
+        }
+    }
+};
 
 template <class... Args>
 inline void format_to(StrBuf &out, FormatString<type_identity_t<Args>...> fmt, const Args &...args) {
     if constexpr (sizeof...(Args) == 0) {
-        vformat_to(out, fmt.str, Span<const detail::FormatArg>());
+        detail::vformat_to(out, fmt.str, Span<const detail::FormatArg>());
     } else {
         const detail::FormatArg arg_arr[sizeof...(Args)] = {detail::make_format_arg(args)...};
-        vformat_to(out, fmt.str, Span<const detail::FormatArg>(arg_arr, sizeof...(Args)));
+        detail::vformat_to(out, fmt.str, Span<const detail::FormatArg>(arg_arr, sizeof...(Args)));
     }
 }
 
 template <class... Args>
 inline void format_to(String &out, FormatString<type_identity_t<Args>...> fmt, const Args &...args) {
     if constexpr (sizeof...(Args) == 0) {
-        vformat_to(out, fmt.str, Span<const detail::FormatArg>());
+        detail::vformat_to(out, fmt.str, Span<const detail::FormatArg>());
     } else {
         const detail::FormatArg arg_arr[sizeof...(Args)] = {detail::make_format_arg(args)...};
-        vformat_to(out, fmt.str, Span<const detail::FormatArg>(arg_arr, sizeof...(Args)));
+        detail::vformat_to(out, fmt.str, Span<const detail::FormatArg>(arg_arr, sizeof...(Args)));
+    }
+}
+
+template <class... Args>
+[[nodiscard]] inline Optional<StrView> format_to(Span<char> buf, FormatString<type_identity_t<Args>...> fmt, const Args &...args) {
+    if constexpr (sizeof...(Args) == 0) {
+        return detail::vformat_to(buf, fmt.str, Span<const detail::FormatArg>());
+    } else {
+        const detail::FormatArg arg_arr[sizeof...(Args)] = {detail::make_format_arg(args)...};
+        return detail::vformat_to(buf, fmt.str, Span<const detail::FormatArg>(arg_arr, sizeof...(Args)));
     }
 }
 

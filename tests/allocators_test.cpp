@@ -38,6 +38,8 @@ static_assert(!base::is_move_assignable_v<base::ArenaScope>);
 static_assert(sizeof(base::OffsetAlloc) == 8);
 static_assert(base::is_trivially_copyable_v<base::OffsetAlloc>);
 static_assert(base::TriviallyRelocatable<base::OffsetAlloc>);
+static_assert(!base::is_constructible_v<base::OffsetAlloc, base::u32, base::u32>);
+static_assert(base::SameAs<decltype(base::declval<base::OffsetAllocator &>().allocate(1)), base::Optional<base::OffsetAlloc>>);
 static_assert(base::TriviallyRelocatable<base::OffsetAllocator>);
 static_assert(!base::Copyable<base::OffsetAllocator>);
 static_assert(base::NothrowMovable<base::OffsetAllocator>);
@@ -499,6 +501,75 @@ TEST(ArenaTest, MoveSemanticsAndSelfMove) {
     EXPECT_EQ(dtors, (std::vector<int>{10, 20}));
 }
 
+TEST(ArenaTest, SingleDtorNodeArrayOverheadAndNestedScopes) {
+    // Non-trivial alloc_array and copy_slice use a single DtorNode (O(1) metadata overhead, not O(N)).
+    std::vector<int> elem_log;
+    ThrowingArrayElem::log = &elem_log;
+    ThrowingArrayElem::next_id = 0;
+    ThrowingArrayElem::fail_at = -1;
+    {
+        base::Arena arena(8192);
+        const base::usize kCount = 128;
+        const base::usize before_arr = arena.bytes_used();
+        base::Span<ThrowingArrayElem> arr = arena.alloc_array<ThrowingArrayElem>(kCount);
+        const base::usize arr_delta = arena.bytes_used() - before_arr;
+        ASSERT_EQ(arr.size(), kCount);
+        // Single DtorNode (32 B) + alignment slack is <= 64 B regardless of kCount.
+        EXPECT_LE(arr_delta, kCount * sizeof(ThrowingArrayElem) + 64u);
+
+        const base::usize before_copy = arena.bytes_used();
+        base::Span<ThrowingArrayElem> copy = arena.copy_slice<ThrowingArrayElem>(arr);
+        const base::usize copy_delta = arena.bytes_used() - before_copy;
+        ASSERT_EQ(copy.size(), kCount);
+        EXPECT_LE(copy_delta, kCount * sizeof(ThrowingArrayElem) + 64u);
+    }
+    EXPECT_EQ(elem_log.size(), 256u);
+    // Reverse order within each array, LIFO between arrays (copy destroyed before arr).
+    EXPECT_EQ(elem_log[128], 127);
+    EXPECT_EQ(elem_log[255], 0);
+    ThrowingArrayElem::log = nullptr;
+
+    // Nested ArenaScopes (including empty nested scopes and post-reset reuse) preserve LIFO and bytes_used.
+    std::vector<int> dtors;
+    base::Arena arena(512);
+    {
+        base::ArenaScope outer(arena);
+        base::ignore = arena.make<TrackedObj>(1, &dtors);
+        const base::usize after_outer_obj = arena.bytes_used();
+        {
+            base::ArenaScope mid(arena);
+            base::ignore = arena.make<TrackedObj>(2, &dtors);
+            const base::usize after_mid_obj = arena.bytes_used();
+            { base::ArenaScope inner_empty(arena); }
+            EXPECT_EQ(arena.bytes_used(), after_mid_obj);
+            {
+                base::ArenaScope inner(arena);
+                base::ignore = arena.make<TrackedObj>(3, &dtors);
+                EXPECT_TRUE(dtors.empty());
+            }
+            EXPECT_EQ(dtors, (std::vector<int>{3}));
+            EXPECT_EQ(arena.bytes_used(), after_mid_obj);
+        }
+        EXPECT_EQ(dtors, (std::vector<int>{3, 2}));
+        EXPECT_EQ(arena.bytes_used(), after_outer_obj);
+    }
+    EXPECT_EQ(dtors, (std::vector<int>{3, 2, 1}));
+    EXPECT_EQ(arena.bytes_used(), 0u);
+
+    // After reset(), fresh marks and nested scopes continue to work cleanly.
+    arena.reset();
+    {
+        base::ArenaScope s1(arena);
+        base::ignore = arena.make<TrackedObj>(10, &dtors);
+        {
+            base::ArenaScope s2(arena);
+            base::ignore = arena.make<TrackedObj>(20, &dtors);
+        }
+        EXPECT_EQ(dtors, (std::vector<int>{3, 2, 1, 20}));
+    }
+    EXPECT_EQ(dtors, (std::vector<int>{3, 2, 1, 20, 10}));
+}
+
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define BASE_TEST_ASAN_ENABLED 1
@@ -546,19 +617,18 @@ TEST(OffsetAllocatorTest, EmptyZeroAndMaxCapacityClamping) {
     base::OffsetAllocator def;
     EXPECT_EQ(def.capacity(), 0u);
     EXPECT_EQ(def.max_allocs(), 0u);
-    EXPECT_FALSE(def.allocate(1));
+    EXPECT_FALSE(def.allocate(1).has_value());
     EXPECT_EQ(def.storage_report().total_free_space, 0u);
     EXPECT_EQ(def.storage_report().largest_free_region, 0u);
-    def.free(base::OffsetAlloc{});
     def.reset();
 
     base::OffsetAllocator zero_size(0, 64);
     EXPECT_EQ(zero_size.capacity(), 0u);
-    EXPECT_FALSE(zero_size.allocate(1));
+    EXPECT_FALSE(zero_size.allocate(1).has_value());
 
     base::OffsetAllocator zero_nodes(1024, 0);
     EXPECT_EQ(zero_nodes.capacity(), 0u);
-    EXPECT_FALSE(zero_nodes.allocate(1));
+    EXPECT_FALSE(zero_nodes.allocate(1).has_value());
 
     // Capacities above k_max_size clamp safely to k_max_size (0xf0000000).
     base::OffsetAllocator clamped(0xffffffffu, 32);
@@ -568,15 +638,16 @@ TEST(OffsetAllocatorTest, EmptyZeroAndMaxCapacityClamping) {
     EXPECT_EQ(rep.largest_free_region, base::OffsetAllocator::k_max_size);
 
     // Exact k_max_size succeeds; k_max_size + 1 fails cleanly.
-    EXPECT_FALSE(clamped.allocate(base::OffsetAllocator::k_max_size + 1u));
-    EXPECT_FALSE(clamped.allocate(0));
-    const base::OffsetAlloc whole = clamped.allocate(base::OffsetAllocator::k_max_size);
-    ASSERT_TRUE(whole);
-    EXPECT_EQ(whole.offset, 0u);
-    EXPECT_EQ(clamped.allocation_size(whole), base::OffsetAllocator::k_max_size);
+    EXPECT_FALSE(clamped.allocate(base::OffsetAllocator::k_max_size + 1u).has_value());
+    EXPECT_FALSE(clamped.allocate(0).has_value());
+    const base::Optional<base::OffsetAlloc> whole = clamped.allocate(base::OffsetAllocator::k_max_size);
+    ASSERT_TRUE(whole.has_value());
+    EXPECT_EQ(whole->offset(), 0u);
+    EXPECT_EQ(*whole, *whole);
+    EXPECT_EQ(clamped.allocation_size(*whole), base::OffsetAllocator::k_max_size);
     EXPECT_EQ(clamped.storage_report().total_free_space, 0u);
 
-    clamped.free(whole);
+    clamped.free(*whole);
     EXPECT_EQ(clamped.storage_report().total_free_space, base::OffsetAllocator::k_max_size);
     EXPECT_EQ(clamped.storage_report().largest_free_region, base::OffsetAllocator::k_max_size);
 }
@@ -603,12 +674,12 @@ TEST(OffsetAllocatorTest, FloatBinTableAndBoundarySizes) {
         1025u, 65535u, 65536u, 65537u, 0x0fffffffu, 0x10000000u, 0x7fffffffu, 0x80000000u, 0xefffffffu,
     };
     for (base::u32 sz : sizes) {
-        const base::OffsetAlloc h = alloc.allocate(sz);
-        ASSERT_TRUE(h) << "size=" << sz;
-        EXPECT_EQ(h.offset, 0u);
-        EXPECT_EQ(alloc.allocation_size(h), sz);
+        const auto h = alloc.allocate(sz);
+        ASSERT_TRUE(h.has_value()) << "size=" << sz;
+        EXPECT_EQ(h->offset(), 0u);
+        EXPECT_EQ(alloc.allocation_size(*h), sz);
         EXPECT_EQ(alloc.storage_report().total_free_space, base::OffsetAllocator::k_max_size - sz);
-        alloc.free(h);
+        alloc.free(*h);
         EXPECT_EQ(alloc.storage_report().total_free_space, base::OffsetAllocator::k_max_size);
     }
 }
@@ -622,20 +693,21 @@ TEST(OffsetAllocatorTest, BidirectionalCoalescingAndBinMaskClearing) {
     const auto b = alloc.allocate(128);
     const auto c = alloc.allocate(128);
     ASSERT_TRUE(a && b && c);
-    EXPECT_EQ(a.offset, 0u);
-    EXPECT_EQ(b.offset, 128u);
-    EXPECT_EQ(c.offset, 256u);
+    EXPECT_EQ(a->offset(), 0u);
+    EXPECT_EQ(b->offset(), 128u);
+    EXPECT_EQ(c->offset(), 256u);
+    EXPECT_NE(*a, *b);
     EXPECT_EQ(alloc.storage_report().total_free_space, 0u);
 
-    alloc.free(b);
+    alloc.free(*b);
     EXPECT_EQ(alloc.storage_report().total_free_space, 128u);
-    alloc.free(a); // right-coalesces with b -> [0, 256)
+    alloc.free(*a); // right-coalesces with b -> [0, 256)
     EXPECT_EQ(alloc.storage_report().total_free_space, 256u);
     const auto ab = alloc.allocate(256);
     ASSERT_TRUE(ab);
-    EXPECT_EQ(ab.offset, 0u);
-    alloc.free(c);
-    alloc.free(ab); // coalesces with c -> [0, 384)
+    EXPECT_EQ(ab->offset(), 0u);
+    alloc.free(*c);
+    alloc.free(*ab); // coalesces with c -> [0, 384)
     EXPECT_EQ(alloc.storage_report().total_free_space, 384u);
 
     // 2. Both-sides coalesce: free left, free right, then free middle.
@@ -643,14 +715,14 @@ TEST(OffsetAllocatorTest, BidirectionalCoalescingAndBinMaskClearing) {
     const auto y = alloc.allocate(128);
     const auto z = alloc.allocate(128);
     ASSERT_TRUE(x && y && z);
-    alloc.free(x);
-    alloc.free(z);
+    alloc.free(*x);
+    alloc.free(*z);
     EXPECT_FALSE(alloc.allocate(192)); // two disjoint 128-byte holes
-    alloc.free(y);                     // merges all three into [0, 384)
+    alloc.free(*y);                    // merges all three into [0, 384)
     const auto all = alloc.allocate(384);
     ASSERT_TRUE(all);
-    EXPECT_EQ(all.offset, 0u);
-    alloc.free(all);
+    EXPECT_EQ(all->offset(), 0u);
+    alloc.free(*all);
 
     // Non-bin-aligned capacity (100 lies between bin 96 and bin 104):
     // largest_free_region reports the O(1) guaranteed-allocatable bin floor (96).
@@ -661,7 +733,7 @@ TEST(OffsetAllocatorTest, BidirectionalCoalescingAndBinMaskClearing) {
     const auto q96 = quant.allocate(96);
     ASSERT_TRUE(q96);
     EXPECT_EQ(quant.storage_report().total_free_space, 4u);
-    quant.free(q96);
+    quant.free(*q96);
     EXPECT_EQ(quant.storage_report().total_free_space, 100u);
 
     // 3. Multiple free blocks in the exact same leaf bin, then drain bin completely.
@@ -669,9 +741,11 @@ TEST(OffsetAllocatorTest, BidirectionalCoalescingAndBinMaskClearing) {
     std::vector<base::OffsetAlloc> guards;
     std::vector<base::OffsetAlloc> holes;
     for (int i = 0; i < 4; ++i) {
-        holes.push_back(multi.allocate(64));
-        guards.push_back(multi.allocate(64));
-        ASSERT_TRUE(holes.back() && guards.back());
+        auto h = multi.allocate(64);
+        auto g = multi.allocate(64);
+        ASSERT_TRUE(h && g);
+        holes.push_back(*h);
+        guards.push_back(*g);
     }
     for (auto h : holes) multi.free(h);
 
@@ -684,17 +758,17 @@ TEST(OffsetAllocatorTest, BidirectionalCoalescingAndBinMaskClearing) {
     for (int i = 0; i < 4; ++i) {
         auto h = multi.allocate(64);
         ASSERT_TRUE(h);
-        reallocated.push_back(h);
+        reallocated.push_back(*h);
     }
     EXPECT_EQ(multi.storage_report_full().free_regions[32].count, 0u);
     // Next 64-byte allocation must cleanly find the remaining trailing block at offset 512.
     const auto tail = multi.allocate(64);
     ASSERT_TRUE(tail);
-    EXPECT_EQ(tail.offset, 512u);
+    EXPECT_EQ(tail->offset(), 512u);
 
     for (auto h : reallocated) multi.free(h);
     for (auto g : guards) multi.free(g);
-    multi.free(tail);
+    multi.free(*tail);
     EXPECT_EQ(multi.storage_report().total_free_space, 1024u);
     EXPECT_EQ(multi.storage_report().largest_free_region, 1024u);
 }
@@ -704,11 +778,11 @@ TEST(OffsetAllocatorTest, NodePoolExhaustionPreservesExactAccounting) {
     base::OffsetAllocator one(1000, 1);
     const auto h1 = one.allocate(100);
     ASSERT_TRUE(h1);
-    EXPECT_EQ(h1.offset, 0u);
-    EXPECT_EQ(one.allocation_size(h1), 1000u);
+    EXPECT_EQ(h1->offset(), 0u);
+    EXPECT_EQ(one.allocation_size(*h1), 1000u);
     EXPECT_EQ(one.storage_report().total_free_space, 0u);
     EXPECT_FALSE(one.allocate(1));
-    one.free(h1);
+    one.free(*h1);
     EXPECT_EQ(one.storage_report().total_free_space, 1000u);
 
     // 4-node allocator: 3 splits consume all 4 nodes; 4th allocation gets unsplit remainder.
@@ -717,35 +791,35 @@ TEST(OffsetAllocatorTest, NodePoolExhaustionPreservesExactAccounting) {
     const auto a2 = tight.allocate(100);
     const auto a3 = tight.allocate(100);
     ASSERT_TRUE(a1 && a2 && a3);
-    EXPECT_EQ(tight.allocation_size(a1), 100u);
-    EXPECT_EQ(tight.allocation_size(a2), 100u);
-    EXPECT_EQ(tight.allocation_size(a3), 100u);
+    EXPECT_EQ(tight.allocation_size(*a1), 100u);
+    EXPECT_EQ(tight.allocation_size(*a2), 100u);
+    EXPECT_EQ(tight.allocation_size(*a3), 100u);
     EXPECT_EQ(tight.storage_report().total_free_space, 700u);
 
     // Node pool is now exhausted (free_count_ == 0): 4th alloc succeeds with full 700-byte remainder.
     const auto a4 = tight.allocate(100);
     ASSERT_TRUE(a4);
-    EXPECT_EQ(a4.offset, 300u);
-    EXPECT_EQ(tight.allocation_size(a4), 700u);
+    EXPECT_EQ(a4->offset(), 300u);
+    EXPECT_EQ(tight.allocation_size(*a4), 700u);
     EXPECT_EQ(tight.storage_report().total_free_space, 0u);
-    EXPECT_EQ(tight.allocation_size(a1) + tight.allocation_size(a2) + tight.allocation_size(a3) + tight.allocation_size(a4), 1000u);
+    EXPECT_EQ(tight.allocation_size(*a1) + tight.allocation_size(*a2) + tight.allocation_size(*a3) + tight.allocation_size(*a4), 1000u);
 
     // 5th alloc fails cleanly without underflow.
     EXPECT_FALSE(tight.allocate(1));
 
     // Freeing a2 creates a 100-byte hole; re-allocating 50 gets the full unsplit 100-byte hole.
-    tight.free(a2);
+    tight.free(*a2);
     EXPECT_EQ(tight.storage_report().total_free_space, 100u);
     const auto a2b = tight.allocate(50);
     ASSERT_TRUE(a2b);
-    EXPECT_EQ(a2b.offset, 100u);
-    EXPECT_EQ(tight.allocation_size(a2b), 100u);
+    EXPECT_EQ(a2b->offset(), 100u);
+    EXPECT_EQ(tight.allocation_size(*a2b), 100u);
     EXPECT_EQ(tight.storage_report().total_free_space, 0u);
 
-    tight.free(a1);
-    tight.free(a2b);
-    tight.free(a3);
-    tight.free(a4);
+    tight.free(*a1);
+    tight.free(*a2b);
+    tight.free(*a3);
+    tight.free(*a4);
     EXPECT_EQ(tight.storage_report().total_free_space, 1000u);
 
     const auto full = tight.storage_report_full();
@@ -765,8 +839,8 @@ TEST(OffsetAllocatorTest, MoveSemanticsAndReset) {
     EXPECT_EQ(a.max_allocs(), 0u);
     EXPECT_FALSE(a.allocate(1));
     EXPECT_EQ(b.capacity(), 4096u);
-    EXPECT_EQ(b.allocation_size(h1), 512u);
-    EXPECT_EQ(b.allocation_size(h2), 1024u);
+    EXPECT_EQ(b.allocation_size(*h1), 512u);
+    EXPECT_EQ(b.allocation_size(*h2), 1024u);
     EXPECT_EQ(b.storage_report().total_free_space, 4096u - 512u - 1024u);
 
     base::OffsetAllocator c;
@@ -776,10 +850,10 @@ TEST(OffsetAllocatorTest, MoveSemanticsAndReset) {
     // Self-move preserves live handles.
     base::OffsetAllocator &self_ref = c;
     c = base::move(self_ref);
-    EXPECT_EQ(c.allocation_size(h1), 512u);
+    EXPECT_EQ(c.allocation_size(*h1), 512u);
 
-    c.free(h1);
-    c.free(h2);
+    c.free(*h1);
+    c.free(*h2);
     EXPECT_EQ(c.storage_report().total_free_space, 4096u);
 
     ASSERT_TRUE(c.allocate(2048));
@@ -818,14 +892,14 @@ void run_offset_allocator_stress(base::u32 capacity, base::u32 max_allocs, int o
                 req = static_cast<base::u32>((next_rng(rng) % 524288u) + 1u);
             }
 
-            const base::OffsetAlloc h = alloc.allocate(req);
-            if (h.valid()) {
-                const base::u32 actual = alloc.allocation_size(h);
+            const auto h = alloc.allocate(req);
+            if (h.has_value()) {
+                const base::u32 actual = alloc.allocation_size(*h);
                 ASSERT_GE(actual, req) << "step=" << step;
-                ASSERT_LE(base::u64(h.offset) + actual, capacity) << "step=" << step;
+                ASSERT_LE(base::u64(h->offset()) + actual, capacity) << "step=" << step;
 
                 // Zero-overlap invariant against both immediate neighbors in offset order.
-                auto [it, inserted] = intervals.emplace(h.offset, actual);
+                auto [it, inserted] = intervals.emplace(h->offset(), actual);
                 ASSERT_TRUE(inserted) << "duplicate offset at step=" << step;
                 if (it != intervals.begin()) {
                     auto prev = it;
@@ -838,7 +912,7 @@ void run_offset_allocator_stress(base::u32 capacity, base::u32 max_allocs, int o
                     ASSERT_LE(base::u64(it->first) + it->second, next->first) << "right overlap at step=" << step;
                 }
 
-                live_vec.push_back({h, actual});
+                live_vec.push_back({*h, actual});
                 live_bytes += actual;
             }
         } else {
@@ -849,7 +923,7 @@ void run_offset_allocator_stress(base::u32 capacity, base::u32 max_allocs, int o
 
             ASSERT_EQ(alloc.allocation_size(item.handle), item.size) << "step=" << step;
             alloc.free(item.handle);
-            ASSERT_EQ(intervals.erase(item.handle.offset), 1u);
+            ASSERT_EQ(intervals.erase(item.handle.offset()), 1u);
             live_bytes -= item.size;
         }
 
@@ -879,9 +953,9 @@ void run_offset_allocator_stress(base::u32 capacity, base::u32 max_allocs, int o
 
     const auto full_alloc = alloc.allocate(capacity);
     ASSERT_TRUE(full_alloc);
-    EXPECT_EQ(full_alloc.offset, 0u);
-    EXPECT_EQ(alloc.allocation_size(full_alloc), capacity);
-    alloc.free(full_alloc);
+    EXPECT_EQ(full_alloc->offset(), 0u);
+    EXPECT_EQ(alloc.allocation_size(*full_alloc), capacity);
+    alloc.free(*full_alloc);
 }
 
 TEST(OffsetAllocatorTest, Randomized50kOpStressTest) {
@@ -944,12 +1018,12 @@ TEST(AlgoUtilityV03Test, GcdLcmEdgeCasesAndIntMin) {
 struct ReentrantHelper {
     std::vector<int> *log;
     int id;
-    const bool *elem0_alive;
+    const bool *expect_alive;
 
-    ReentrantHelper(std::vector<int> *l, int i, const bool *alive) : log(l), id(i), elem0_alive(alive) {}
+    ReentrantHelper(std::vector<int> *l, int i, const bool *alive) : log(l), id(i), expect_alive(alive) {}
 
     ~ReentrantHelper() {
-        EXPECT_TRUE(*elem0_alive);
+        if (expect_alive) EXPECT_TRUE(*expect_alive);
         log->push_back(id);
     }
 };
@@ -960,6 +1034,7 @@ struct ReentrantElem {
     static inline int next_idx = 0;
     static inline int throw_at = -1;
     static inline bool elem0_alive = false;
+    static inline bool check_helper_before_elem0 = false;
 
     int id;
 
@@ -967,7 +1042,7 @@ struct ReentrantElem {
         if (id == 0) {
             elem0_alive = true;
         } else if (id == 1) {
-            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, &elem0_alive);
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, check_helper_before_elem0 ? &elem0_alive : nullptr);
             if (throw_at == 1) throw std::runtime_error("boom");
         }
     }
@@ -976,7 +1051,7 @@ struct ReentrantElem {
         if (id == 0) {
             elem0_alive = true;
         } else if (id == 1) {
-            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, &elem0_alive);
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, check_helper_before_elem0 ? &elem0_alive : nullptr);
             if (throw_at == 1) throw std::runtime_error("copy boom");
         }
     }
@@ -988,7 +1063,8 @@ struct ReentrantElem {
 };
 
 TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
-    // Normal rewind: element 1 -> helper 100 (while elem 0 still alive!) -> element 0.
+    // Normal rewind with single array DtorNode: array finishes construction after helper 100,
+    // so array elements destroy in reverse (1, 0) followed by helper 100.
     {
         base::Arena arena(512);
         std::vector<int> log;
@@ -997,12 +1073,13 @@ TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
         ReentrantElem::next_idx = 0;
         ReentrantElem::throw_at = -1;
         ReentrantElem::elem0_alive = false;
+        ReentrantElem::check_helper_before_elem0 = false;
 
         const auto m = arena.mark();
         auto arr = arena.alloc_array<ReentrantElem>(2);
         ASSERT_EQ(arr.size(), 2u);
         arena.rewind(m);
-        EXPECT_EQ(log, (std::vector<int>{1, 100, 0}));
+        EXPECT_EQ(log, (std::vector<int>{1, 0, 100}));
         EXPECT_EQ(arena.bytes_used(), 0u);
     }
 
@@ -1015,6 +1092,7 @@ TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
         ReentrantElem::next_idx = 0;
         ReentrantElem::throw_at = 1;
         ReentrantElem::elem0_alive = false;
+        ReentrantElem::check_helper_before_elem0 = true;
 
         EXPECT_THROW(base::ignore = arena.alloc_array<ReentrantElem>(2), std::runtime_error);
         EXPECT_EQ(log, (std::vector<int>{100, 0}));

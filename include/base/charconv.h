@@ -26,6 +26,12 @@ enum class ParseNumError : u8 {
     Underflow,
 };
 
+enum class FloatFormat : u8 {
+    General,
+    Fixed,
+    Scientific,
+};
+
 template <class T>
 struct Parsed {
     T value;
@@ -59,11 +65,15 @@ namespace detail {
 [[nodiscard]] Optional<StrView> to_chars_u64(Span<char> buf, u64 value, int radix) noexcept;
 [[nodiscard]] Optional<StrView> to_chars_f32(Span<char> buf, f32 value) noexcept;
 [[nodiscard]] Optional<StrView> to_chars_f64(Span<char> buf, f64 value) noexcept;
+[[nodiscard]] Optional<StrView> to_chars_f32_fmt(Span<char> buf, f32 value, FloatFormat fmt, int precision) noexcept;
+[[nodiscard]] Optional<StrView> to_chars_f64_fmt(Span<char> buf, f64 value, FloatFormat fmt, int precision) noexcept;
 
 void append_chars_i64(StrBuf &out, i64 value, int radix);
 void append_chars_u64(StrBuf &out, u64 value, int radix);
 void append_chars_f32(StrBuf &out, f32 value);
 void append_chars_f64(StrBuf &out, f64 value);
+void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision);
+void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision);
 
 template <CharconvInt T>
 [[nodiscard]] constexpr i64 charconv_signed_max() noexcept {
@@ -191,6 +201,18 @@ template <CharconvFloat T>
     }
 }
 
+// Formats float into buf with explicit FloatFormat and precision (exact IEEE-754 round-half-to-even).
+// Returns nullopt if precision < 0 or buf is too small; emits "nan", "inf", "-inf" for non-finite values.
+template <CharconvFloat T>
+[[nodiscard]] inline Optional<StrView> to_chars(Span<char> buf, T value, FloatFormat fmt, int precision) noexcept {
+    using U = remove_cv_t<T>;
+    if constexpr (SameAs<U, f32>) {
+        return detail::to_chars_f32_fmt(buf, value, fmt, precision);
+    } else {
+        return detail::to_chars_f64_fmt(buf, value, fmt, precision);
+    }
+}
+
 // Appends formatted integer to StrBuf in radix [2, 36].
 template <CharconvInt T>
 inline void append_chars(StrBuf &out, T value, int radix = 10) {
@@ -210,6 +232,17 @@ inline void append_chars(StrBuf &out, T value) {
         detail::append_chars_f32(out, value);
     } else {
         detail::append_chars_f64(out, value);
+    }
+}
+
+// Appends formatted float to StrBuf with explicit FloatFormat and precision (exact IEEE-754 round-half-to-even).
+template <CharconvFloat T>
+inline void append_chars(StrBuf &out, T value, FloatFormat fmt, int precision) {
+    using U = remove_cv_t<T>;
+    if constexpr (SameAs<U, f32>) {
+        detail::append_chars_f32_fmt(out, value, fmt, precision);
+    } else {
+        detail::append_chars_f64_fmt(out, value, fmt, precision);
     }
 }
 

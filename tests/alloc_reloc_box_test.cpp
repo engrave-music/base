@@ -222,6 +222,16 @@ struct LifecycleCounter {
 
 struct IncompleteType;
 
+// Pimpl-style holder using niche-optimized Optional<Box<IncompleteType>> while IncompleteType is incomplete.
+struct IncompleteHolder {
+    base::Optional<base::Box<IncompleteType>> ptr;
+
+    IncompleteHolder() noexcept = default;
+    IncompleteHolder(IncompleteHolder &&) noexcept = default;
+    ~IncompleteHolder();
+    IncompleteHolder &operator=(IncompleteHolder &&) noexcept;
+};
+
 struct NonMovable {
     NonMovable() = default;
     NonMovable(const NonMovable &) = delete;
@@ -347,7 +357,59 @@ static_assert(!base::TriviallyRelocatable<base::Unexpected<SelfRef>>);
 
 static_assert(sizeof(base::Box<int>) == sizeof(int *));
 static_assert(sizeof(base::Box<IncompleteType>) == sizeof(void *));
+static_assert(sizeof(base::Optional<base::Box<int>>) == sizeof(void *));
+static_assert(sizeof(base::Optional<base::Box<IncompleteType>>) == sizeof(void *));
+static_assert(base::TriviallyRelocatable<base::Optional<base::Box<IncompleteType>>>);
+static_assert(base::is_default_constructible_v<base::Optional<base::Box<IncompleteType>>>);
+static_assert(!base::is_copy_constructible_v<base::Optional<base::Box<int>>>);
+static_assert(base::is_move_constructible_v<base::Optional<base::Box<int>>>);
+
+template <class T>
+concept CanBoolConvert = requires(const T &x) { static_cast<bool>(x); };
+
+template <class T>
+concept CanReset = requires(T &x) { x.reset(); };
+
+template <class T>
+concept CanRelease = requires(T &x) { x.release(); };
+
+template <class T>
+concept CanEqNullptr = requires(const T &x) { x == nullptr; };
+
+template <class T>
+concept CanLvalueIntoRaw = requires(T &x) { x.into_raw(); };
+
+template <class T>
+concept CanRvalueIntoRaw = requires(T &&x) {
+    { base::move(x).into_raw() };
+};
+
+template <class T>
+concept CanEqSelf = requires(const T &a, const T &b) { a == b; };
+
+// Non-null Box<T> rejects null / default construction, bool conversion, reset, release, and lvalue into_raw.
+static_assert(!base::is_default_constructible_v<base::Box<int>>);
 static_assert(!base::is_constructible_v<base::Box<int>, int *>);
+static_assert(!base::is_constructible_v<base::Box<int>, base::nullptr_t>);
+static_assert(!base::is_assignable_v<base::Box<int> &, base::nullptr_t>);
+static_assert(!CanBoolConvert<base::Box<int>>);
+static_assert(!CanReset<base::Box<int>>);
+static_assert(!CanRelease<base::Box<int>>);
+static_assert(!CanEqNullptr<base::Box<int>>);
+static_assert(!CanLvalueIntoRaw<base::Box<int>>);
+static_assert(CanRvalueIntoRaw<base::Box<int>>);
+
+// Deep-const accessors on Box<T>.
+static_assert(base::SameAs<decltype(base::declval<base::Box<int> &>().get()), int *>);
+static_assert(base::SameAs<decltype(base::declval<const base::Box<int> &>().get()), const int *>);
+static_assert(base::SameAs<decltype(*base::declval<base::Box<int> &>()), int &>);
+static_assert(base::SameAs<decltype(*base::declval<const base::Box<int> &>()), const int &>);
+static_assert(base::SameAs<decltype(base::declval<base::Box<int> &>().operator->()), int *>);
+static_assert(base::SameAs<decltype(base::declval<const base::Box<int> &>().operator->()), const int *>);
+
+// Value equality on Box<T> is constrained on element equality.
+static_assert(CanEqSelf<base::Box<int>>);
+static_assert(!CanEqSelf<base::Box<LifecycleCounter>>);
 
 static_assert(sizeof(base::UniqueFn<void()>) == 4 * sizeof(void *));
 static_assert(!base::TriviallyRelocatable<base::UniqueFn<void()>>);
@@ -546,42 +608,51 @@ TEST(UtilityRelocTest, RelocateNonTrivialInvokesMoveAndDtor) {
     EXPECT_EQ(dtors, 3);
 }
 
-TEST(BoxTest, BasicLifecycleAndOps) {
+namespace {
+
+struct IncompleteType {
+    int payload = 0;
+    int *alive = nullptr;
+
+    IncompleteType(int p, int *a) noexcept : payload(p), alive(a) { ++(*alive); }
+
+    ~IncompleteType() noexcept {
+        if (alive) --(*alive);
+    }
+};
+
+IncompleteHolder::~IncompleteHolder() = default;
+IncompleteHolder &IncompleteHolder::operator=(IncompleteHolder &&) noexcept = default;
+
+} // namespace
+
+TEST(BoxTest, BasicLifecycleDeepConstValueEqAndIntoRaw) {
     int alive = 0;
     {
-        base::Box<LifecycleCounter> empty;
-        EXPECT_FALSE(empty);
-        EXPECT_EQ(empty, nullptr);
-        EXPECT_EQ(nullptr, empty);
-        EXPECT_EQ(empty.get(), nullptr);
-
         auto b1 = base::make_box<LifecycleCounter>(10, &alive);
-        EXPECT_TRUE(b1);
-        EXPECT_NE(b1, nullptr);
-        EXPECT_NE(nullptr, b1);
         EXPECT_EQ(b1->id, 10);
         EXPECT_EQ((*b1).id, 10);
         EXPECT_EQ(alive, 1);
 
-        auto b2 = base::try_make_box<LifecycleCounter>(20, &alive);
-        ASSERT_TRUE(b2);
-        EXPECT_EQ(b2->id, 20);
+        auto opt_b2 = base::try_make_box<LifecycleCounter>(20, &alive);
+        ASSERT_TRUE(opt_b2.has_value());
+        EXPECT_EQ((*opt_b2)->id, 20);
         EXPECT_EQ(alive, 2);
-        EXPECT_NE(b1, b2);
+
+        base::Box<LifecycleCounter> b2 = base::move(*opt_b2);
+        EXPECT_FALSE(opt_b2.has_value());
+        EXPECT_EQ(b2->id, 20);
 
         b1.swap(b2);
         EXPECT_EQ(b1->id, 20);
         EXPECT_EQ(b2->id, 10);
 
         base::Box<LifecycleCounter> b3(base::move(b1));
-        EXPECT_FALSE(b1);
-        ASSERT_TRUE(b3);
         EXPECT_EQ(b3->id, 20);
 
         // Move assignment destroys previous target.
         b3 = base::move(b2);
         EXPECT_EQ(alive, 1);
-        ASSERT_TRUE(b3);
         EXPECT_EQ(b3->id, 10);
 
         // Self move assignment is safe.
@@ -591,23 +662,95 @@ TEST(BoxTest, BasicLifecycleAndOps) {
         EXPECT_EQ(b3.get(), raw);
         EXPECT_EQ(alive, 1);
 
-        // release + manual adopt.
-        LifecycleCounter *released = b3.release();
-        EXPECT_FALSE(b3);
+        // Rvalue-only into_raw + from_raw ownership handoff.
+        LifecycleCounter *handed = base::move(b3).into_raw();
         EXPECT_EQ(alive, 1);
-        b3.reset(released);
-        EXPECT_EQ(b3.get(), released);
+        auto b4 = base::Box<LifecycleCounter>::from_raw(handed);
+        EXPECT_EQ(b4.get(), handed);
+        EXPECT_EQ(b4->id, 10);
+    }
+    EXPECT_EQ(alive, 0);
 
-        b3 = nullptr;
-        EXPECT_FALSE(b3);
+    // Value equality compares *lhs == *rhs, not pointer identity.
+    auto x1 = base::make_box<int>(42);
+    auto x2 = base::make_box<int>(42);
+    auto x3 = base::make_box<int>(99);
+    EXPECT_NE(x1.get(), x2.get());
+    EXPECT_EQ(x1, x2);
+    EXPECT_NE(x1, x3);
+
+    // Deep-const: mutable Box allows mutation; const Box yields const refs/ptrs.
+    *x1 = 77;
+    const base::Box<int> &cx1 = x1;
+    EXPECT_EQ(*cx1, 77);
+    EXPECT_EQ(*cx1.get(), 77);
+}
+
+TEST(BoxTest, NicheOptionalBoxAndIncompleteType) {
+    int alive = 0;
+    {
+        base::Optional<base::Box<LifecycleCounter>> opt;
+        EXPECT_FALSE(opt.has_value());
+        EXPECT_FALSE(static_cast<bool>(opt));
+        EXPECT_EQ(opt, base::nullopt);
+        EXPECT_EQ(base::nullopt, opt);
+
+        opt.emplace(11, &alive);
+        ASSERT_TRUE(opt.has_value());
+        EXPECT_NE(opt, base::nullopt);
+        EXPECT_EQ((*opt)->id, 11);
+        EXPECT_EQ(alive, 1);
+
+        opt.emplace(base::make_box<LifecycleCounter>(22, &alive));
+        EXPECT_EQ(alive, 1);
+        EXPECT_EQ(opt.value()->id, 22);
+
+        auto taken = opt.take();
+        EXPECT_FALSE(opt.has_value());
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ((*taken)->id, 22);
+        EXPECT_EQ(alive, 1);
+
+        opt = base::move(taken);
+        EXPECT_FALSE(taken.has_value());
+        ASSERT_TRUE(opt.has_value());
+
+        opt.reset();
+        EXPECT_FALSE(opt.has_value());
         EXPECT_EQ(alive, 0);
+
+        // Monadic ops and Optional<T>::transform -> Optional<Box<U>>.
+        base::Optional<int> seed = 5;
+        auto boxed = seed.transform([](int v) { return base::make_box<int>(v * 3); });
+        ASSERT_TRUE(boxed.has_value());
+        EXPECT_EQ(**boxed, 15);
+        EXPECT_EQ(boxed, base::Optional<base::Box<int>>(base::make_box<int>(15)));
+        EXPECT_NE(boxed, base::Optional<base::Box<int>>(base::make_box<int>(16)));
+
+        auto doubled = base::move(boxed).and_then([](base::Box<int> &&b) { return base::Optional<int>(*b * 2); });
+        EXPECT_EQ(doubled, 30);
+
+        base::Optional<base::Box<int>> empty_box;
+        auto fallback = base::move(empty_box).value_or_else([] { return base::make_box<int>(88); });
+        EXPECT_EQ(*fallback, 88);
+
+        // Incomplete-type holder works across header/definition boundary.
+        IncompleteHolder holder;
+        EXPECT_FALSE(holder.ptr.has_value());
+        holder.ptr.emplace(99, &alive);
+        ASSERT_TRUE(holder.ptr.has_value());
+        EXPECT_EQ((*holder.ptr)->payload, 99);
+        EXPECT_EQ(alive, 1);
+        IncompleteHolder moved_holder = base::move(holder);
+        EXPECT_FALSE(holder.ptr.has_value());
+        ASSERT_TRUE(moved_holder.ptr.has_value());
+        EXPECT_EQ((*moved_holder.ptr)->payload, 99);
     }
     EXPECT_EQ(alive, 0);
 }
 
 TEST(BoxTest, OverAlignedBox) {
     auto b = base::make_box<OverAligned64>();
-    ASSERT_TRUE(b);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(b.get()) % 64u, 0u);
     b->data[0] = 777;
     EXPECT_EQ(b->data[0], 777);
@@ -617,19 +760,17 @@ TEST(BoxTest, ThrowingConstructorFreesMemory) {
     EXPECT_THROW((void) base::make_box<ThrowingCtor>(true), int);
     EXPECT_THROW((void) base::try_make_box<ThrowingCtor>(true), int);
     auto ok = base::make_box<ThrowingCtor>(false);
-    EXPECT_TRUE(ok);
+    EXPECT_NE(ok.get(), nullptr);
 }
 
-TEST(BoxTest, FromRawAdoptsReleasedPointer) {
+TEST(BoxTest, FromRawAdoptsIntoRawPointer) {
     int alive = 0;
     auto b1 = base::make_box<LifecycleCounter>(55, &alive);
     EXPECT_EQ(alive, 1);
-    LifecycleCounter *raw = b1.release();
-    EXPECT_FALSE(b1);
+    LifecycleCounter *raw = base::move(b1).into_raw();
     EXPECT_EQ(alive, 1);
     {
         auto b2 = base::Box<LifecycleCounter>::from_raw(raw);
-        ASSERT_TRUE(b2);
         EXPECT_EQ(b2->id, 55);
     }
     EXPECT_EQ(alive, 0);

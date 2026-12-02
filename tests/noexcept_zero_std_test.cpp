@@ -5,13 +5,41 @@
 #include <base/json_reflect.h>
 #include <base/reflect.h>
 
-namespace {
+namespace zero_std_test {
 
 struct ZeroStdDto {
     base::i32 count = 0;
     base::String label{};
     base::Optional<bool> flag{};
 };
+
+struct ZeroStdStrictDto {
+    base::Optional<base::i32> count{};
+    base::JsonNullable<base::i32> nullable_count{};
+};
+
+struct ZeroStdFieldStrictDto {
+    base::Optional<base::i32> strict_val{};
+    base::Optional<base::i32> loose_val{};
+};
+
+} // namespace zero_std_test
+
+namespace base {
+
+template <>
+struct JsonMeta<zero_std_test::ZeroStdStrictDto> {
+    static constexpr auto null_policy = JsonNullPolicy::Reject;
+};
+
+template <>
+struct JsonMeta<zero_std_test::ZeroStdFieldStrictDto> {
+    static constexpr auto fields = json_fields(json_field(&zero_std_test::ZeroStdFieldStrictDto::strict_val, json_reject_null));
+};
+
+} // namespace base
+
+namespace {
 
 struct Accum {
     int total = 0;
@@ -28,7 +56,31 @@ struct Row {
     base::Box<int> extra;
 };
 
+int g_arena_arr_dtors = 0;
+
+struct ArenaArrObj {
+    int val = 7;
+
+    ~ArenaArrObj() noexcept { ++g_arena_arr_dtors; }
+};
+
+static_assert(base::SameAs<base::types::i32, base::i32>);
+static_assert(base::SameAs<base::types::u64, base::u64>);
+static_assert(base::SameAs<base::types::usize, base::usize>);
+static_assert(base::SameAs<base::types::f64, base::f64>);
+
 static_assert(base::TriviallyRelocatable<base::Box<int>>);
+static_assert(base::TriviallyRelocatable<base::Optional<base::Box<int>>>);
+static_assert(sizeof(base::Optional<base::Box<int>>) == sizeof(void *));
+static_assert(base::TriviallyRelocatable<base::Optional<int &>>);
+static_assert(sizeof(base::Optional<int &>) == sizeof(void *));
+static_assert(base::TriviallyRelocatable<base::Optional<base::FnRef<int(int) noexcept>>>);
+static_assert(sizeof(base::Optional<base::FnRef<int(int) noexcept>>) == 2 * sizeof(void *));
+template <class T>
+concept CanExplicitBool = requires(const T &x) { static_cast<bool>(x); };
+
+static_assert(!CanExplicitBool<base::Optional<bool>>);
+static_assert(!CanExplicitBool<base::Expected<bool, int>>);
 static_assert(base::TriviallyRelocatable<base::Vec<int>>);
 static_assert(base::TriviallyRelocatable<base::String>);
 static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
@@ -60,7 +112,9 @@ static_assert(zero_std_switch(1) == 20);
 
 int main() {
     base::StrView sv = "engrave::base";
-    if (!sv.starts_with("engrave") || sv.find("base") != 9) return 1;
+    const base::Optional<base::usize> pos = sv.find("base");
+    if (!sv.starts_with("engrave") || !pos || *pos != 9) return 1;
+    if (sv.slice(0, 7) != "engrave") return 1;
 
     base::Array<int, 5> arr = {5, 1, 4, 2, 3};
     base::sort(arr.begin(), arr.end());
@@ -86,16 +140,34 @@ int main() {
     opt = {};
     if (opt.has_value()) return 11;
 
+    // v0.7.0 Optional<T &> & Expected<T &, E> & is_ok()/is_err()/base::err().
+    int ref_target = 5;
+    base::Optional<int &> opt_ref = ref_target;
+    if (!opt_ref || &(*opt_ref) != &ref_target) return 70;
+    *opt_ref = 7;
+    if (ref_target != 7) return 71;
+    opt_ref.reset();
+    if (opt_ref.has_value()) return 72;
+
+    base::Expected<int &, int> exp_ref = ref_target;
+    if (!exp_ref.is_ok() || exp_ref.is_err() || &(*exp_ref) != &ref_target) return 73;
+    base::Expected<int &, int> exp_ref_err = base::err(9);
+    if (exp_ref_err.is_ok() || !exp_ref_err.is_err() || exp_ref_err.error() != 9) return 74;
+
     base::Expected<int, int> exp = 10;
     auto next = exp.and_then([](int v) { return base::Expected<int, int>(v + 5); });
-    if (!next || next.value() != 15) return 4;
+    if (!next.is_ok() || next.value() != 15) return 4;
 
-    base::Expected<void, int> vexp(base::Unexpected(7));
-    if (vexp || vexp.error() != 7) return 5;
+    base::Expected<void, int> vexp = base::err(7);
+    if (vexp.is_ok() || !vexp.is_err() || vexp.error() != 7) return 5;
 
     Accum acc;
     base::FnRef<int(int) noexcept> cb(base::nontype<&Accum::add>, acc);
     if (cb(8) != 8 || cb(4) != 12) return 6;
+    base::Optional<base::FnRef<int(int) noexcept>> opt_cb;
+    if (opt_cb.has_value()) return 75;
+    opt_cb = cb;
+    if (!opt_cb || (*opt_cb)(3) != 15) return 76;
 
     base::ignore = x;
     int slot = 0;
@@ -109,14 +181,24 @@ int main() {
     }
     if (deferred != 1) return 7;
 
-    // Tier-2 smoke checks: alloc, Box, Vec, SmallVec, String, fmt, time, sync, thread.
+    // Non-null deep-const Box<T> + Optional<Box<T>> + try_make_box.
     auto box = base::make_box<int>(123);
-    if (!box || *box != 123) return 13;
+    const base::Box<int> &cbox = box;
+    static_assert(base::SameAs<decltype(*cbox), const int &>);
+    if (*cbox != 123) return 13;
+    base::Optional<base::Box<int>> opt_box = base::try_make_box<int>(456);
+    if (!opt_box || **opt_box != 456) return 77;
 
     base::Vec<int> vec;
     vec.push_back(10);
+    vec.push_back(15);
     vec.push_back(20);
-    if (vec.size() != 2 || vec[1] != 20) return 14;
+    vec.push_back(25);
+    vec.retain([](int v) noexcept { return v >= 15; });
+    const base::usize erased = vec.erase_if([](int v) noexcept { return v == 20; });
+    if (erased != 1 || vec.size() != 2 || vec[1] != 25) return 14;
+    base::Optional<int &> vec_ref = vec.get(1);
+    if (!vec_ref || *vec_ref != 25 || vec.get(99).has_value()) return 78;
 
     base::SmallVec<int, 4> svec;
     svec.push_back(1);
@@ -126,6 +208,8 @@ int main() {
     base::String str("hello");
     str.append(" world");
     if (str.view() != "hello world") return 16;
+    base::String rep = base::String::repeated('x', 4);
+    if (rep.view() != "xxxx") return 79;
 
     base::String formatted = base::format("v={} hex={:02x}", 42, 0x0a);
     if (formatted.view() != "v=42 hex=0a") return 17;
@@ -135,25 +219,42 @@ int main() {
     const base::TimePoint t1 = base::SteadyClock::now();
     if (t1 < t0) return 18;
 
-    base::Mutex mtx;
+    const base::SystemTime sys_now = base::SystemClock::now();
+    if (sys_now.since_unix_epoch().as_ns() <= 0) return 80;
+
+    struct SyncState {
+        bool ready = false;
+    };
+
+    base::Mutex<SyncState> mtx;
     base::CondVar cv;
-    bool ready = false;
     base::OnceFlag once;
     int once_count = 0;
     {
         base::Thread worker([&](base::StopToken st) noexcept {
             base::call_once(once, [&]() noexcept { ++once_count; });
             {
-                base::LockGuard lock(mtx);
-                ready = true;
+                auto guard = mtx.lock();
+                guard->ready = true;
             }
             cv.notify_one();
             base::ignore = st.stop_possible();
         });
-        base::UniqueLock lock(mtx);
-        cv.wait(lock, [&]() noexcept { return ready; });
+        auto guard = mtx.lock();
+        cv.wait(guard, [](const SyncState &s) noexcept { return s.ready; });
     }
-    if (!ready || once_count != 1) return 19;
+    if (!mtx.get_mut().ready || once_count != 1) return 19;
+
+    {
+        base::Mutex<void> void_mtx;
+        base::CondVar stop_cv;
+        base::StopSource stop_src;
+        const base::StopToken tok = stop_src.get_token();
+        if (!stop_src.stop_possible() || stop_src.stop_requested()) return 81;
+        if (!stop_src.request_stop() || !tok.stop_requested()) return 82;
+        auto vg = void_mtx.lock();
+        if (stop_cv.wait(vg, tok, []() noexcept { return false; })) return 83;
+    }
 
     int uf_accum = 0;
     base::UniqueFn<int(int) noexcept> uf = [&uf_accum](int v) noexcept {
@@ -177,7 +278,7 @@ int main() {
     base::UniqueFn<int(int) const noexcept> uf_heap = big;
     if (!uf_heap || uf_heap(5) != 12) return 22;
 
-    // v0.3.0 smoke checks: Arena, ArenaScope, OffsetAllocator, gcd/lcm, unique, IndexSeq, unreachable.
+    // Arena, ArenaScope, single-node alloc_array, OffsetAllocator, gcd/lcm, unique, IndexSeq, unreachable.
     if (base::gcd(-48, 18) != 6 || base::lcm(12, 18) != 36) return 23;
     base::Array<int, 6> uarr = {1, 1, 2, 2, 3, 2};
     if (base::unique(uarr.begin(), uarr.end()) - uarr.begin() != 4) return 24;
@@ -192,6 +293,7 @@ int main() {
         ~ArenaObj() noexcept { ++(*cnt); }
     };
 
+    g_arena_arr_dtors = 0;
     {
         base::Arena arena(512, 2048);
         base::ignore = arena.make<ArenaObj>(&arena_dtors);
@@ -200,22 +302,24 @@ int main() {
             base::ignore = arena.make<ArenaObj>(&arena_dtors);
             base::StrView s = arena.copy_str("zero-std");
             if (s != "zero-std" || s.data()[s.size()] != '\0') return 25;
+            base::Span<ArenaArrObj> arr_objs = arena.alloc_array<ArenaArrObj>(3);
+            if (arr_objs.size() != 3 || arr_objs[0].val != 7 || arr_objs[2].val != 7) return 84;
         }
-        if (arena_dtors != 1) return 26;
+        if (arena_dtors != 1 || g_arena_arr_dtors != 3) return 26;
         base::Span<int> zeros = arena.alloc_array<int>(4);
         if (zeros.size() != 4 || zeros[0] != 0 || zeros[3] != 0) return 27;
     }
     if (arena_dtors != 2) return 28;
 
     base::OffsetAllocator oa(4096, 64);
-    base::OffsetAlloc h1 = oa.allocate(1024);
-    base::OffsetAlloc h2 = oa.allocate(1024);
-    if (!h1 || !h2 || oa.allocation_size(h1) != 1024 || oa.storage_report().total_free_space != 2048) return 29;
-    oa.free(h1);
-    oa.free(h2);
+    base::Optional<base::OffsetAlloc> h1 = oa.allocate(1024);
+    base::Optional<base::OffsetAlloc> h2 = oa.allocate(1024);
+    if (!h1 || !h2 || oa.allocation_size(*h1) != 1024 || oa.storage_report().total_free_space != 2048) return 29;
+    oa.free(*h1);
+    oa.free(*h2);
     if (oa.storage_report().total_free_space != 4096) return 30;
 
-    // v0.4.0 smoke checks: UTF-8, JsonReader, JsonWriter, Json DOM under -fno-exceptions and zero std headers.
+    // UTF-8, JsonReader, JsonWriter, Json DOM under -fno-exceptions and zero std headers.
     if (!base::is_valid_utf8("ok\xC3\xA9") || base::is_valid_utf8("\xED\xA0\x80")) return 31;
     if (base::repair_utf8("a\xFF"
                           "b")
@@ -248,7 +352,7 @@ int main() {
     if (!jr.next_array_elem(first) || !jr.read_string(second_val) || second_val.view() != "ok") return 38;
     if (jr.next_array_elem(first) || jr.has_error() || !jr.expect_eof()) return 39;
 
-    // v0.6.1 smoke checks: zero-copy JsonReader string/key view APIs under -fno-exceptions and zero std headers.
+    // Zero-copy JsonReader string/key view APIs under -fno-exceptions and zero std headers.
     {
         const base::StrView vdoc = "{\"plain\":\"zero\",\"esc\\nkey\":\"line\\t1\"}";
         base::JsonReader vr(vdoc);
@@ -281,12 +385,22 @@ int main() {
     base::String diag = base::format_json_error(bad.error(), "{\"a\":01}");
     if (!diag.contains("InvalidNumber") || !diag.contains("^")) return 41;
 
-    // v0.5.0 smoke checks: reflect.h + json_reflect.h under -fno-exceptions and zero std headers.
-    auto decoded = base::from_json<ZeroStdDto>("{\"count\":7,\"label\":\"ok\"}");
+    // reflect.h + json_reflect.h + JsonNullPolicy::Reject & json_reject_null under -fno-exceptions and zero std headers.
+    auto decoded = base::from_json<zero_std_test::ZeroStdDto>("{\"count\":7,\"label\":\"ok\"}");
     if (!decoded || decoded->count != 7 || decoded->label.view() != "ok" || decoded->flag.has_value()) return 42;
     if (base::to_json(*decoded).view() != "{\"count\":7,\"label\":\"ok\"}") return 43;
 
-    // v0.6.0 smoke checks: charconv.h under -fno-exceptions and zero std headers.
+    auto strict_ok = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"nullable_count\":null}");
+    if (!strict_ok || strict_ok->count.has_value() || !strict_ok->nullable_count.is_null()) return 85;
+    auto strict_bad = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"count\":null}");
+    if (strict_bad.is_ok() || strict_bad.error().code != base::JsonErrorCode::ExpectedInt) return 86;
+
+    auto field_ok = base::from_json<zero_std_test::ZeroStdFieldStrictDto>("{\"loose_val\":null}");
+    if (!field_ok || field_ok->strict_val.has_value() || field_ok->loose_val.has_value()) return 87;
+    auto field_bad = base::from_json<zero_std_test::ZeroStdFieldStrictDto>("{\"strict_val\":null}");
+    if (field_bad.is_ok() || field_bad.error().code != base::JsonErrorCode::ExpectedInt) return 88;
+
+    // charconv.h + formatted float to_chars + bounded format_to(Span<char>, ...) under -fno-exceptions and zero std headers.
     auto pi32 = base::from_chars<base::i32>("-42");
     auto pi64 = base::from_chars<base::i64>("ff", 16);
     auto pu64 = base::from_chars<base::u64>("18446744073709551615");
@@ -309,6 +423,17 @@ int main() {
     if (!tf32 || *tf32 != "1.5") return 48;
     auto tf64 = base::to_chars(base::Span<char>(cbuf), -0.0);
     if (!tf64 || *tf64 != "-0") return 48;
+
+    char fbuf[64];
+    auto tfix = base::to_chars(base::Span<char>(fbuf), 3.14159, base::FloatFormat::Fixed, 2);
+    if (!tfix || *tfix != "3.14") return 89;
+    auto tsci = base::to_chars(base::Span<char>(fbuf), 125.0, base::FloatFormat::Scientific, 2);
+    if (!tsci || *tsci != "1.25e+02") return 90;
+    auto tgen = base::to_chars(base::Span<char>(fbuf), 1.5, base::FloatFormat::General, 4);
+    if (!tgen || *tgen != "1.5") return 91;
+
+    auto fspan = base::format_to(base::Span<char>(fbuf), "a={} b={:.2f}", 7, 1.5);
+    if (!fspan || *fspan != "a=7 b=1.50") return 92;
 
     base::StrBuf csb;
     base::append_chars(csb, base::i32{-7});

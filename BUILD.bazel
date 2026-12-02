@@ -37,6 +37,7 @@ cc_library(
     hdrs = [
         "include/base/alloc.h",
         "include/base/traits.h",
+        "include/base/types.h",
     ],
     includes = ["include"],
 )

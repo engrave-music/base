@@ -1182,19 +1182,23 @@ TEST(JsonV052WriterTest, DomPrettyWriteSortEscapesAndViewConst) {
             EXPECT_EQ(*reparsed, doc);
 
             if (sort_keys) {
-                const base::usize p_alpha = out.view().find("\"alpha\"");
-                const base::usize p_zeta = out.view().find("\"zeta\"");
-                EXPECT_NE(p_alpha, base::StrView::npos);
-                EXPECT_NE(p_zeta, base::StrView::npos);
-                EXPECT_LT(p_alpha, p_zeta);
+                const base::Optional<base::usize> p_alpha = out.view().find("\"alpha\"");
+                const base::Optional<base::usize> p_zeta = out.view().find("\"zeta\"");
+                ASSERT_TRUE(p_alpha.has_value());
+                ASSERT_TRUE(p_zeta.has_value());
+                EXPECT_LT(*p_alpha, *p_zeta);
 
-                const base::usize p_a = out.view().find("\"a\"");
-                const base::usize p_z = out.view().find("\"z\"");
-                EXPECT_LT(p_a, p_z);
+                const base::Optional<base::usize> p_a = out.view().find("\"a\"");
+                const base::Optional<base::usize> p_z = out.view().find("\"z\"");
+                ASSERT_TRUE(p_a.has_value());
+                ASSERT_TRUE(p_z.has_value());
+                EXPECT_LT(*p_a, *p_z);
             } else {
-                const base::usize p_zeta = out.view().find("\"zeta\"");
-                const base::usize p_alpha = out.view().find("\"alpha\"");
-                EXPECT_LT(p_zeta, p_alpha);
+                const base::Optional<base::usize> p_zeta = out.view().find("\"zeta\"");
+                const base::Optional<base::usize> p_alpha = out.view().find("\"alpha\"");
+                ASSERT_TRUE(p_zeta.has_value());
+                ASSERT_TRUE(p_alpha.has_value());
+                EXPECT_LT(*p_zeta, *p_alpha);
             }
         }
     }
@@ -1220,7 +1224,7 @@ TEST(JsonV052WriterTest, DomPrettyWriteSortEscapesAndViewConst) {
             const base::String no_slash = base::dump_json(j, base::JsonWriteOptions{.escape_slash = false});
             const base::String with_slash = base::dump_json(j, base::JsonWriteOptions{.escape_slash = true});
             EXPECT_EQ(no_slash.view(), base::StrView((std::string("\"") + s + "\"").data(), s.size() + 2));
-            EXPECT_NE(with_slash.view().find("\\/"), base::StrView::npos);
+            EXPECT_TRUE(with_slash.view().find("\\/").has_value());
             const auto rt = base::parse_json(with_slash.view());
             ASSERT_TRUE(rt.has_value());
             EXPECT_EQ(rt->str_or(), base::StrView(s.data(), s.size()));
@@ -1232,9 +1236,9 @@ TEST(JsonV052WriterTest, DomPrettyWriteSortEscapesAndViewConst) {
             const base::Json j(base::StrView(s.data(), s.size()));
             const base::String raw_del = base::dump_json(j, base::JsonWriteOptions{.escape_del = false});
             const base::String esc_del = base::dump_json(j, base::JsonWriteOptions{.escape_del = true});
-            EXPECT_NE(raw_del.view().find('\x7f'), base::StrView::npos);
-            EXPECT_EQ(esc_del.view().find('\x7f'), base::StrView::npos);
-            EXPECT_NE(esc_del.view().find("\\u007f"), base::StrView::npos);
+            EXPECT_TRUE(raw_del.view().find('\x7f').has_value());
+            EXPECT_FALSE(esc_del.view().find('\x7f').has_value());
+            EXPECT_TRUE(esc_del.view().find("\\u007f").has_value());
             const auto rt = base::parse_json(esc_del.view());
             ASSERT_TRUE(rt.has_value());
             EXPECT_EQ(rt->str_or(), base::StrView(s.data(), s.size()));
@@ -1247,9 +1251,9 @@ TEST(JsonV052WriterTest, DomPrettyWriteSortEscapesAndViewConst) {
             const base::String repaired = base::dump_json(j, base::JsonWriteOptions{.repair_invalid_utf8 = true});
             const base::String raw = base::dump_json(j, base::JsonWriteOptions{.repair_invalid_utf8 = false});
             EXPECT_TRUE(base::is_valid_utf8(repaired.view()));
-            EXPECT_NE(repaired.view().find("\xEF\xBF\xBD\xEF\xBF\xBD"), base::StrView::npos);
+            EXPECT_TRUE(repaired.view().find("\xEF\xBF\xBD\xEF\xBF\xBD").has_value());
             EXPECT_FALSE(base::is_valid_utf8(raw.view()));
-            EXPECT_NE(raw.view().find('\xFF'), base::StrView::npos);
+            EXPECT_TRUE(raw.view().find('\xFF').has_value());
         }
     }
 

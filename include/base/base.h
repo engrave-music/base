@@ -20,6 +20,7 @@
 #include "base/thread.h"
 #include "base/time.h"
 #include "base/traits.h"
+#include "base/types.h"
 #include "base/unique_fn.h"
 #include "base/utility.h"
 #include "base/vec.h"

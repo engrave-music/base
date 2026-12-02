@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/alloc.h"
+#include "base/optional.h"
 #include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
@@ -39,24 +40,6 @@ struct SmallVec {
             }
         });
         default_construct_range(raw_data(), count);
-        size_ = count;
-        free_guard.dismiss();
-    }
-
-    explicit SmallVec(usize count, const T &val)
-        requires(is_copy_constructible_v<T>)
-    {
-        activate_inline_storage();
-        if (count == 0) return;
-        if (count > N) reserve_exact(count);
-        auto free_guard = base::make_defer([this]() noexcept {
-            if (is_heap()) {
-                base::free_bytes(storage_.heap_ptr, cap_ * sizeof(T), alignof(T));
-                cap_ = N;
-                activate_inline_storage();
-            }
-        });
-        fill_construct_range(raw_data(), count, val);
         size_ = count;
         free_guard.dismiss();
     }
@@ -212,7 +195,21 @@ struct SmallVec {
     [[nodiscard]] static SmallVec filled(usize count, const T &val)
         requires(is_copy_constructible_v<T>)
     {
-        return SmallVec(count, val);
+        SmallVec v;
+        if (count == 0) return v;
+        v.activate_inline_storage();
+        if (count > N) v.reserve_exact(count);
+        auto free_guard = base::make_defer([&v]() noexcept {
+            if (v.is_heap()) {
+                base::free_bytes(v.storage_.heap_ptr, v.cap_ * sizeof(T), alignof(T));
+                v.cap_ = N;
+                v.activate_inline_storage();
+            }
+        });
+        fill_construct_range(v.raw_data(), count, val);
+        v.size_ = count;
+        free_guard.dismiss();
+        return v;
     }
 
     [[nodiscard]] static SmallVec from_span(Span<const T> s)
@@ -238,9 +235,9 @@ struct SmallVec {
 
     [[nodiscard]] constexpr bool is_heap() const noexcept { return cap_ > N; }
 
-    [[nodiscard]] T *data() noexcept { return is_heap() ? storage_.heap_ptr : inline_data(); }
+    [[nodiscard]] T *data() noexcept [[clang::lifetimebound]] { return is_heap() ? storage_.heap_ptr : inline_data(); }
 
-    [[nodiscard]] const T *data() const noexcept { return is_heap() ? storage_.heap_ptr : inline_data(); }
+    [[nodiscard]] const T *data() const noexcept [[clang::lifetimebound]] { return is_heap() ? storage_.heap_ptr : inline_data(); }
 
     [[nodiscard]] constexpr usize size() const noexcept { return size_; }
 
@@ -248,52 +245,66 @@ struct SmallVec {
 
     [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
 
-    [[nodiscard]] T *begin() noexcept { return data(); }
+    [[nodiscard]] T *begin() noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] const T *begin() const noexcept { return data(); }
+    [[nodiscard]] const T *begin() const noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] T *end() noexcept { return data() + size_; }
+    [[nodiscard]] T *end() noexcept [[clang::lifetimebound]] { return data() + size_; }
 
-    [[nodiscard]] const T *end() const noexcept { return data() + size_; }
+    [[nodiscard]] const T *end() const noexcept [[clang::lifetimebound]] { return data() + size_; }
 
-    [[nodiscard]] const T *cbegin() const noexcept { return data(); }
+    [[nodiscard]] const T *cbegin() const noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] const T *cend() const noexcept { return data() + size_; }
+    [[nodiscard]] const T *cend() const noexcept [[clang::lifetimebound]] { return data() + size_; }
 
-    [[nodiscard]] Span<T> as_span() noexcept { return Span<T>(data(), size_); }
+    [[nodiscard]] Span<T> as_span() noexcept [[clang::lifetimebound]] { return Span<T>(data(), size_); }
 
-    [[nodiscard]] Span<const T> as_span() const noexcept { return Span<const T>(data(), size_); }
+    [[nodiscard]] Span<const T> as_span() const noexcept [[clang::lifetimebound]] { return Span<const T>(data(), size_); }
 
-    [[nodiscard]] T &operator[](usize i) noexcept {
+    [[nodiscard]] Span<T> span() noexcept [[clang::lifetimebound]] { return Span<T>(data(), size_); }
+
+    [[nodiscard]] Span<const T> span() const noexcept [[clang::lifetimebound]] { return Span<const T>(data(), size_); }
+
+    operator Span<T>() noexcept [[clang::lifetimebound]] { return Span<T>(data(), size_); }
+
+    operator Span<const T>() const noexcept [[clang::lifetimebound]] { return Span<const T>(data(), size_); }
+
+    [[nodiscard]] T &operator[](usize i) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < size_);
         return data()[i];
     }
 
-    [[nodiscard]] const T &operator[](usize i) const noexcept {
+    [[nodiscard]] const T &operator[](usize i) const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < size_);
         return data()[i];
     }
 
-    [[nodiscard]] T *get(usize i) noexcept { return i < size_ ? data() + i : nullptr; }
+    [[nodiscard]] constexpr Optional<T &> get(usize i) noexcept [[clang::lifetimebound]] {
+        if (i >= size_) return nullopt;
+        return data()[i];
+    }
 
-    [[nodiscard]] const T *get(usize i) const noexcept { return i < size_ ? data() + i : nullptr; }
+    [[nodiscard]] constexpr Optional<const T &> get(usize i) const noexcept [[clang::lifetimebound]] {
+        if (i >= size_) return nullopt;
+        return data()[i];
+    }
 
-    [[nodiscard]] T &front() noexcept {
+    [[nodiscard]] T &front() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(size_ > 0);
         return data()[0];
     }
 
-    [[nodiscard]] const T &front() const noexcept {
+    [[nodiscard]] const T &front() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(size_ > 0);
         return data()[0];
     }
 
-    [[nodiscard]] T &back() noexcept {
+    [[nodiscard]] T &back() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(size_ > 0);
         return data()[size_ - 1];
     }
 
-    [[nodiscard]] const T &back() const noexcept {
+    [[nodiscard]] const T &back() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(size_ > 0);
         return data()[size_ - 1];
     }
@@ -607,6 +618,56 @@ struct SmallVec {
         }
         size_ -= count;
         return ptr + idx;
+    }
+
+    template <class Pred>
+    usize erase_if(Pred pred) {
+        T *ptr = data();
+        usize write = 0;
+        const usize n = size_;
+        while (write < n && !static_cast<bool>(pred(ptr[write]))) {
+            ++write;
+        }
+        if (write == n) return 0;
+        if constexpr (TriviallyRelocatable<T>) {
+            usize read = write + 1;
+            auto guard = base::make_defer([this, ptr, n, &write, &read]() noexcept {
+                const usize rem = n - read;
+                if (rem > 0) {
+                    base::relocate_n(ptr + read, rem, ptr + write);
+                }
+                size_ = write + rem;
+            });
+            base::destroy_at(ptr + write);
+            for (; read < n; ++read) {
+                if (static_cast<bool>(pred(ptr[read]))) {
+                    base::destroy_at(ptr + read);
+                } else {
+                    base::relocate_at(ptr + read, ptr + write);
+                    ++write;
+                }
+            }
+            guard.dismiss();
+            const usize removed = n - write;
+            size_ = write;
+            return removed;
+        } else {
+            for (usize read = write + 1; read < n; ++read) {
+                if (!static_cast<bool>(pred(ptr[read]))) {
+                    ptr[write] = base::move(ptr[read]);
+                    ++write;
+                }
+            }
+            const usize removed = n - write;
+            base::destroy_n(ptr + write, removed);
+            size_ = write;
+            return removed;
+        }
+    }
+
+    template <class Pred>
+    void retain(Pred pred) {
+        base::ignore = erase_if([&pred](T &elem) { return !static_cast<bool>(pred(elem)); });
     }
 
     void swap(SmallVec &other) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {

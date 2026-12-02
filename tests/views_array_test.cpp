@@ -16,7 +16,14 @@ static_assert(base::is_trivially_copyable_v<base::Span<int>>);
 static_assert(sizeof(base::Span<int>) == 2 * sizeof(void *));
 static_assert(base::is_trivially_copyable_v<base::Span<int, 4>>);
 static_assert(sizeof(base::Span<int, 4>) == sizeof(void *));
+static_assert(base::is_trivially_copyable_v<base::Span<int, 0>>);
+static_assert(sizeof(base::Span<int, 0>) == sizeof(void *));
 static_assert(base::is_trivially_copyable_v<base::Array<int, 4>>);
+
+template <class T>
+concept HasNpos = requires { T::npos; };
+
+static_assert(!HasNpos<base::StrView>);
 
 struct BaseItem {
     int a;
@@ -56,12 +63,32 @@ constexpr bool constexpr_str_view_checks() {
     if (!sv.starts_with("hello") || !sv.starts_with('h')) return false;
     if (!sv.ends_with("world!") || !sv.ends_with('!')) return false;
     if (!sv.contains("engrave") || !sv.contains(',')) return false;
-    if (sv.find("engrave") != 7) return false;
-    if (sv.rfind('l') != 18) return false;
-    if (sv.find_first_of(",!") != 5) return false;
-    if (sv.find_last_of(",!") != 20) return false;
+    static_assert(base::SameAs<decltype(sv.find("engrave")), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(sv.rfind('l')), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(sv.find_first_of(",!")), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(sv.find_last_of(",!")), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(sv.find_first_not_of('h')), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(sv.find_last_not_of('!')), base::Optional<base::usize>>);
+
+    if (sv.find("engrave") != base::usize(7)) return false;
+    if (sv.find("missing").has_value()) return false;
+    if (sv.rfind('l') != base::usize(18)) return false;
+    if (sv.rfind('l', 10) != base::usize(3)) return false;
+    if (sv.rfind("engrave", 6).has_value()) return false;
+    if (sv.rfind("engrave", 7) != base::usize(7)) return false;
+    if (sv.find_first_of(",!") != base::usize(5)) return false;
+    if (sv.find_last_of(",!") != base::usize(20)) return false;
+    if (sv.find_last_of(",!", 10) != base::usize(5)) return false;
+    if (sv.find_first_not_of("helo") != base::usize(5)) return false;
+    if (sv.find_last_not_of("!") != base::usize(19)) return false;
     if (sv.substr(7, 7) != "engrave") return false;
-    if (sv.substr(999) != "") return false;
+    if (sv.substr(7) != "engrave world!") return false;
+    if (sv.substr(7, 999) != "engrave world!") return false;
+    if (sv.substr(sv.size()) != "") return false;
+    if (sv.slice(0, 5) != "hello") return false;
+    if (sv.slice(7, 14) != "engrave") return false;
+    if (sv.slice(5, 5) != "") return false;
+    if (sv.slice(0, sv.size()) != sv) return false;
 
     base::StrView trimmed = sv;
     trimmed.remove_prefix(7);
@@ -106,12 +133,21 @@ static_assert(constexpr_str_view_checks());
 constexpr int constexpr_array_span_checks() {
     base::Array a{10, 20, 30, 40};
     base::Span s(a);
+    static_assert(decltype(s)::extent == 4);
+    const base::Array ca{1, 2, 3};
+    base::Span cs(ca);
+    static_assert(decltype(cs)::extent == 3);
+    if (cs[2] != 3) return -8;
+
     base::Span<int, 4> from_ptr(a.data(), 4);
     base::Span<int, 4> from_it(a.data(), a.data() + 4);
     base::Span<int, 4> from_rng(a);
     base::Span<int> dyn = s;
     base::Span<int, 4> from_dyn(dyn);
     auto mid = dyn.subspan(1, 2);
+    auto tail = dyn.subspan(2);
+    auto ftail = from_rng.subspan(2);
+    if (tail.size() != 2 || tail[0] != 30 || ftail.size() != 2 || ftail[1] != 40) return -9;
     int sum = 0;
     for (int x : mid) sum += x;
     if (from_ptr[0] != 10 || from_it.back() != 40 || from_rng.front() != 10 || from_dyn.first(2)[1] != 20) return -1;
@@ -141,10 +177,17 @@ TEST(StrViewTest, EdgeCasesAndUnsignedCompare) {
     EXPECT_TRUE(empty.empty());
     EXPECT_EQ(empty.size(), 0u);
     EXPECT_EQ(empty.find(""), 0u);
-    EXPECT_EQ(empty.find("", 1), base::StrView::npos);
-    EXPECT_EQ(empty.find("a"), base::StrView::npos);
+    EXPECT_EQ(empty.find("", 1), base::nullopt);
+    EXPECT_EQ(empty.find("a"), base::nullopt);
     EXPECT_EQ(empty.rfind(""), 0u);
-    EXPECT_EQ(empty.rfind("a"), base::StrView::npos);
+    EXPECT_EQ(empty.rfind("a"), base::nullopt);
+    EXPECT_EQ(empty.rfind('a'), base::nullopt);
+    EXPECT_EQ(empty.rfind('a', 0), base::nullopt);
+    EXPECT_EQ(empty.find_first_of("abc"), base::nullopt);
+    EXPECT_EQ(empty.find_last_of("abc"), base::nullopt);
+    EXPECT_EQ(empty.find_first_not_of("abc"), base::nullopt);
+    EXPECT_EQ(empty.find_last_not_of("abc"), base::nullopt);
+    EXPECT_EQ(empty.slice(0, 0), "");
 
     // Embedded NUL bytes preserved when constructed with explicit length.
     const char raw[5] = {'a', '\0', 'b', '\0', 'c'};
@@ -152,6 +195,9 @@ TEST(StrViewTest, EdgeCasesAndUnsignedCompare) {
     EXPECT_EQ(with_nul.size(), 5u);
     EXPECT_EQ(with_nul.find('b'), 2u);
     EXPECT_EQ(with_nul.rfind('c'), 4u);
+    EXPECT_EQ(with_nul.rfind('\0'), 3u);
+    EXPECT_EQ(with_nul.rfind('\0', 2), 1u);
+    EXPECT_EQ(with_nul.slice(2, 5).size(), 3u);
     EXPECT_NE(with_nul, base::StrView("a"));
 
     // Unsigned byte comparison: 0xFF must sort after 0x01 regardless of signed char.
@@ -164,8 +210,12 @@ TEST(StrViewTest, EdgeCasesAndUnsignedCompare) {
     base::StrView padded = "   abc  ";
     EXPECT_EQ(padded.find_first_not_of(' '), 3u);
     EXPECT_EQ(padded.find_last_not_of(' '), 5u);
+    EXPECT_EQ(padded.find_last_not_of(' ', 4), 4u);
     EXPECT_EQ(padded.find_first_not_of(" a"), 4u);
     EXPECT_EQ(padded.find_last_not_of(" c"), 4u);
+    EXPECT_EQ(padded.find_last_not_of(" c", 3), 3u);
+    EXPECT_EQ(base::StrView("   ").find_first_not_of(' '), base::nullopt);
+    EXPECT_EQ(base::StrView("   ").find_last_not_of(' '), base::nullopt);
 
     // as_bytes returns exact raw bytes.
     base::StrView bytes_sv("AB\xff", 3);
@@ -206,6 +256,8 @@ TEST(SpanTest, DynamicFixedBytesAndStdInterop) {
     EXPECT_EQ(cdyn.first(2).size(), 2u);
     EXPECT_EQ(cdyn.last(2)[0], 4);
     EXPECT_EQ(cdyn.subspan(1, 3)[2], 4);
+    EXPECT_EQ(cdyn.subspan(3).size(), 2u);
+    EXPECT_EQ(cdyn.subspan(3)[0], 4);
 
     int raw[4] = {10, 20, 30, 40};
     base::Span fixed(raw);

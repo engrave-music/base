@@ -25,12 +25,12 @@ struct String {
     using iterator = char *;
     using const_iterator = const char *;
 
-    static constexpr usize npos = StrView::npos;
     static constexpr usize sso_capacity = 23;
 
     constexpr String() noexcept = default;
 
     String(nullptr_t) = delete;
+    String(usize, char) = delete;
 
     constexpr String(const char *s) {
         if (!s) {
@@ -43,25 +43,6 @@ struct String {
     constexpr String(const char *s, usize n) { init_from_bytes(s, n); }
 
     constexpr explicit String(StrView sv) { init_from_bytes(sv.data(), sv.size()); }
-
-    String(usize count, char ch) {
-        if (count == 0) {
-            set_short_empty();
-            return;
-        }
-        if (count <= sso_capacity) {
-            base::mem_set(rep_.shrt.buf, static_cast<unsigned char>(ch), count);
-            set_short_len(count);
-        } else {
-            if (count > max_size()) base::oom_abort();
-            const usize cap = count > kMinHeapCap ? count : kMinHeapCap;
-            char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));
-            if (!p) base::oom_abort();
-            base::mem_set(p, static_cast<unsigned char>(ch), count);
-            p[count] = '\0';
-            set_long(p, count, cap);
-        }
-    }
 
     String(const String &other) {
         if (!other.is_long()) {
@@ -116,6 +97,24 @@ struct String {
         return s;
     }
 
+    [[nodiscard]] static String repeated(char ch, usize count) {
+        String s;
+        if (count == 0) return s;
+        if (count <= sso_capacity) {
+            base::mem_set(s.rep_.shrt.buf, static_cast<unsigned char>(ch), count);
+            s.set_short_len(count);
+        } else {
+            if (count > max_size()) base::oom_abort();
+            const usize cap = count > kMinHeapCap ? count : kMinHeapCap;
+            char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));
+            if (!p) base::oom_abort();
+            base::mem_set(p, static_cast<unsigned char>(ch), count);
+            p[count] = '\0';
+            s.set_long(p, count, cap);
+        }
+        return s;
+    }
+
     [[nodiscard]] static constexpr usize max_size() noexcept { return (~kLongFlag) - 1; }
 
     [[nodiscard]] constexpr bool is_long() const noexcept {
@@ -128,11 +127,11 @@ struct String {
         }
     }
 
-    [[nodiscard]] constexpr const char *c_str() const noexcept { return data(); }
+    [[nodiscard]] constexpr const char *c_str() const noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] constexpr char *data() noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
+    [[nodiscard]] constexpr char *data() noexcept [[clang::lifetimebound]] { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
 
-    [[nodiscard]] constexpr const char *data() const noexcept { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
+    [[nodiscard]] constexpr const char *data() const noexcept [[clang::lifetimebound]] { return is_long() ? rep_.lng.ptr : rep_.shrt.buf; }
 
     [[nodiscard]] constexpr usize size() const noexcept { return is_long() ? rep_.lng.size : short_len(); }
 
@@ -142,46 +141,52 @@ struct String {
 
     [[nodiscard]] constexpr bool empty() const noexcept { return size() == 0; }
 
-    [[nodiscard]] constexpr char *begin() noexcept { return data(); }
+    [[nodiscard]] constexpr char *begin() noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] constexpr const char *begin() const noexcept { return data(); }
+    [[nodiscard]] constexpr const char *begin() const noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] constexpr char *end() noexcept { return data() + size(); }
+    [[nodiscard]] constexpr char *end() noexcept [[clang::lifetimebound]] { return data() + size(); }
 
-    [[nodiscard]] constexpr const char *end() const noexcept { return data() + size(); }
+    [[nodiscard]] constexpr const char *end() const noexcept [[clang::lifetimebound]] { return data() + size(); }
 
-    [[nodiscard]] constexpr const char *cbegin() const noexcept { return data(); }
+    [[nodiscard]] constexpr const char *cbegin() const noexcept [[clang::lifetimebound]] { return data(); }
 
-    [[nodiscard]] constexpr const char *cend() const noexcept { return data() + size(); }
+    [[nodiscard]] constexpr const char *cend() const noexcept [[clang::lifetimebound]] { return data() + size(); }
 
-    [[nodiscard]] constexpr StrView view() const noexcept { return StrView(data(), size()); }
+    [[nodiscard]] constexpr StrView view() const noexcept [[clang::lifetimebound]] { return StrView(data(), size()); }
 
-    [[nodiscard]] char &operator[](usize i) noexcept {
+    constexpr operator StrView() const noexcept [[clang::lifetimebound]] { return view(); }
+
+    [[nodiscard]] constexpr Span<char> span() noexcept [[clang::lifetimebound]] { return Span<char>(data(), size()); }
+
+    [[nodiscard]] constexpr Span<const char> span() const noexcept [[clang::lifetimebound]] { return Span<const char>(data(), size()); }
+
+    [[nodiscard]] char &operator[](usize i) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < size());
         return data()[i];
     }
 
-    [[nodiscard]] const char &operator[](usize i) const noexcept {
+    [[nodiscard]] const char &operator[](usize i) const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < size());
         return data()[i];
     }
 
-    [[nodiscard]] char &front() noexcept {
+    [[nodiscard]] char &front() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(!empty());
         return data()[0];
     }
 
-    [[nodiscard]] const char &front() const noexcept {
+    [[nodiscard]] const char &front() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(!empty());
         return data()[0];
     }
 
-    [[nodiscard]] char &back() noexcept {
+    [[nodiscard]] char &back() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(!empty());
         return data()[size() - 1];
     }
 
-    [[nodiscard]] const char &back() const noexcept {
+    [[nodiscard]] const char &back() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(!empty());
         return data()[size() - 1];
     }
@@ -325,7 +330,12 @@ struct String {
         return *this;
     }
 
-    [[nodiscard]] String substr(usize pos, usize count = npos) const {
+    [[nodiscard]] String substr(usize pos) const {
+        const StrView sub = view().substr(pos);
+        return String(sub.data(), sub.size());
+    }
+
+    [[nodiscard]] String substr(usize pos, usize count) const {
         const StrView sub = view().substr(pos, count);
         return String(sub.data(), sub.size());
     }
@@ -342,13 +352,43 @@ struct String {
 
     [[nodiscard]] bool contains(char c) const noexcept { return view().contains(c); }
 
-    [[nodiscard]] usize find(StrView needle, usize pos = 0) const noexcept { return view().find(needle, pos); }
+    [[nodiscard]] Optional<usize> find(StrView needle, usize pos = 0) const noexcept { return view().find(needle, pos); }
 
-    [[nodiscard]] usize find(char c, usize pos = 0) const noexcept { return view().find(c, pos); }
+    [[nodiscard]] Optional<usize> find(char c, usize pos = 0) const noexcept { return view().find(c, pos); }
 
-    [[nodiscard]] usize rfind(StrView needle, usize pos = npos) const noexcept { return view().rfind(needle, pos); }
+    [[nodiscard]] Optional<usize> rfind(StrView needle) const noexcept { return view().rfind(needle); }
 
-    [[nodiscard]] usize rfind(char c, usize pos = npos) const noexcept { return view().rfind(c, pos); }
+    [[nodiscard]] Optional<usize> rfind(StrView needle, usize pos) const noexcept { return view().rfind(needle, pos); }
+
+    [[nodiscard]] Optional<usize> rfind(char c) const noexcept { return view().rfind(c); }
+
+    [[nodiscard]] Optional<usize> rfind(char c, usize pos) const noexcept { return view().rfind(c, pos); }
+
+    [[nodiscard]] Optional<usize> find_first_of(StrView chars, usize pos = 0) const noexcept { return view().find_first_of(chars, pos); }
+
+    [[nodiscard]] Optional<usize> find_first_of(char c, usize pos = 0) const noexcept { return view().find_first_of(c, pos); }
+
+    [[nodiscard]] Optional<usize> find_last_of(StrView chars) const noexcept { return view().find_last_of(chars); }
+
+    [[nodiscard]] Optional<usize> find_last_of(StrView chars, usize pos) const noexcept { return view().find_last_of(chars, pos); }
+
+    [[nodiscard]] Optional<usize> find_last_of(char c) const noexcept { return view().find_last_of(c); }
+
+    [[nodiscard]] Optional<usize> find_last_of(char c, usize pos) const noexcept { return view().find_last_of(c, pos); }
+
+    [[nodiscard]] Optional<usize> find_first_not_of(StrView chars, usize pos = 0) const noexcept {
+        return view().find_first_not_of(chars, pos);
+    }
+
+    [[nodiscard]] Optional<usize> find_first_not_of(char c, usize pos = 0) const noexcept { return view().find_first_not_of(c, pos); }
+
+    [[nodiscard]] Optional<usize> find_last_not_of(StrView chars) const noexcept { return view().find_last_not_of(chars); }
+
+    [[nodiscard]] Optional<usize> find_last_not_of(StrView chars, usize pos) const noexcept { return view().find_last_not_of(chars, pos); }
+
+    [[nodiscard]] Optional<usize> find_last_not_of(char c) const noexcept { return view().find_last_not_of(c); }
+
+    [[nodiscard]] Optional<usize> find_last_not_of(char c, usize pos) const noexcept { return view().find_last_not_of(c, pos); }
 
     [[nodiscard]] u64 hash() const noexcept { return view().hash(); }
 

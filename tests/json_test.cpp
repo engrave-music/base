@@ -241,7 +241,7 @@ TEST(JsonErrorTest, FormatDiagnosticsMultilineAndEdgeCases) {
     EXPECT_EQ(r.error().detail, "first");
 
     // Very long line (> 160 chars) clips with ellipsis and aligns caret.
-    base::String long_line(220, ' ');
+    base::String long_line = base::String::repeated(' ', 220);
     long_line.append("01");
     auto long_res = base::parse_json(long_line);
     ASSERT_FALSE(long_res.has_value());
@@ -462,7 +462,7 @@ TEST(JsonReaderTest, ScalarsNullBoolAndNumbers) {
 TEST(JsonReaderTest, StringsEscapesSurrogatesAndUtf8) {
     // Fast escape-free path (short SSO and long heap) plus raw DEL (0x7F).
     {
-        base::String long_raw(64, 'x');
+        base::String long_raw = base::String::repeated('x', 64);
         base::String input = base::String("\"") + long_raw + "\"";
         base::JsonReader r(input);
         base::String out;
@@ -911,9 +911,9 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
             w.write_string(w.view());
 
             pad_to_exact_cap(buf);
-            const base::usize raw_start = w.view().find('1');
-            ASSERT_NE(raw_start, base::StrView::npos);
-            w.write_raw(w.view().substr(raw_start, 1));
+            const base::Optional<base::usize> raw_start = w.view().find('1');
+            ASSERT_TRUE(raw_start.has_value());
+            w.write_raw(w.view().substr(*raw_start, 1));
             w.end_array();
 
             auto parsed = base::parse_json(w.view());
@@ -941,9 +941,9 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
 
             w.key("raw");
             pad_to_exact_cap(buf);
-            const base::usize digit_pos = w.view().find('7');
-            ASSERT_NE(digit_pos, base::StrView::npos);
-            w.write_raw(w.view().substr(digit_pos, 1));
+            const base::Optional<base::usize> digit_pos = w.view().find('7');
+            ASSERT_TRUE(digit_pos.has_value());
+            w.write_raw(w.view().substr(*digit_pos, 1));
             w.end_object();
 
             auto parsed = base::parse_json(w.view());
@@ -1701,7 +1701,7 @@ TEST(JsonWriterTest, ScopesRaiiAndMove) {
 TEST(JsonBoundaryTest, SwarBoundariesAllOffsetsAndLengths) {
     // Exercise 8-byte SWAR loops across lengths 0..65 and every alignment offset 0..7.
     for (base::usize len = 0; len <= 65; ++len) {
-        base::String clean(len, 'a');
+        base::String clean = base::String::repeated('a', len);
         for (base::usize i = 0; i < len; ++i) {
             clean[i] = static_cast<char>('A' + (i % 26));
         }
@@ -1726,7 +1726,7 @@ TEST(JsonBoundaryTest, SwarBoundariesAllOffsetsAndLengths) {
     // Place special characters (", \, /, DEL, ctrl 0x01, valid UTF-8, invalid UTF-8) at every byte offset 0..24.
     for (base::usize pos = 0; pos <= 24; ++pos) {
         const base::usize total = pos + 11; // ensures bytes both before and after the 8-byte SWAR boundary
-        base::String base_s(total, 'x');
+        base::String base_s = base::String::repeated('x', total);
 
         // Quote and backslash escaping round-trip.
         for (char special : {'"', '\\', '\n', '\t', '\x01'}) {
@@ -1829,7 +1829,7 @@ TEST(JsonBoundaryTest, SwarBoundariesAllOffsetsAndLengths) {
 
     // SWAR skip_ws across space runs 0..25 and mixed whitespace.
     for (base::usize spaces = 0; spaces <= 25; ++spaces) {
-        base::String doc(spaces, ' ');
+        base::String doc = base::String::repeated(' ', spaces);
         doc.append("42");
         doc.append(spaces, ' ');
         base::JsonReader r(doc.view());
@@ -3100,7 +3100,7 @@ TEST(JsonSimdStringTest, BoundaryLengthsEscapesUtf8AndWhitespace) {
                 bad_utf8[pos] = '\xFF';
                 base::JsonWriter wu;
                 wu.write_string(base::StrView(bad_utf8.data(), bad_utf8.size()));
-                EXPECT_NE(wu.view().find("\xEF\xBF\xBD"), base::StrView::npos);
+                EXPECT_TRUE(wu.view().find("\xEF\xBF\xBD").has_value());
 
                 std::string raw_quoted = "\"";
                 raw_quoted.append(bad_utf8);
@@ -3388,7 +3388,7 @@ TEST(JsonWriterTest, DomPrettyParityPreReserveAndMultiEscapeDrain) {
 
     // Pre-reserve smoke check on large root String (ASCII + heavy escapes) and large Array/Object (compact & pretty).
     {
-        base::String big_ascii(128 * 1024, 'A');
+        base::String big_ascii = base::String::repeated('A', 128 * 1024);
         const base::String dumped_ascii = base::dump_json(base::Json(big_ascii));
         EXPECT_EQ(dumped_ascii.size(), big_ascii.size() + 2);
         EXPECT_EQ(dumped_ascii.view().substr(1, big_ascii.size()), big_ascii.view());
@@ -3419,7 +3419,7 @@ TEST(JsonWriterTest, DomPrettyParityPreReserveAndMultiEscapeDrain) {
     {
         base::JsonArray skewed;
         skewed.reserve(4096);
-        skewed.push_back(base::Json(base::String(1u << 20, 'Z')));
+        skewed.push_back(base::Json(base::String::repeated('Z', 1u << 20)));
         for (int i = 1; i < 4096; ++i) skewed.push_back(base::Json(nullptr));
         const base::String out = base::dump_json(base::Json(base::move(skewed)));
         EXPECT_EQ(out.size(), 2u + (1u << 20) + 2u + 4095u * 5u);
@@ -3427,7 +3427,7 @@ TEST(JsonWriterTest, DomPrettyParityPreReserveAndMultiEscapeDrain) {
 
         base::JsonArray sub;
         sub.reserve(10000);
-        sub.push_back(base::Json(base::String(10240, 'Q')));
+        sub.push_back(base::Json(base::String::repeated('Q', 10240)));
         for (int i = 1; i < 10000; ++i) sub.push_back(base::Json(nullptr));
 
         base::JsonArray skewed_nested;

@@ -1,5 +1,7 @@
 #include "base/sync.h"
 
+#include "base/alloc.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -19,10 +21,10 @@ namespace base {
 
 #if defined(_WIN32)
 
-static_assert(sizeof(SRWLOCK) <= 8);
-static_assert(alignof(SRWLOCK) <= 8);
-static_assert(sizeof(CONDITION_VARIABLE) <= 8);
-static_assert(alignof(CONDITION_VARIABLE) <= 8);
+static_assert(sizeof(SRWLOCK) <= sizeof(detail::RawMutex));
+static_assert(alignof(SRWLOCK) <= alignof(detail::RawMutex));
+static_assert(sizeof(CONDITION_VARIABLE) <= sizeof(CondVar));
+static_assert(alignof(CONDITION_VARIABLE) <= alignof(CondVar));
 
 namespace {
 
@@ -45,27 +47,23 @@ void once_broadcast() noexcept { WakeAllConditionVariable(&g_once_cv); }
 
 } // namespace
 
-Mutex::Mutex() noexcept { InitializeSRWLock(as_srw(storage_)); }
+namespace detail {
 
-Mutex::~Mutex() noexcept = default;
+void RawMutex::lock() noexcept { AcquireSRWLockExclusive(as_srw(storage_)); }
 
-void Mutex::lock() noexcept { AcquireSRWLockExclusive(as_srw(storage_)); }
+bool RawMutex::try_lock() noexcept { return TryAcquireSRWLockExclusive(as_srw(storage_)) != 0; }
 
-bool Mutex::try_lock() noexcept { return TryAcquireSRWLockExclusive(as_srw(storage_)) != 0; }
+void RawMutex::unlock() noexcept { ReleaseSRWLockExclusive(as_srw(storage_)); }
 
-void Mutex::unlock() noexcept { ReleaseSRWLockExclusive(as_srw(storage_)); }
+} // namespace detail
 
 CondVar::CondVar() noexcept { InitializeConditionVariable(as_cv(storage_)); }
 
 CondVar::~CondVar() noexcept = default;
 
-void CondVar::wait(UniqueLock<Mutex> &lock) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
-    SleepConditionVariableSRW(as_cv(storage_), as_srw(lock.mutex()->storage_), INFINITE, 0);
-}
+void CondVar::wait_raw(detail::RawMutex &mu) noexcept { SleepConditionVariableSRW(as_cv(storage_), as_srw(mu.storage_), INFINITE, 0); }
 
-bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
+bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept {
     constexpr u64 kMaxFiniteMs = 0xFFFFFFFEULL;
     for (;;) {
         const Duration rem = deadline - SteadyClock::now();
@@ -76,7 +74,7 @@ bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
         const u64 urem = static_cast<u64>(rem_ns);
         const u64 rem_ms = urem / 1'000'000ULL + ((urem % 1'000'000ULL) != 0ULL ? 1ULL : 0ULL);
         const DWORD chunk = rem_ms > kMaxFiniteMs ? static_cast<DWORD>(kMaxFiniteMs) : static_cast<DWORD>(rem_ms);
-        if (SleepConditionVariableSRW(as_cv(storage_), as_srw(lock.mutex()->storage_), chunk, 0) != 0) {
+        if (SleepConditionVariableSRW(as_cv(storage_), as_srw(mu.storage_), chunk, 0) != 0) {
             return true;
         }
         if (GetLastError() == ERROR_TIMEOUT) {
@@ -89,27 +87,16 @@ bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
     }
 }
 
-bool CondVar::wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
-    if (timeout.as_ns() <= 0) {
-        return false;
-    }
-    const i64 now_ns = SteadyClock::now().since_epoch().as_ns();
-    const i64 add_ns = timeout.as_ns();
-    constexpr i64 kMaxI64 = static_cast<i64>((~u64(0)) >> 1);
-    return wait_until(lock, TimePoint(add_ns > kMaxI64 - now_ns ? kMaxI64 : now_ns + add_ns));
-}
-
 void CondVar::notify_one() noexcept { WakeConditionVariable(as_cv(storage_)); }
 
 void CondVar::notify_all() noexcept { WakeAllConditionVariable(as_cv(storage_)); }
 
 #else
 
-static_assert(sizeof(pthread_mutex_t) <= 64);
-static_assert(alignof(pthread_mutex_t) <= 8);
-static_assert(sizeof(pthread_cond_t) <= 64);
-static_assert(alignof(pthread_cond_t) <= 8);
+static_assert(sizeof(pthread_mutex_t) <= sizeof(detail::RawMutex));
+static_assert(alignof(pthread_mutex_t) <= alignof(detail::RawMutex));
+static_assert(sizeof(pthread_cond_t) <= sizeof(CondVar));
+static_assert(alignof(pthread_cond_t) <= alignof(CondVar));
 
 namespace {
 
@@ -130,15 +117,21 @@ void once_broadcast() noexcept { pthread_cond_broadcast(&g_once_cv); }
 
 } // namespace
 
-Mutex::Mutex() noexcept { pthread_mutex_init(as_pm(storage_), nullptr); }
+namespace detail {
 
-Mutex::~Mutex() noexcept { pthread_mutex_destroy(as_pm(storage_)); }
+#if !defined(__linux__)
+RawMutex::RawMutex() noexcept { pthread_mutex_init(as_pm(storage_), nullptr); }
+#endif
 
-void Mutex::lock() noexcept { pthread_mutex_lock(as_pm(storage_)); }
+RawMutex::~RawMutex() noexcept { pthread_mutex_destroy(as_pm(storage_)); }
 
-bool Mutex::try_lock() noexcept { return pthread_mutex_trylock(as_pm(storage_)) == 0; }
+void RawMutex::lock() noexcept { pthread_mutex_lock(as_pm(storage_)); }
 
-void Mutex::unlock() noexcept { pthread_mutex_unlock(as_pm(storage_)); }
+bool RawMutex::try_lock() noexcept { return pthread_mutex_trylock(as_pm(storage_)) == 0; }
+
+void RawMutex::unlock() noexcept { pthread_mutex_unlock(as_pm(storage_)); }
+
+} // namespace detail
 
 CondVar::CondVar() noexcept {
     pthread_condattr_t attr;
@@ -150,13 +143,9 @@ CondVar::CondVar() noexcept {
 
 CondVar::~CondVar() noexcept { pthread_cond_destroy(as_pc(storage_)); }
 
-void CondVar::wait(UniqueLock<Mutex> &lock) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
-    pthread_cond_wait(as_pc(storage_), as_pm(lock.mutex()->storage_));
-}
+void CondVar::wait_raw(detail::RawMutex &mu) noexcept { pthread_cond_wait(as_pc(storage_), as_pm(mu.storage_)); }
 
-bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
+bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept {
     const i64 ns = deadline.since_epoch().as_ns();
     if (ns <= 0) {
         return false;
@@ -164,19 +153,8 @@ bool CondVar::wait_until(UniqueLock<Mutex> &lock, TimePoint deadline) noexcept {
     struct timespec ts{};
     ts.tv_sec = static_cast<time_t>(ns / 1'000'000'000LL);
     ts.tv_nsec = static_cast<long>(ns % 1'000'000'000LL);
-    const int rc = pthread_cond_timedwait(as_pc(storage_), as_pm(lock.mutex()->storage_), &ts);
+    const int rc = pthread_cond_timedwait(as_pc(storage_), as_pm(mu.storage_), &ts);
     return rc != ETIMEDOUT;
-}
-
-bool CondVar::wait_for(UniqueLock<Mutex> &lock, Duration timeout) noexcept {
-    detail::debug_assert(lock.owns_lock() && lock.mutex() != nullptr);
-    if (timeout.as_ns() <= 0) {
-        return false;
-    }
-    const i64 now_ns = SteadyClock::now().since_epoch().as_ns();
-    const i64 add_ns = timeout.as_ns();
-    constexpr i64 kMaxI64 = static_cast<i64>((~u64(0)) >> 1);
-    return wait_until(lock, TimePoint(add_ns > kMaxI64 - now_ns ? kMaxI64 : now_ns + add_ns));
 }
 
 void CondVar::notify_one() noexcept { pthread_cond_signal(as_pc(storage_)); }
@@ -186,6 +164,123 @@ void CondVar::notify_all() noexcept { pthread_cond_broadcast(as_pc(storage_)); }
 #endif
 
 namespace detail {
+
+struct StopState {
+    u32 ref_count = 1;
+    u32 stop_requested = 0;
+    RawMutex mu{};
+    CondVar done_cv{};
+    StopWaiter *head = nullptr;
+};
+
+StopState *try_make_stop_state() noexcept {
+    void *mem = base::alloc_bytes(sizeof(StopState), alignof(StopState));
+    if (!mem) return nullptr;
+    return base::construct_at(static_cast<StopState *>(mem));
+}
+
+StopState *make_stop_state() noexcept {
+    StopState *state = try_make_stop_state();
+    if (!state) base::oom_abort();
+    return state;
+}
+
+void stop_state_retain(StopState *state) noexcept { __atomic_fetch_add(&state->ref_count, 1u, __ATOMIC_RELAXED); }
+
+void stop_state_release(StopState *state) noexcept {
+    if (__atomic_fetch_sub(&state->ref_count, 1u, __ATOMIC_ACQ_REL) == 1u) {
+        base::destroy_at(state);
+        base::free_bytes(state, sizeof(StopState), alignof(StopState));
+    }
+}
+
+bool stop_state_is_requested(const StopState *state) noexcept { return __atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE) != 0u; }
+
+bool stop_state_register_waiter(StopState *state, StopWaiter *waiter) noexcept {
+    // Caller holds waiter->user_mu; lock order is strictly user_mu -> state->mu.
+    state->mu.lock();
+    if (__atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE) != 0u) {
+        state->mu.unlock();
+        return false;
+    }
+    waiter->prev = nullptr;
+    waiter->next = state->head;
+    if (state->head != nullptr) {
+        state->head->prev = waiter;
+    }
+    state->head = waiter;
+    waiter->linked = true;
+    waiter->notifying = false;
+    state->mu.unlock();
+    return true;
+}
+
+bool stop_state_unregister_waiter(StopState *state, StopWaiter *waiter, RawMutex *user_mu) noexcept {
+    // Caller holds user_mu; lock order is strictly user_mu -> state->mu.
+    state->mu.lock();
+    if (waiter->linked) {
+        if (waiter->prev != nullptr) {
+            waiter->prev->next = waiter->next;
+        } else {
+            state->head = waiter->next;
+        }
+        if (waiter->next != nullptr) {
+            waiter->next->prev = waiter->prev;
+        }
+        waiter->prev = nullptr;
+        waiter->next = nullptr;
+        waiter->linked = false;
+        state->mu.unlock();
+        return false;
+    }
+    if (!waiter->notifying) {
+        state->mu.unlock();
+        return false;
+    }
+    // request_stop() popped this waiter and is notifying outside state->mu (locking user_mu).
+    // Release user_mu while waiting on done_cv so request_stop() can complete without deadlock,
+    // then re-acquire user_mu after releasing state->mu so lock order never inverts.
+    user_mu->unlock();
+    while (waiter->notifying) {
+        state->done_cv.wait_raw(state->mu);
+    }
+    state->mu.unlock();
+    user_mu->lock();
+    return true;
+}
+
+bool stop_state_request_stop(StopState *state) noexcept {
+    if (__atomic_exchange_n(&state->stop_requested, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return false;
+    }
+    state->mu.lock();
+    while (state->head != nullptr) {
+        StopWaiter *w = state->head;
+        state->head = w->next;
+        if (state->head != nullptr) {
+            state->head->prev = nullptr;
+        }
+        w->prev = nullptr;
+        w->next = nullptr;
+        w->linked = false;
+        w->notifying = true;
+        RawMutex *const um = w->user_mu;
+        CondVar *const cv = w->cv;
+        state->mu.unlock();
+
+        // Synchronize with the waiter's release of user_mu inside CondVar::wait_raw before waking,
+        // without holding state->mu so user_mu -> state->mu lock order is never inverted.
+        um->lock();
+        um->unlock();
+        cv->notify_all();
+
+        state->mu.lock();
+        w->notifying = false;
+        state->done_cv.notify_all();
+    }
+    state->mu.unlock();
+    return true;
+}
 
 namespace {
 

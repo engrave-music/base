@@ -1091,4 +1091,272 @@ TEST(CharconvApiTest, CvQualifiedTypeArgumentsReturnUnqualified) {
     EXPECT_EQ(d->rest, "!");
 }
 
+// --- Formatted float (Fixed / Scientific / General + precision) differential tests ---
+
+std::chars_format to_std_fmt(base::FloatFormat fmt) noexcept {
+    switch (fmt) {
+        case base::FloatFormat::Fixed: return std::chars_format::fixed;
+        case base::FloatFormat::Scientific: return std::chars_format::scientific;
+        case base::FloatFormat::General: return std::chars_format::general;
+    }
+    return std::chars_format::general;
+}
+
+template <class Float>
+void check_formatted_matches_std(Float val, base::FloatFormat fmt, int prec, bool check_asan_bounds = false) {
+    char std_buf[2048];
+    char out_buf[2048];
+    const auto stc = std::to_chars(std_buf, std_buf + sizeof(std_buf), val, to_std_fmt(fmt), prec);
+    ASSERT_EQ(stc.ec, std::errc{}) << "std::to_chars failed, prec=" << prec;
+    const base::StrView expected(std_buf, static_cast<base::usize>(stc.ptr - std_buf));
+
+    const auto got = base::to_chars(base::Span<char>(out_buf), val, fmt, prec);
+    ASSERT_TRUE(got.has_value()) << "prec=" << prec << " fmt=" << static_cast<int>(fmt);
+    ASSERT_EQ(*got, expected) << "bits=0x" << std::hex << bits_of(val) << std::dec << " fmt=" << static_cast<int>(fmt) << " prec=" << prec
+                              << " got=" << std::string(got->data(), got->size())
+                              << " expected=" << std::string(expected.data(), expected.size());
+
+    if (check_asan_bounds) {
+        HeapSlice exact(expected.size());
+        const auto eg = base::to_chars(exact.span(), val, fmt, prec);
+        ASSERT_TRUE(eg.has_value());
+        EXPECT_EQ(*eg, expected);
+
+        HeapSlice too_small(expected.size() - 1);
+        EXPECT_FALSE(base::to_chars(too_small.span(), val, fmt, prec).has_value());
+
+        base::StrBuf sb;
+        base::append_chars(sb, val, fmt, prec);
+        EXPECT_EQ(sb.view(), expected);
+    }
+}
+
+TEST(CharconvFloatFormattedTest, SpecialValuesNegativePrecisionAndAsanBounds) {
+    char buf[64];
+    const base::FloatFormat fmts[] = {base::FloatFormat::General, base::FloatFormat::Fixed, base::FloatFormat::Scientific};
+
+    const base::f64 qnan64 = std::numeric_limits<base::f64>::quiet_NaN();
+    const base::f64 neg_qnan64 = __builtin_bit_cast(base::f64, bits_of(qnan64) | (base::u64{1} << 63));
+    const base::f64 inf64 = std::numeric_limits<base::f64>::infinity();
+    const base::f64 ninf64 = -inf64;
+
+    const base::f32 qnan32 = std::numeric_limits<base::f32>::quiet_NaN();
+    const base::f32 inf32 = std::numeric_limits<base::f32>::infinity();
+    const base::f32 ninf32 = -inf32;
+
+    for (base::FloatFormat fmt : fmts) {
+        // Negative precision returns nullopt cleanly.
+        EXPECT_FALSE(base::to_chars(base::Span<char>(buf), 1.5, fmt, -1).has_value());
+        EXPECT_FALSE(base::to_chars(base::Span<char>(buf), 1.5f, fmt, -10).has_value());
+        EXPECT_FALSE(base::to_chars(base::Span<char>(), 0.0, fmt, 0).has_value());
+
+        for (int prec : {0, 1, 6}) {
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), qnan64, fmt, prec), base::StrView("nan"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), neg_qnan64, fmt, prec), base::StrView("nan"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), inf64, fmt, prec), base::StrView("inf"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), ninf64, fmt, prec), base::StrView("-inf"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), qnan32, fmt, prec), base::StrView("nan"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), inf32, fmt, prec), base::StrView("inf"));
+            EXPECT_EQ(base::to_chars(base::Span<char>(buf), ninf32, fmt, prec), base::StrView("-inf"));
+
+            base::StrBuf sb;
+            base::append_chars(sb, qnan64, fmt, prec);
+            sb.push_back(',');
+            base::append_chars(sb, inf64, fmt, prec);
+            sb.push_back(',');
+            base::append_chars(sb, ninf64, fmt, prec);
+            EXPECT_EQ(sb.view(), "nan,inf,-inf");
+        }
+
+        // Exact buffer sizing on zeros (positive and negative) across precisions 0..20.
+        for (int prec = 0; prec <= 20; ++prec) {
+            check_formatted_matches_std<base::f64>(0.0, fmt, prec, prec <= 4);
+            check_formatted_matches_std<base::f64>(-0.0, fmt, prec, prec <= 4);
+            check_formatted_matches_std<base::f32>(0.0f, fmt, prec, prec <= 4);
+            check_formatted_matches_std<base::f32>(-0.0f, fmt, prec, prec <= 4);
+        }
+    }
+}
+
+TEST(CharconvFloatFormattedTest, HalfToEvenTiesExtremesAndHighPrecision) {
+    char buf[64];
+    // Independent hand-computed round-half-to-even assertions.
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.5, base::FloatFormat::Fixed, 0), base::StrView("0"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 1.5, base::FloatFormat::Fixed, 0), base::StrView("2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 2.5, base::FloatFormat::Fixed, 0), base::StrView("2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 3.5, base::FloatFormat::Fixed, 0), base::StrView("4"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), -0.5, base::FloatFormat::Fixed, 0), base::StrView("-0"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), -1.5, base::FloatFormat::Fixed, 0), base::StrView("-2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), -2.5, base::FloatFormat::Fixed, 0), base::StrView("-2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.125, base::FloatFormat::Fixed, 2), base::StrView("0.12"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.375, base::FloatFormat::Fixed, 2), base::StrView("0.38"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.625, base::FloatFormat::Fixed, 2), base::StrView("0.62"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.875, base::FloatFormat::Fixed, 2), base::StrView("0.88"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.25, base::FloatFormat::Fixed, 1), base::StrView("0.2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.75, base::FloatFormat::Fixed, 1), base::StrView("0.8"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 1.25, base::FloatFormat::Fixed, 1), base::StrView("1.2"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 1.75, base::FloatFormat::Fixed, 1), base::StrView("1.8"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 1.5, base::FloatFormat::Scientific, 0), base::StrView("2e+00"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 2.5, base::FloatFormat::Scientific, 0), base::StrView("2e+00"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 9.5, base::FloatFormat::Scientific, 0), base::StrView("1e+01"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.0001, base::FloatFormat::General, 4), base::StrView("0.0001"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.000099999, base::FloatFormat::General, 4), base::StrView("0.0001"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 0.00009, base::FloatFormat::General, 4), base::StrView("9e-05"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 9999.0, base::FloatFormat::General, 4), base::StrView("9999"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 9999.9, base::FloatFormat::General, 4), base::StrView("1e+04"));
+    EXPECT_EQ(base::to_chars(base::Span<char>(buf), 10000.0, base::FloatFormat::General, 4), base::StrView("1e+04"));
+
+    const base::f64 interesting_f64[] = {
+        0.0,
+        -0.0,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        -2.5,
+        0.125,
+        0.25,
+        0.375,
+        0.625,
+        0.75,
+        0.0625,
+        0.1875,
+        0.03125,
+        0.00390625,
+        1.005,
+        1.25,
+        9.995,
+        99.95,
+        999.95,
+        9999.95,
+        0.0000999999,
+        0.0001,
+        0.00009,
+        1e-4,
+        1e-5,
+        1e6,
+        999999.5,
+        0.1,
+        0.3,
+        1.0 / 3.0,
+        3.141592653589793,
+        std::nextafter(1.0, 2.0),
+        std::nextafter(1.0, 0.0),
+        DBL_MIN,
+        -DBL_MIN,
+        std::nextafter(DBL_MIN, 0.0),
+        DBL_MAX,
+        -DBL_MAX,
+        std::numeric_limits<base::f64>::denorm_min(),
+        -std::numeric_limits<base::f64>::denorm_min(),
+        __builtin_bit_cast(base::f64, (base::u64{1} << 52) - 1ULL),
+    };
+
+    const base::FloatFormat fmts[] = {base::FloatFormat::Fixed, base::FloatFormat::Scientific, base::FloatFormat::General};
+    for (base::f64 v : interesting_f64) {
+        for (base::FloatFormat fmt : fmts) {
+            for (int prec = 0; prec <= 20; ++prec) {
+                const bool check_bounds = (prec == 0 || prec == 2 || prec == 6 || prec == 20);
+                check_formatted_matches_std<base::f64>(v, fmt, prec, check_bounds);
+            }
+        }
+    }
+
+    // High-precision checks (beyond 128-bit fast path into exact base-10^9 BigDec).
+    for (base::f64 v : {0.1, 1.0 / 3.0, -9.995, DBL_MIN, DBL_MAX, std::numeric_limits<base::f64>::denorm_min()}) {
+        for (base::FloatFormat fmt : fmts) {
+            for (int prec : {25, 40, 80, 350}) {
+                check_formatted_matches_std<base::f64>(v, fmt, prec, prec == 80);
+            }
+        }
+    }
+
+    // f32 ties and extremes across prec = 0..20.
+    const base::f32 interesting_f32[] = {
+        0.0f,
+        -0.0f,
+        0.5f,
+        1.5f,
+        2.5f,
+        0.125f,
+        0.25f,
+        1.005f,
+        1.25f,
+        9.995f,
+        99.95f,
+        1e-4f,
+        1e-5f,
+        1e6f,
+        FLT_MIN,
+        -FLT_MIN,
+        FLT_MAX,
+        -FLT_MAX,
+        std::numeric_limits<base::f32>::denorm_min(),
+        -std::numeric_limits<base::f32>::denorm_min(),
+    };
+    for (base::f32 v : interesting_f32) {
+        for (base::FloatFormat fmt : fmts) {
+            for (int prec = 0; prec <= 20; ++prec) {
+                check_formatted_matches_std<base::f32>(v, fmt, prec, prec == 0 || prec == 6);
+            }
+        }
+    }
+}
+
+TEST(CharconvFloatFormattedTest, RandomF64AndF32DifferentialParity) {
+    const base::FloatFormat fmts[] = {base::FloatFormat::Fixed, base::FloatFormat::Scientific, base::FloatFormat::General};
+
+    // Powers of 10 across [-323, +308] +/- 1 ULP.
+    for (int exp = -323; exp <= 308; ++exp) {
+        const std::string s = "1e" + std::to_string(exp);
+        double p10 = 0.0;
+        ASSERT_EQ(std::from_chars(s.data(), s.data() + s.size(), p10).ec, std::errc{});
+        const base::u64 base_b = bits_of(p10);
+        const int prec = (exp < 0 ? -exp : exp) % 21;
+        for (int delta = -1; delta <= 1; ++delta) {
+            const base::i64 b = static_cast<base::i64>(base_b) + delta;
+            if (b < 0 || static_cast<base::u64>(b) >= (base::u64{0x7FFu} << 52)) continue;
+            const base::f64 v = __builtin_bit_cast(base::f64, static_cast<base::u64>(b));
+            for (base::FloatFormat fmt : fmts) {
+                check_formatted_matches_std<base::f64>(v, fmt, prec);
+            }
+        }
+    }
+
+    // 5,000 deterministic pseudo-random finite f64 across the full exponent range [-324, +308]
+    // (half full-range random bit patterns, half focused around [-30, +30] binary exponents to heavily stress 128-bit fast path).
+    base::u64 rng = 0x55AA12349876FEDCULL;
+    for (int i = 0; i < 5000; ++i) {
+        base::u64 bits = splitmix64(rng);
+        if ((i & 1) == 0) {
+            if (((bits >> 52) & 0x7FFULL) == 0x7FFULL) {
+                bits ^= (base::u64{1} << 52);
+            }
+        } else {
+            const base::u64 sign = bits & (base::u64{1} << 63);
+            const base::u64 exp = static_cast<base::u64>(1023 - 30 + static_cast<int>((bits >> 52) % 61ULL));
+            const base::u64 mant = bits & ((base::u64{1} << 52) - 1ULL);
+            bits = sign | (exp << 52) | mant;
+        }
+        const base::f64 v = __builtin_bit_cast(base::f64, bits);
+        const int prec = static_cast<int>(splitmix64(rng) % 21ULL);
+        for (base::FloatFormat fmt : fmts) {
+            check_formatted_matches_std<base::f64>(v, fmt, prec);
+        }
+    }
+
+    // 2,000 deterministic pseudo-random finite f32 across [-45, +38].
+    for (int i = 0; i < 2000; ++i) {
+        base::u32 bits = static_cast<base::u32>(splitmix64(rng));
+        if (((bits >> 23) & 0xFFu) == 0xFFu) {
+            bits ^= (base::u32{1} << 23);
+        }
+        const base::f32 v = __builtin_bit_cast(base::f32, bits);
+        const int prec = static_cast<int>(splitmix64(rng) % 16ULL);
+        for (base::FloatFormat fmt : fmts) {
+            check_formatted_matches_std<base::f32>(v, fmt, prec);
+        }
+    }
+}
+
 } // namespace

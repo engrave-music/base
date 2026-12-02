@@ -95,8 +95,9 @@ consteval bool is_ident_start(char c) noexcept { return (c >= 'a' && c <= 'z') |
 consteval bool is_ident_char(char c) noexcept { return is_ident_start(c) || (c >= '0' && c <= '9'); }
 
 consteval ParsedMemberName parse_pretty_member_name(StrView raw) noexcept {
-    const usize end = raw.rfind(']');
-    if (end == StrView::npos || end == 0) return {};
+    const Optional<usize> end_opt = raw.rfind(']');
+    if (!end_opt || *end_opt == 0) return {};
+    const usize end = *end_opt;
 
     usize delim = end;
     while (delim > 0) {

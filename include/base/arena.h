@@ -61,8 +61,9 @@ class Arena {
 
     struct DtorNode {
         DtorNode *prev;
-        void (*dtor)(void *) noexcept;
+        void (*dtor)(void *, usize) noexcept;
         void *obj;
+        usize count;
     };
 
     static constexpr usize k_min_block_bytes = 256;
@@ -78,9 +79,11 @@ public:
     private:
         friend class Arena;
 
-        constexpr Mark(Block *b, usize off, DtorNode *dtor, usize used) noexcept
-            : block(b), offset(off), dtor_head(dtor), bytes_used(used) {}
+        constexpr Mark(const Arena *a, u64 gen, Block *b, usize off, DtorNode *dtor, usize used) noexcept
+            : arena(a), reset_gen(gen), block(b), offset(off), dtor_head(dtor), bytes_used(used) {}
 
+        const Arena *arena = nullptr;
+        u64 reset_gen = 0;
         Block *block = nullptr;
         usize offset = 0;
         DtorNode *dtor_head = nullptr;
@@ -102,6 +105,7 @@ public:
           dtor_head_(base::exchange(other.dtor_head_, nullptr)), bytes_used_(base::exchange(other.bytes_used_, 0)),
           bytes_reserved_(base::exchange(other.bytes_reserved_, 0)), initial_block_bytes_(other.initial_block_bytes_),
           max_block_bytes_(other.max_block_bytes_), next_block_bytes_(base::exchange(other.next_block_bytes_, other.initial_block_bytes_)) {
+        ++other.reset_gen_;
     }
 
     Arena &operator=(Arena &&other) noexcept {
@@ -115,6 +119,7 @@ public:
             initial_block_bytes_ = other.initial_block_bytes_;
             max_block_bytes_ = other.max_block_bytes_;
             next_block_bytes_ = base::exchange(other.next_block_bytes_, other.initial_block_bytes_);
+            ++other.reset_gen_;
         }
         return *this;
     }
@@ -130,6 +135,8 @@ public:
         base::swap(initial_block_bytes_, other.initial_block_bytes_);
         base::swap(max_block_bytes_, other.max_block_bytes_);
         base::swap(next_block_bytes_, other.next_block_bytes_);
+        ++reset_gen_;
+        ++other.reset_gen_;
     }
 
     [[nodiscard]] void *try_alloc(usize bytes, usize align = default_align) noexcept {
@@ -197,7 +204,7 @@ public:
             auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
             T *obj = base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
             DtorNode *node =
-                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj)});
+                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
             dtor_head_ = node;
             unwind.dismiss();
             return obj;
@@ -217,7 +224,7 @@ public:
             auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
             T *obj = base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
             DtorNode *node =
-                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj)});
+                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
             dtor_head_ = node;
             unwind.dismiss();
             return obj;
@@ -234,25 +241,42 @@ public:
             if constexpr (is_arithmetic_v<T> || is_enum_v<T> || is_pointer_v<T> || is_null_pointer_v<T>) {
                 void *mem = alloc_zeroed(count * sizeof(T), alignof(T));
                 return Span<T>(static_cast<T *>(mem), count);
-            } else {
+            } else if constexpr (is_nothrow_default_constructible_v<T>) {
                 void *mem = alloc(count * sizeof(T), alignof(T));
                 T *arr = static_cast<T *>(mem);
                 for (usize i = 0; i < count; ++i) {
                     base::construct_at(arr + i);
                 }
                 return Span<T>(arr, count);
+            } else {
+                const Mark before = mark();
+                void *mem = alloc(count * sizeof(T), alignof(T));
+                auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+                T *arr = static_cast<T *>(mem);
+                for (usize i = 0; i < count; ++i) {
+                    base::construct_at(arr + i);
+                }
+                unwind.dismiss();
+                return Span<T>(arr, count);
             }
         } else {
-            if (count > (~usize(0)) / sizeof(DtorNode)) base::oom_abort();
             const Mark before = mark();
-            auto *nodes = static_cast<DtorNode *>(alloc(count * sizeof(DtorNode), alignof(DtorNode)));
+            void *node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
-            for (usize i = 0; i < count; ++i) {
-                base::construct_at(arr + i);
-                dtor_head_ = base::construct_at(nodes + i, DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(arr + i)});
+            usize constructed = 0;
+            auto unwind = base::make_defer([this, before, arr, &constructed]() noexcept {
+                run_dtors_to(before.dtor_head);
+                for (usize i = constructed; i > 0; --i) {
+                    base::destroy_at(arr + (i - 1));
+                }
+                rewind(before);
+            });
+            for (; constructed < count; ++constructed) {
+                base::construct_at(arr + constructed);
             }
+            dtor_head_ = base::construct_at(static_cast<DtorNode *>(node_mem),
+                                            DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr), count});
             unwind.dismiss();
             return Span<T>(arr, count);
         }
@@ -280,23 +304,42 @@ public:
             base::mem_copy(mem, src.data(), count * sizeof(T));
             return Span<T>(static_cast<T *>(mem), count);
         } else if constexpr (is_trivially_destructible_v<T>) {
-            void *mem = alloc(count * sizeof(T), alignof(T));
-            T *arr = static_cast<T *>(mem);
-            for (usize i = 0; i < count; ++i) {
-                base::construct_at(arr + i, src[i]);
+            if constexpr (is_nothrow_copy_constructible_v<T>) {
+                void *mem = alloc(count * sizeof(T), alignof(T));
+                T *arr = static_cast<T *>(mem);
+                for (usize i = 0; i < count; ++i) {
+                    base::construct_at(arr + i, src[i]);
+                }
+                return Span<T>(arr, count);
+            } else {
+                const Mark before = mark();
+                void *mem = alloc(count * sizeof(T), alignof(T));
+                auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+                T *arr = static_cast<T *>(mem);
+                for (usize i = 0; i < count; ++i) {
+                    base::construct_at(arr + i, src[i]);
+                }
+                unwind.dismiss();
+                return Span<T>(arr, count);
             }
-            return Span<T>(arr, count);
         } else {
-            if (count > (~usize(0)) / sizeof(DtorNode)) base::oom_abort();
             const Mark before = mark();
-            auto *nodes = static_cast<DtorNode *>(alloc(count * sizeof(DtorNode), alignof(DtorNode)));
+            void *node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
-            for (usize i = 0; i < count; ++i) {
-                base::construct_at(arr + i, src[i]);
-                dtor_head_ = base::construct_at(nodes + i, DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(arr + i)});
+            usize constructed = 0;
+            auto unwind = base::make_defer([this, before, arr, &constructed]() noexcept {
+                run_dtors_to(before.dtor_head);
+                for (usize i = constructed; i > 0; --i) {
+                    base::destroy_at(arr + (i - 1));
+                }
+                rewind(before);
+            });
+            for (; constructed < count; ++constructed) {
+                base::construct_at(arr + constructed, src[constructed]);
             }
+            dtor_head_ = base::construct_at(static_cast<DtorNode *>(node_mem),
+                                            DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr), count});
             unwind.dismiss();
             return Span<T>(arr, count);
         }
@@ -319,47 +362,19 @@ public:
         return dst;
     }
 
-    [[nodiscard]] Mark mark() const noexcept { return Mark{head_, head_ ? head_->offset : 0, dtor_head_, bytes_used_}; }
+    [[nodiscard]] Mark mark() const noexcept { return Mark{this, reset_gen_, head_, head_ ? head_->offset : 0, dtor_head_, bytes_used_}; }
 
     void rewind(Mark m) noexcept {
-        // Destructors must run before any arena memory is poisoned or freed.
-        run_dtors_to(m.dtor_head);
-
-        while (head_ != m.block) {
-            detail::debug_assert(head_ != nullptr);
-            Block *blk = head_;
-            head_ = blk->prev;
-            if (blk->is_dedicated) {
-                free_block(blk);
-            } else {
-                if (blk->offset > 0) {
-                    usize poison_end = (blk->offset + 7) & ~usize(7);
-                    if (poison_end > blk->capacity) poison_end = blk->capacity;
-                    detail::arena_poison(block_payload(blk), poison_end);
-                    blk->offset = 0;
-                }
-                blk->prev = free_blocks_;
-                free_blocks_ = blk;
-            }
-        }
-
-        if (head_ != nullptr) {
-            detail::debug_assert(m.offset <= head_->offset);
-            if (head_->offset > m.offset) {
-                // Round poison end up to ASan's 8-byte granule so partial-granule tail bytes are re-poisoned.
-                usize poison_end = (head_->offset + 7) & ~usize(7);
-                if (poison_end > head_->capacity) poison_end = head_->capacity;
-                detail::arena_poison(block_payload(head_) + m.offset, poison_end - m.offset);
-                head_->offset = m.offset;
-            }
-        } else {
-            detail::debug_assert(m.offset == 0);
-        }
-
-        bytes_used_ = m.bytes_used;
+        detail::debug_assert(m.arena == this);
+        detail::debug_assert(m.reset_gen == reset_gen_);
+        detail::debug_assert(m.bytes_used <= bytes_used_);
+        rewind_impl(m.block, m.offset, m.dtor_head, m.bytes_used);
     }
 
-    void reset() noexcept { rewind(Mark{}); }
+    void reset() noexcept {
+        rewind_impl(nullptr, 0, nullptr, 0);
+        ++reset_gen_;
+    }
 
     void release() noexcept {
         run_dtors_to(nullptr);
@@ -378,6 +393,7 @@ public:
         bytes_used_ = 0;
         bytes_reserved_ = 0;
         next_block_bytes_ = initial_block_bytes_;
+        ++reset_gen_;
     }
 
     [[nodiscard]] usize bytes_used() const noexcept { return bytes_used_; }
@@ -390,16 +406,62 @@ private:
     static u8 *block_payload(Block *blk) noexcept { return reinterpret_cast<u8 *>(blk) + k_header_size; }
 
     template <class T>
-    static void destroy_one(void *p) noexcept {
+    static void destroy_one(void *p, usize) noexcept {
         base::destroy_at(static_cast<T *>(p));
+    }
+
+    template <class T>
+    static void destroy_array(void *p, usize count) noexcept {
+        T *arr = static_cast<T *>(p);
+        for (usize i = count; i > 0; --i) {
+            base::destroy_at(arr + (i - 1));
+        }
     }
 
     void run_dtors_to(DtorNode *target) noexcept {
         while (dtor_head_ != target) {
             DtorNode *node = dtor_head_;
             dtor_head_ = node->prev;
-            node->dtor(node->obj);
+            node->dtor(node->obj, node->count);
         }
+    }
+
+    void rewind_impl(Block *target_block, usize target_offset, DtorNode *target_dtor, usize target_used) noexcept {
+        // Destructors must run before any arena memory is poisoned or freed.
+        run_dtors_to(target_dtor);
+
+        while (head_ != target_block) {
+            detail::debug_assert(head_ != nullptr);
+            Block *blk = head_;
+            head_ = blk->prev;
+            if (blk->is_dedicated) {
+                free_block(blk);
+            } else {
+                if (blk->offset > 0) {
+                    usize poison_end = (blk->offset + 7) & ~usize(7);
+                    if (poison_end > blk->capacity) poison_end = blk->capacity;
+                    detail::arena_poison(block_payload(blk), poison_end);
+                    blk->offset = 0;
+                }
+                blk->prev = free_blocks_;
+                free_blocks_ = blk;
+            }
+        }
+
+        if (head_ != nullptr) {
+            detail::debug_assert(target_offset <= head_->offset);
+            if (head_->offset > target_offset) {
+                // Round poison end up to ASan's 8-byte granule so partial-granule tail bytes are re-poisoned.
+                usize poison_end = (head_->offset + 7) & ~usize(7);
+                if (poison_end > head_->capacity) poison_end = head_->capacity;
+                detail::arena_poison(block_payload(head_) + target_offset, poison_end - target_offset);
+                head_->offset = target_offset;
+            }
+        } else {
+            detail::debug_assert(target_offset == 0);
+        }
+
+        bytes_used_ = target_used;
     }
 
     void free_block(Block *blk) noexcept {
@@ -478,6 +540,7 @@ private:
     usize initial_block_bytes_ = k_default_initial_block_bytes;
     usize max_block_bytes_ = k_default_max_block_bytes;
     usize next_block_bytes_ = k_default_initial_block_bytes;
+    u64 reset_gen_ = 0;
 };
 
 inline void swap(Arena &lhs, Arena &rhs) noexcept { lhs.swap(rhs); }

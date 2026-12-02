@@ -174,8 +174,69 @@ struct ThrowingCopyAndMove {
     }
 };
 
+struct BaseRef {
+    int base_val = 1;
+};
+
+struct DerivedRef : BaseRef {
+    int derived_val = 2;
+};
+
+struct IncompleteRefTarget;
+
+struct NonRelocError {
+    int code = 0;
+    int *self = &code;
+
+    explicit NonRelocError(int c) noexcept : code(c), self(&code) {}
+
+    NonRelocError(const NonRelocError &o) noexcept : code(o.code), self(&code) {}
+
+    NonRelocError(NonRelocError &&o) noexcept : code(o.code), self(&code) {}
+
+    NonRelocError &operator=(const NonRelocError &o) noexcept {
+        code = o.code;
+        self = &code;
+        return *this;
+    }
+
+    NonRelocError &operator=(NonRelocError &&o) noexcept {
+        code = o.code;
+        self = &code;
+        return *this;
+    }
+
+    ~NonRelocError() = default;
+};
+
+static_assert(!base::TriviallyRelocatable<NonRelocError>);
+
 // NullOptT must not be default-constructible.
 static_assert(!base::is_default_constructible_v<base::NullOptT>);
+
+// Optional<bool> and Expected<bool, E> block truthiness conversion at compile time.
+template <class T>
+concept CanBoolConvert = requires(const T &x) { static_cast<bool>(x); };
+
+static_assert(!CanBoolConvert<base::Optional<bool>>);
+static_assert(!CanBoolConvert<base::Optional<const bool>>);
+static_assert(!CanBoolConvert<base::Optional<bool &>>);
+static_assert(!CanBoolConvert<base::Optional<const bool &>>);
+static_assert(CanBoolConvert<base::Optional<int>>);
+static_assert(CanBoolConvert<base::Optional<int &>>);
+
+static_assert(!CanBoolConvert<base::Expected<bool, int>>);
+static_assert(!CanBoolConvert<base::Expected<const bool, int>>);
+static_assert(!CanBoolConvert<base::Expected<bool &, int>>);
+static_assert(!CanBoolConvert<base::Expected<const bool &, int>>);
+static_assert(CanBoolConvert<base::Expected<int, int>>);
+static_assert(CanBoolConvert<base::Expected<int &, int>>);
+static_assert(CanBoolConvert<base::Expected<void, int>>);
+
+// Non-void Expected<T, E> and Expected<T &, E> are not default-constructible; Expected<void, E> is.
+static_assert(!base::is_default_constructible_v<base::Expected<int, int>>);
+static_assert(!base::is_default_constructible_v<base::Expected<int &, int>>);
+static_assert(base::is_default_constructible_v<base::Expected<void, int>>);
 
 // LWG 3836: Optional<bool> and Expected<bool, E> must not convert from other Optional/Expected via operator bool.
 static_assert(!base::is_constructible_v<base::Optional<bool>, base::Optional<int>>);
@@ -190,20 +251,64 @@ static_assert(!base::is_constructible_v<base::Expected<bool, int>, base::Expecte
 static_assert(!base::is_constructible_v<base::Expected<const bool, int>, base::Expected<int, int>>);
 static_assert(base::is_constructible_v<base::Expected<bool, int>, bool>);
 
-// Expected::emplace supports nothrow-constructible types directly and throwing-constructible types
-// with nothrow move via staging (keeping strong exception safety); under exceptions, types with
-// neither nothrow ctor nor nothrow move are constrained out.
+// Optional<T &> layout, triviality, relocatability, and anti-dangling constraints.
+static_assert(sizeof(base::Optional<int &>) == sizeof(void *));
+static_assert(sizeof(base::Optional<const int &>) == sizeof(void *));
+static_assert(sizeof(base::Optional<IncompleteRefTarget &>) == sizeof(void *));
+static_assert(base::is_trivially_copyable_v<base::Optional<int &>>);
+static_assert(base::is_trivially_copyable_v<base::Optional<Counter &>>);
+static_assert(base::TriviallyRelocatable<base::Optional<int &>>);
+static_assert(base::TriviallyRelocatable<base::Optional<NonRelocError &>>);
+
+static_assert(base::is_constructible_v<base::Optional<int &>, int &>);
+static_assert(base::is_constructible_v<base::Optional<const int &>, int &>);
+static_assert(base::is_constructible_v<base::Optional<const int &>, const int &>);
+static_assert(base::is_constructible_v<base::Optional<const int &>, base::Optional<int &>>);
+static_assert(base::is_constructible_v<base::Optional<BaseRef &>, DerivedRef &>);
+static_assert(base::is_constructible_v<base::Optional<const BaseRef &>, base::Optional<DerivedRef &>>);
+
+static_assert(!base::is_constructible_v<base::Optional<int &>, const int &>);
+static_assert(!base::is_constructible_v<base::Optional<int &>, base::Optional<const int &>>);
+static_assert(!base::is_constructible_v<base::Optional<const int &>, int>);
+static_assert(!base::is_constructible_v<base::Optional<const int &>, int &&>);
+static_assert(!base::is_constructible_v<base::Optional<const int &>, const int &&>);
+static_assert(!base::is_constructible_v<base::Optional<const int &>, double &>);
+static_assert(!base::is_constructible_v<base::Optional<const BaseRef &>, DerivedRef>);
+
+// Expected<T &, E> triviality, relocatability, and anti-dangling constraints.
+static_assert(base::is_trivially_copyable_v<base::Expected<int &, int>>);
+static_assert(base::is_trivially_copyable_v<base::Expected<Counter &, int>>);
+static_assert(base::TriviallyRelocatable<base::Expected<Counter &, int>>);
+static_assert(!base::TriviallyRelocatable<base::Expected<int &, NonRelocError>>);
+
+static_assert(base::is_constructible_v<base::Expected<int &, int>, int &>);
+static_assert(base::is_constructible_v<base::Expected<const int &, int>, int &>);
+static_assert(base::is_constructible_v<base::Expected<const int &, int>, const int &>);
+static_assert(base::is_constructible_v<base::Expected<const int &, int>, base::Expected<int &, int>>);
+static_assert(base::is_constructible_v<base::Expected<BaseRef &, int>, DerivedRef &>);
+
+static_assert(!base::is_constructible_v<base::Expected<int &, int>, const int &>);
+static_assert(!base::is_constructible_v<base::Expected<const int &, int>, int>);
+static_assert(!base::is_constructible_v<base::Expected<const int &, int>, int &&>);
+static_assert(!base::is_constructible_v<base::Expected<const int &, int>, const int &&>);
+static_assert(!base::is_constructible_v<base::Expected<const int &, int>, double &>);
+static_assert(!base::is_constructible_v<base::Expected<const BaseRef &, int>, DerivedRef>);
+
+// Expected::emplace and assignment do not impose std::expected's nothrow SFINAE walls.
 template <class Exp, class... Args>
 concept CanEmplace = requires(Exp &e, Args &&...args) { e.emplace(base::forward<Args>(args)...); };
 
 static_assert(CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
 static_assert(CanEmplace<base::Expected<base::String, int>, const char *>);
 static_assert(CanEmplace<base::Expected<Counter, int>, int>);
-static_assert(!CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
+static_assert(CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
+static_assert(CanEmplace<base::Expected<Immovable, int>, int, int>);
+static_assert(CanEmplace<base::Expected<int &, int>, int &>);
+static_assert(!CanEmplace<base::Expected<const int &, int>, int>);
+static_assert(!CanEmplace<base::Expected<const int &, int>, double &>);
 
-// Expected assignment is deleted when cross-alternative staging cannot be made exception-safe without try/catch.
-static_assert(!base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
-static_assert(!base::is_move_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(base::is_move_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
 static_assert(base::is_copy_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 static_assert(base::is_move_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 
@@ -350,6 +455,102 @@ constexpr int constexpr_expected_checks() {
 }
 
 static_assert(constexpr_expected_checks() == 63);
+
+consteval int consteval_optional_ref_checks() {
+    int a = 10;
+    int b = 25;
+    base::Optional<int &> empty;
+    if (empty.has_value() || empty != base::nullopt) return -1;
+    if (empty.value_or(7) != 7) return -2;
+    if (empty.value_or_else([] { return 9; }) != 9) return -3;
+
+    base::Optional<int &> ref = a;
+    if (!ref || !ref.has_value() || ref == base::nullopt) return -4;
+    *ref = 12;
+    if (a != 12) return -5;
+
+    // emplace rebinds the reference without mutating a.
+    ref.emplace(b);
+    *ref = 30;
+    if (a != 12 || b != 30) return -6;
+
+    base::Optional<const int &> cref = ref;
+    if (!cref || *cref != 30 || cref != ref || cref != 30) return -7;
+
+    auto doubled = cref.transform([](const int &x) { return x * 2; });
+    if (!doubled || *doubled != 60) return -8;
+
+    // transform returning lvalue reference yields Optional<U &>.
+    struct PairBox {
+        int left;
+        int right;
+    };
+
+    PairBox pb{3, 4};
+    base::Optional<PairBox &> opb = pb;
+    base::Optional<int &> oleft = opb.transform(&PairBox::left);
+    if (!oleft || *oleft != 3) return -9;
+    *oleft = 8;
+    if (pb.left != 8) return -10;
+
+    auto taken = ref.take();
+    if (ref.has_value() || !taken || *taken != 30) return -11;
+    auto recovered = ref.or_else([&] { return base::Optional<int &>(a); });
+    if (!recovered || &(*recovered) != &a) return -12;
+
+    bool flag = false;
+    base::Optional<bool &> ob = flag;
+    if (!ob.has_value() || *ob != false) return -13;
+    *ob = true;
+    if (!flag) return -14;
+
+    return a + b + pb.left;
+}
+
+static_assert(consteval_optional_ref_checks() == 50);
+
+consteval int consteval_expected_ref_and_helpers_checks() {
+    int x = 10;
+    int y = 20;
+
+    base::Expected<int &, int> r_ok = x;
+    base::Expected<int &, int> r_err = base::err(404);
+    if (!r_ok.is_ok() || r_ok.is_err() || !r_ok.has_value() || !r_ok) return -1;
+    if (r_err.is_ok() || !r_err.is_err() || r_err.has_value() || r_err) return -2;
+
+    *r_ok = 15;
+    if (x != 15) return -3;
+    if (r_ok.ok() != 15 || r_ok.err().has_value()) return -4;
+    if (r_err.ok().has_value() || r_err.err() != 404) return -5;
+    if (r_err.value_or(99) != 99) return -6;
+    if (r_err.value_or_else([](int e) { return e - 400; }) != 4) return -7;
+    if (r_err.value_or_else([] { return 88; }) != 88) return -8;
+
+    r_err.emplace(y);
+    if (!r_err.is_ok() || &(*r_err) != &y) return -9;
+
+    base::Expected<const int &, int> cr = r_ok;
+    if (!cr.is_ok() || *cr != 15) return -10;
+
+    auto t_val = cr.transform([](const int &v) { return v + 5; });
+    if (!t_val.is_ok() || *t_val != 20) return -11;
+
+    base::Expected<int, int> val_exp = base::ok(7);
+    if (!val_exp.is_ok() || val_exp.is_err() || val_exp != base::ok(7)) return -12;
+    val_exp = base::err(13);
+    if (!val_exp.is_err() || val_exp != base::err(13)) return -13;
+
+    base::Expected<void, int> void_exp = base::ok();
+    if (!void_exp.is_ok() || void_exp.is_err() || void_exp != base::ok()) return -14;
+    void_exp = base::err(9);
+    if (!void_exp.is_err() || void_exp != base::err(9)) return -15;
+    void_exp = base::ok();
+    if (!void_exp.is_ok()) return -16;
+
+    return *r_ok + *r_err + *t_val;
+}
+
+static_assert(consteval_expected_ref_and_helpers_checks() == 55);
 
 TEST(OptionalTest, LifetimeCountingAndTransitions) {
     Counter::reset();
@@ -626,6 +827,158 @@ TEST(ExpectedTest, ExceptionSafeCrossAlternativeAssignmentNoDoubleDestroy) {
         EXPECT_EQ(ThrowingCopyNothrowMove::alive, 3);
     }
     EXPECT_EQ(ThrowingCopyNothrowMove::alive, 0);
+}
+
+TEST(OptionalTest, OptionalBoolAndOptionalRefRuntime) {
+    base::Optional<bool> ob_empty;
+    base::Optional<bool> ob_false = false;
+    base::Optional<bool> ob_true = true;
+    EXPECT_FALSE(ob_empty.has_value());
+    EXPECT_TRUE(ob_false.has_value());
+    EXPECT_FALSE(*ob_false);
+    EXPECT_TRUE(ob_true.has_value());
+    EXPECT_TRUE(*ob_true);
+    EXPECT_TRUE(ob_empty.value_or_else([] { return true; }));
+    EXPECT_FALSE(ob_false.value_or_else([] { return true; }));
+
+    int lazy_calls = 0;
+    base::Optional<int> engaged = 42;
+    EXPECT_EQ(engaged.value_or_else([&] {
+        ++lazy_calls;
+        return 99;
+    }),
+              42);
+    EXPECT_EQ(lazy_calls, 0);
+    base::Optional<int> empty_i;
+    EXPECT_EQ(empty_i.value_or_else([&] {
+        ++lazy_calls;
+        return 99;
+    }),
+              99);
+    EXPECT_EQ(lazy_calls, 1);
+
+    DerivedRef d{};
+    d.base_val = 11;
+    d.derived_val = 22;
+    base::Optional<DerivedRef &> od = d;
+    base::Optional<BaseRef &> obase = od;
+    base::Optional<const BaseRef &> ocbase = obase;
+    ASSERT_TRUE(ocbase.has_value());
+    EXPECT_EQ(ocbase->base_val, 11);
+    obase->base_val = 33;
+    EXPECT_EQ(d.base_val, 33);
+    EXPECT_EQ(ocbase->base_val, 33);
+
+    int x = 1;
+    int y = 2;
+    base::Optional<int &> ox = x;
+    base::Optional<int &> oy = y;
+    base::swap(ox, oy);
+    EXPECT_EQ(&(*ox), &y);
+    EXPECT_EQ(&(*oy), &x);
+
+    auto chained = ox.and_then([](int &v) -> base::Optional<int &> {
+        v += 10;
+        return v;
+    });
+    ASSERT_TRUE(chained.has_value());
+    EXPECT_EQ(y, 12);
+    EXPECT_EQ(&(*chained), &y);
+}
+
+TEST(ExpectedTest, ExpectedRefHelpersAndRelaxedEmplace) {
+    Counter::reset();
+    {
+        int x = 5;
+        int y = 9;
+        base::Expected<int &, Counter> r_ok = x;
+        base::Expected<int &, Counter> r_err = base::err(Counter(404));
+        EXPECT_TRUE(r_ok.is_ok());
+        EXPECT_FALSE(r_ok.is_err());
+        EXPECT_FALSE(r_err.is_ok());
+        EXPECT_TRUE(r_err.is_err());
+        EXPECT_EQ(Counter::alive, 1);
+
+        // Assign err -> ref destroys Counter error.
+        r_err = r_ok;
+        EXPECT_TRUE(r_err.is_ok());
+        EXPECT_EQ(&(*r_err), &x);
+        EXPECT_EQ(Counter::alive, 0);
+
+        // Assign ref -> err constructs Counter error.
+        r_err = base::err(Counter(500));
+        EXPECT_TRUE(r_err.is_err());
+        EXPECT_EQ(r_err.error().value, 500);
+        EXPECT_EQ(Counter::alive, 1);
+
+        // Swap ref and err.
+        r_ok.emplace(y);
+        base::swap(r_ok, r_err);
+        EXPECT_TRUE(r_ok.is_err());
+        EXPECT_EQ(r_ok.error().value, 500);
+        EXPECT_TRUE(r_err.is_ok());
+        EXPECT_EQ(&(*r_err), &y);
+
+        // Monadic on Expected<T &, E>.
+        auto recovered = r_ok.or_else([&](const Counter &c) -> base::Expected<int &, int> {
+            EXPECT_EQ(c.value, 500);
+            return x;
+        });
+        ASSERT_TRUE(recovered.is_ok());
+        EXPECT_EQ(&(*recovered), &x);
+
+        auto mapped_err = r_ok.transform_error([](const Counter &c) { return c.value + 1; });
+        EXPECT_TRUE(mapped_err.is_err());
+        EXPECT_EQ(mapped_err.error(), 501);
+
+        auto t_void = r_err.transform([](int &v) { v += 100; });
+        EXPECT_TRUE(t_void.is_ok());
+        EXPECT_EQ(y, 109);
+    }
+    EXPECT_EQ(Counter::alive, 0);
+
+    // Non-nothrow-move types can now emplace, copy-assign, move-assign, and swap cleanly.
+    base::Expected<ThrowingCopyAndMove, int> tcm = base::err(1);
+    EXPECT_TRUE(tcm.is_err());
+    tcm.emplace(42);
+    EXPECT_TRUE(tcm.is_ok());
+    EXPECT_EQ(tcm->value, 42);
+    base::Expected<ThrowingCopyAndMove, int> tcm2 = base::err(2);
+    tcm2 = tcm;
+    EXPECT_TRUE(tcm2.is_ok());
+    EXPECT_EQ(tcm2->value, 42);
+    base::Expected<ThrowingCopyAndMove, int> tcm3 = base::err(3);
+    tcm2 = base::move(tcm3);
+    EXPECT_TRUE(tcm2.is_err());
+    EXPECT_EQ(tcm2.error(), 3);
+    base::swap(tcm, tcm2);
+    EXPECT_TRUE(tcm.is_err());
+    EXPECT_EQ(tcm.error(), 3);
+    EXPECT_TRUE(tcm2.is_ok());
+    EXPECT_EQ(tcm2->value, 42);
+
+    // Immovable types can emplace directly in-place.
+    base::Expected<Immovable, int> imm = base::err(7);
+    imm.emplace(10, 20);
+    EXPECT_TRUE(imm.is_ok());
+    EXPECT_EQ(imm->a, 10);
+    EXPECT_EQ(imm->b, 20);
+
+    // Move-only base::ok helper.
+    MoveOnlyTracked::alive = 0;
+    {
+        auto make_res = [](bool succeed) -> base::Expected<MoveOnlyTracked, int> {
+            if (succeed) return base::ok(MoveOnlyTracked(77));
+            return base::err(99);
+        };
+        auto r1 = make_res(true);
+        ASSERT_TRUE(r1.is_ok());
+        EXPECT_EQ(r1->id, 77);
+        auto r2 = make_res(false);
+        ASSERT_TRUE(r2.is_err());
+        EXPECT_EQ(r2.error(), 99);
+    }
+    EXPECT_EQ(MoveOnlyTracked::alive, 0);
 }
 
 } // namespace

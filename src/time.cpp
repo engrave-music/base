@@ -58,12 +58,13 @@ TimePoint SteadyClock::now() noexcept {
     return TimePoint(static_cast<i64>(whole * 1'000'000'000ULL + sub_ns));
 }
 
-i64 SystemClock::now_unix_ns() noexcept {
+SystemTime SystemClock::now() noexcept {
     constexpr u64 kWinToUnixEpoch100ns = 116'444'736'000'000'000ULL;
     FILETIME ft{};
     GetSystemTimePreciseAsFileTime(&ft);
     const u64 ticks_100ns = (static_cast<u64>(ft.dwHighDateTime) << 32) | static_cast<u64>(ft.dwLowDateTime);
-    return static_cast<i64>(ticks_100ns - kWinToUnixEpoch100ns) * 100LL;
+    const i64 unix_ns = static_cast<i64>(ticks_100ns - kWinToUnixEpoch100ns) * 100LL;
+    return SystemTime::from_unix_epoch(Duration::ns(unix_ns));
 }
 
 #else
@@ -74,10 +75,10 @@ TimePoint SteadyClock::now() noexcept {
     return TimePoint(static_cast<i64>(ts.tv_sec) * 1'000'000'000LL + static_cast<i64>(ts.tv_nsec));
 }
 
-i64 SystemClock::now_unix_ns() noexcept {
+SystemTime SystemClock::now() noexcept {
     struct timespec ts{};
     clock_gettime(CLOCK_REALTIME, &ts);
-    return static_cast<i64>(ts.tv_sec) * 1'000'000'000LL + static_cast<i64>(ts.tv_nsec);
+    return SystemTime::from_unix_epoch(Duration::ns(static_cast<i64>(ts.tv_sec) * 1'000'000'000LL + static_cast<i64>(ts.tv_nsec)));
 }
 
 #endif

@@ -36,7 +36,7 @@ struct OptionalLayoutAccess;
 
 template <class T>
 class Optional {
-    static_assert(!is_reference_v<T>, "base::Optional cannot hold a reference type");
+    static_assert(!is_reference_v<T>, "base::Optional cannot hold an rvalue reference type");
     static_assert(!is_void_v<T>, "base::Optional cannot hold void");
     static_assert(!SameAs<remove_cv_t<T>, NullOptT>, "base::Optional cannot hold NullOptT");
     static_assert(!SameAs<remove_cv_t<T>, InPlaceT>, "base::Optional cannot hold InPlaceT");
@@ -172,7 +172,11 @@ public:
 
     [[nodiscard]] constexpr bool has_value() const noexcept { return engaged_; }
 
-    [[nodiscard]] constexpr explicit operator bool() const noexcept { return engaged_; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept
+        requires(!SameAs<remove_cv_t<T>, bool>)
+    {
+        return engaged_;
+    }
 
     [[nodiscard]] constexpr T *operator->() noexcept {
         detail::debug_assert(engaged_);
@@ -418,15 +422,166 @@ private:
 };
 
 template <class T>
+class Optional<T &> {
+    static_assert(!is_void_v<T>, "base::Optional cannot hold a reference to void");
+    static_assert(!SameAs<remove_cv_t<T>, NullOptT>, "base::Optional cannot hold NullOptT");
+    static_assert(!SameAs<remove_cv_t<T>, InPlaceT>, "base::Optional cannot hold InPlaceT");
+
+    template <class U>
+    friend class Optional;
+
+public:
+    using value_type = T;
+
+    constexpr Optional() noexcept = default;
+
+    constexpr Optional(NullOptT) noexcept {}
+
+    constexpr Optional(const Optional &) noexcept = default;
+    constexpr Optional(Optional &&) noexcept = default;
+    constexpr Optional &operator=(const Optional &) noexcept = default;
+    constexpr Optional &operator=(Optional &&) noexcept = default;
+    constexpr ~Optional() = default;
+
+    template <class U>
+        requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+    constexpr Optional(Optional<U &> other) noexcept : ptr_(other.ptr_) {}
+
+    template <class U>
+        requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
+    constexpr explicit Optional(InPlaceT, U &&ref [[clang::lifetimebound]]) noexcept : ptr_(base::addressof(static_cast<T &>(ref))) {}
+
+    template <class U>
+        requires(!is_lvalue_reference_v<U> || reference_converts_from_temporary_v<T &, U>)
+    Optional(InPlaceT, U &&) = delete;
+
+    template <class U>
+        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
+                 !detail::is_optional_v<remove_cvref_t<U>> && is_lvalue_reference_v<U> && is_convertible_v<U, T &> &&
+                 !reference_converts_from_temporary_v<T &, U>)
+    constexpr Optional(U &&ref [[clang::lifetimebound]]) noexcept : ptr_(base::addressof(static_cast<T &>(ref))) {}
+
+    template <class U>
+        requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
+                 !detail::is_optional_v<remove_cvref_t<U>> && (!is_lvalue_reference_v<U> || reference_converts_from_temporary_v<T &, U>) )
+    Optional(U &&) = delete;
+
+    constexpr Optional &operator=(NullOptT) noexcept {
+        ptr_ = nullptr;
+        return *this;
+    }
+
+    template <class U>
+        requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+    constexpr Optional &operator=(Optional<U &> other) noexcept {
+        ptr_ = other.ptr_;
+        return *this;
+    }
+
+    [[nodiscard]] constexpr bool has_value() const noexcept { return ptr_ != nullptr; }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept
+        requires(!SameAs<remove_cv_t<T>, bool>)
+    {
+        return ptr_ != nullptr;
+    }
+
+    [[nodiscard]] constexpr T *operator->() const noexcept {
+        detail::debug_assert(ptr_ != nullptr);
+        return ptr_;
+    }
+
+    [[nodiscard]] constexpr T &operator*() const noexcept {
+        detail::debug_assert(ptr_ != nullptr);
+        return *ptr_;
+    }
+
+    [[nodiscard]] constexpr T &value() const noexcept {
+        if (ptr_ == nullptr) __builtin_trap();
+        return *ptr_;
+    }
+
+    template <class U = remove_cv_t<T>>
+        requires(is_constructible_v<remove_cv_t<T>, T &> && is_convertible_v<U &&, remove_cv_t<T>>)
+    [[nodiscard]] constexpr remove_cv_t<T> value_or(U &&default_val) const {
+        return ptr_ != nullptr ? static_cast<remove_cv_t<T>>(*ptr_) : static_cast<remove_cv_t<T>>(base::forward<U>(default_val));
+    }
+
+    template <class F>
+        requires(is_constructible_v<remove_cv_t<T>, T &> && Invocable<F> && is_convertible_v<invoke_result_t<F>, remove_cv_t<T>>)
+    [[nodiscard]] constexpr remove_cv_t<T> value_or_else(F &&f) const {
+        return ptr_ != nullptr ? static_cast<remove_cv_t<T>>(*ptr_) : static_cast<remove_cv_t<T>>(base::invoke(base::forward<F>(f)));
+    }
+
+    [[nodiscard]] constexpr Optional take() noexcept {
+        Optional out = *this;
+        ptr_ = nullptr;
+        return out;
+    }
+
+    template <class U>
+        requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
+    constexpr T &emplace(U &&ref [[clang::lifetimebound]]) noexcept {
+        ptr_ = base::addressof(static_cast<T &>(ref));
+        return *ptr_;
+    }
+
+    template <class U>
+        requires(!is_lvalue_reference_v<U> || reference_converts_from_temporary_v<T &, U>)
+    T &emplace(U &&) = delete;
+
+    constexpr void reset() noexcept { ptr_ = nullptr; }
+
+    constexpr void swap(Optional &other) noexcept { base::swap(ptr_, other.ptr_); }
+
+    template <class F>
+    [[nodiscard]] constexpr auto and_then(F &&f) const {
+        using Result = remove_cvref_t<invoke_result_t<F, T &>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return ptr_ != nullptr ? base::invoke(base::forward<F>(f), *ptr_) : Result{};
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto transform(F &&f) const {
+        using U = remove_cv_t<invoke_result_t<F, T &>>;
+        if (ptr_ == nullptr) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), *ptr_);
+    }
+
+    template <class F>
+        requires(Invocable<F>)
+    [[nodiscard]] constexpr Optional or_else(F &&f) const {
+        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
+                      "Optional::or_else callback must return the same Optional type");
+        return ptr_ != nullptr ? *this : base::invoke(base::forward<F>(f));
+    }
+
+private:
+    template <class F, class Arg>
+    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Arg &&arg)
+        : ptr_(base::addressof(base::invoke(base::forward<F>(f), base::forward<Arg>(arg)))) {
+        static_assert(is_lvalue_reference_v<invoke_result_t<F, Arg>>, "Optional<T &>::transform cannot bind a temporary");
+    }
+
+    T *ptr_ = nullptr;
+};
+
+template <class T>
 Optional(T) -> Optional<T>;
 
 template <class T, class U>
+    requires requires(const Optional<T> &a, const Optional<U> &b) {
+        { *a == *b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator==(const Optional<T> &lhs, const Optional<U> &rhs) {
     if (lhs.has_value() != rhs.has_value()) return false;
-    return !lhs.has_value() || *lhs == *rhs;
+    return !lhs.has_value() || static_cast<bool>(*lhs == *rhs);
 }
 
 template <class T, class U>
+    requires requires(const Optional<T> &a, const Optional<U> &b) {
+        { *a == *b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator!=(const Optional<T> &lhs, const Optional<U> &rhs) {
     return !(lhs == rhs);
 }
@@ -452,25 +607,37 @@ template <class T>
 }
 
 template <class T, class U>
-    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT>)
+    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT> &&
+             requires(const Optional<T> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const Optional<T> &opt, const U &val) {
-    return opt.has_value() && *opt == val;
+    return opt.has_value() && static_cast<bool>(*opt == val);
 }
 
 template <class T, class U>
-    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT>)
+    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT> &&
+             requires(const T &a, const Optional<U> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const T &val, const Optional<U> &opt) {
-    return opt.has_value() && val == *opt;
+    return opt.has_value() && static_cast<bool>(val == *opt);
 }
 
 template <class T, class U>
-    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT>)
+    requires(!detail::is_optional_v<U> && !SameAs<U, NullOptT> &&
+             requires(const Optional<T> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const Optional<T> &opt, const U &val) {
     return !(opt == val);
 }
 
 template <class T, class U>
-    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT>)
+    requires(!detail::is_optional_v<T> && !SameAs<T, NullOptT> &&
+             requires(const T &a, const Optional<U> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const T &val, const Optional<U> &opt) {
     return !(val == opt);
 }
@@ -482,5 +649,8 @@ constexpr void swap(Optional<T> &lhs, Optional<T> &rhs) noexcept(noexcept(lhs.sw
 
 template <class T>
 struct IsTriviallyRelocatable<Optional<T>> : bool_constant<is_trivially_relocatable_v<T>> {};
+
+template <class T>
+struct IsTriviallyRelocatable<Optional<T &>> : true_type {};
 
 } // namespace base

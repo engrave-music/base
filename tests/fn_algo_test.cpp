@@ -11,11 +11,33 @@
 
 namespace {
 
-// FnRef size and triviality guarantees.
+// FnRef and niche Optional<FnRef> size and triviality guarantees.
 static_assert(sizeof(base::FnRef<void()>) == 2 * sizeof(void *));
 static_assert(sizeof(base::FnRef<int(int, int) const noexcept>) == 2 * sizeof(void *));
 static_assert(base::is_trivially_copyable_v<base::FnRef<void()>>);
 static_assert(base::is_trivially_copyable_v<base::FnRef<int(int) const noexcept>>);
+static_assert(base::TriviallyRelocatable<base::FnRef<void()>>);
+static_assert(sizeof(base::Optional<base::FnRef<void()>>) == 2 * sizeof(void *));
+static_assert(sizeof(base::Optional<base::FnRef<int(int, int) const noexcept>>) == 2 * sizeof(void *));
+static_assert(base::is_trivially_copyable_v<base::Optional<base::FnRef<void()>>>);
+static_assert(base::is_trivially_copyable_v<base::Optional<base::FnRef<int(int, int) const noexcept>>>);
+static_assert(base::TriviallyRelocatable<base::Optional<base::FnRef<void()>>>);
+
+template <class T>
+concept CanBoolConvert = requires(const T &x) { static_cast<bool>(x); };
+
+template <class T>
+concept CanEqNullptr = requires(const T &x) { x == nullptr; };
+
+// Non-null FnRef rejects default construction, nullptr, bool conversion, and null equality.
+static_assert(!base::is_default_constructible_v<base::FnRef<void()>>);
+static_assert(!base::is_constructible_v<base::FnRef<void()>, base::nullptr_t>);
+static_assert(!base::is_assignable_v<base::FnRef<int(int)> &, base::nullptr_t>);
+static_assert(!CanBoolConvert<base::FnRef<void()>>);
+static_assert(!CanEqNullptr<base::FnRef<void()>>);
+static_assert(CanBoolConvert<base::Optional<base::FnRef<void()>>>);
+static_assert(!base::is_constructible_v<base::Optional<base::FnRef<int(int)>>, base::nullptr_t>);
+static_assert(!base::is_assignable_v<base::Optional<base::FnRef<int(int)>> &, base::nullptr_t>);
 
 // Dangling reference from temporary must be rejected at compile time.
 struct ReturnsValue {
@@ -39,11 +61,11 @@ static_assert(base::is_constructible_v<base::FnRef<int(int)>, MutableOnly &>);
 static_assert(!base::is_constructible_v<base::FnRef<int(int) const>, MutableOnly &>);
 static_assert(!base::is_constructible_v<base::FnRef<int(int) noexcept>, MutableOnly &>);
 
-// Assignment from arbitrary callable is deleted to prevent accidental dangling rebind.
+// Assignment from arbitrary callable or nullptr is deleted to prevent accidental dangling rebind.
 static_assert(!base::is_assignable_v<base::FnRef<int(int)>, MutableOnly &>);
-static_assert(base::is_assignable_v<base::FnRef<int(int)>, base::nullptr_t>);
+static_assert(!base::is_assignable_v<base::FnRef<int(int)>, base::nullptr_t>);
 
-int free_add(int a, int b) noexcept { return a + b; }
+constexpr int free_add(int a, int b) noexcept { return a + b; }
 
 struct Widget {
     int scale = 3;
@@ -52,6 +74,10 @@ struct Widget {
 
     int apply_const(int x) const noexcept { return scale * x + 1; }
 };
+
+// Compile-time null nontype function/member pointers are rejected for non-null FnRef.
+static_assert(!base::is_constructible_v<base::FnRef<int(Widget &, int)>, base::NontypeT<static_cast<int (Widget::*)(int)>(nullptr)>>);
+static_assert(!base::is_constructible_v<base::FnRef<int(int, int)>, base::NontypeT<static_cast<int (*)(int, int)>(nullptr)>>);
 
 // Raw member pointers (rvalue, lvalue, and reference_wrapper) must be rejected by FnRef(F&&) (C++26 P0792R14).
 static_assert(!base::is_constructible_v<base::FnRef<int(Widget &, int)>, decltype(&Widget::apply)>);
@@ -72,9 +98,33 @@ struct CustomRefWrap {
     constexpr operator T &() const noexcept { return *ptr; }
 };
 
+consteval int consteval_optional_fn_ref_checks() {
+    base::Optional<base::FnRef<int(int, int) const noexcept>> empty;
+    if (empty.has_value() || static_cast<bool>(empty) || empty != base::nullopt) return -1;
+
+    base::Optional<base::FnRef<int(int, int) const noexcept>> opt(base::nontype<&free_add>);
+    if (!opt.has_value() || !opt || opt == base::nullopt) return -2;
+    const int sum = (*opt)(3, 4);
+    if (sum != 7) return -3;
+
+    // Qualifier-relaxing Optional<FnRef> conversion.
+    base::Optional<base::FnRef<int(int, int)>> relaxed = opt;
+    if (!relaxed || (*relaxed)(10, 20) != 30) return -4;
+
+    auto taken = opt.take();
+    if (opt.has_value() || !taken || (*taken)(1, 2) != 3) return -5;
+
+    opt.emplace(base::nontype<&free_add>);
+    if (!opt) return -6;
+    opt.reset();
+    if (opt.has_value()) return -7;
+    return sum + (*relaxed)(10, 20);
+}
+
+static_assert(consteval_optional_fn_ref_checks() == 37);
+
 TEST(FnRefTest, FreeFunctionsLambdasAndQualifierRebind) {
     base::FnRef<int(int, int) const noexcept> f_cn = free_add;
-    EXPECT_TRUE(static_cast<bool>(f_cn));
     EXPECT_EQ(f_cn(4, 5), 9);
 
     // Direct rebind to relaxed qualifiers preserves exact call semantics.
@@ -85,14 +135,9 @@ TEST(FnRefTest, FreeFunctionsLambdasAndQualifierRebind) {
     EXPECT_EQ(f_n(6, 7), 13);
     EXPECT_EQ(f_plain(10, 20), 30);
 
-    // Null function pointer produces empty FnRef.
-    int (*null_fn)(int, int) noexcept = nullptr;
-    base::FnRef<int(int, int) const noexcept> empty_fn = null_fn;
-    EXPECT_FALSE(static_cast<bool>(empty_fn));
-
-    // Reset via nullptr assignment.
-    f_plain = nullptr;
-    EXPECT_FALSE(static_cast<bool>(f_plain));
+    // Function pointer (including prvalue address-of) binds without dangling.
+    base::FnRef<int(int, int) const noexcept> f_ptr = &free_add;
+    EXPECT_EQ(f_ptr(8, 9), 17);
 
     // Stateful mutable lambda.
     int acc = 0;
@@ -114,6 +159,66 @@ TEST(FnRefTest, FreeFunctionsLambdasAndQualifierRebind) {
     base::swap(f_lam, f_lam2);
     EXPECT_EQ(f_lam(5), 105);
     EXPECT_EQ(f_lam2(5), 12);
+}
+
+TEST(FnRefTest, NicheOptionalFnRefCallbacks) {
+    auto invoke_opt = [](base::Optional<base::FnRef<int(int)>> cb, int x) -> int {
+        if (!cb) return -1;
+        return (*cb)(x);
+    };
+
+    EXPECT_EQ(invoke_opt(base::nullopt, 5), -1);
+    EXPECT_EQ(invoke_opt({}, 5), -1);
+    EXPECT_EQ(invoke_opt([](int x) { return x * 3; }, 7), 21);
+
+    int factor = 4;
+    auto scale = [&factor](int x) { return x * factor; };
+    base::Optional<base::FnRef<int(int)>> opt = scale;
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_NE(opt, base::nullopt);
+    EXPECT_EQ((*opt)(6), 24);
+    EXPECT_EQ(opt.value()(7), 28);
+    EXPECT_EQ(opt->operator()(8), 32);
+
+    // Optional<FnRef> from free function, stricter FnRef, and nontype.
+    base::Optional<base::FnRef<int(int, int) const noexcept>> opt_free = free_add;
+    ASSERT_TRUE(opt_free);
+    EXPECT_EQ((*opt_free)(2, 9), 11);
+
+    base::Optional<base::FnRef<int(int, int)>> opt_relaxed = *opt_free;
+    ASSERT_TRUE(opt_relaxed);
+    EXPECT_EQ((*opt_relaxed)(5, 6), 11);
+
+    Widget w{5};
+    base::Optional<base::FnRef<int(int)>> opt_nt(base::nontype<&Widget::apply>, w);
+    ASSERT_TRUE(opt_nt);
+    EXPECT_EQ((*opt_nt)(4), 20);
+
+    base::Optional<base::FnRef<int(int)>> opt_nt_ptr(base::nontype<&Widget::apply>, &w);
+    ASSERT_TRUE(opt_nt_ptr);
+    EXPECT_EQ((*opt_nt_ptr)(3), 15);
+
+    auto taken = opt.take();
+    EXPECT_FALSE(opt.has_value());
+    EXPECT_EQ(opt, base::nullopt);
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_EQ((*taken)(5), 20);
+
+    // value_or, value_or_else, and monadic ops.
+    auto fallback_fn = [](int x) { return x + 100; };
+    EXPECT_EQ(opt.value_or(fallback_fn)(5), 105);
+    EXPECT_EQ(opt.value_or_else([&] { return base::FnRef<int(int)>(scale); })(5), 20);
+    EXPECT_EQ(taken.transform([](base::FnRef<int(int)> f) { return f(9); }), 36);
+    EXPECT_EQ(opt.and_then([](base::FnRef<int(int)> f) { return base::Optional<int>(f(1)); }), base::nullopt);
+    auto recovered = opt.or_else([&] { return base::Optional<base::FnRef<int(int)>>(fallback_fn); });
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ((*recovered)(7), 107);
+
+    // Optional<T>::transform returning FnRef produces niche Optional<FnRef>.
+    base::Optional<int> trigger = 1;
+    auto transformed_cb = trigger.transform([&](int) { return base::FnRef<int(int)>(scale); });
+    ASSERT_TRUE(transformed_cb);
+    EXPECT_EQ((*transformed_cb)(3), 12);
 }
 
 TEST(FnRefTest, MemberPointersViaNontypeBinding) {
@@ -138,10 +243,6 @@ TEST(FnRefTest, MemberPointersViaNontypeBinding) {
 
     base::FnRef<const int &() const noexcept> f_bound_cdata(base::nontype<&Widget::scale>, w);
     EXPECT_EQ(f_bound_cdata(), 9);
-
-    // Null nontype member pointer produces empty FnRef.
-    base::FnRef<int(Widget &, int)> f_null_pm(base::nontype<static_cast<int (Widget::*)(int)>(nullptr)>);
-    EXPECT_FALSE(static_cast<bool>(f_null_pm));
 
     // Bound compile-time nontype member function pointers (ref & ptr).
     base::FnRef<int(int) const noexcept> nt_bound_ref(base::nontype<&Widget::apply_const>, w);
@@ -168,6 +269,16 @@ TEST(FnRefTest, ReferenceWrapperUnwrappingWithoutFunctionalInHeader) {
     EXPECT_EQ(f_cref(9), 27);
 }
 
+// Unsafe C++98 3-iterator equal overloads must not exist.
+template <class It>
+concept CanEqual3 = requires(It a, It b, It c) { base::equal(a, b, c); };
+
+template <class It>
+concept CanEqual3Pred = requires(It a, It b, It c) { base::equal(a, b, c, [](int x, int y) { return x == y; }); };
+
+static_assert(!CanEqual3<const int *>);
+static_assert(!CanEqual3Pred<const int *>);
+
 // Constexpr algorithm verification.
 constexpr bool constexpr_algo_checks() {
     if (base::min(5, 2) != 2 || base::max(5, 2) != 5) return false;
@@ -181,6 +292,15 @@ constexpr bool constexpr_algo_checks() {
     if (!base::contains(arr.as_span(), 11) || base::contains(arr.as_span(), 99)) return false;
     if (base::find(arr.as_span(), 7) != &arr[7]) return false;
     if (base::find_if(arr.as_span(), [](int x) { return x > 18; }) != &arr[19]) return false;
+    if (base::find_index(arr.as_span(), 0) != 0u) return false;
+    if (base::find_index(arr.as_span(), 7) != 7u) return false;
+    if (base::find_index(arr.as_span(), 99).has_value()) return false;
+    if (base::find_index_if(arr.as_span(), [](int x) { return x > 18; }) != 19u) return false;
+    if (base::find_index_if(arr.as_span(), [](int x) { return x > 100; }).has_value()) return false;
+    const auto arr_copy = arr;
+    if (!base::equal(arr.as_span(), arr_copy.as_span())) return false;
+    if (base::equal(arr.as_span(), arr_copy.as_span().first(5))) return false;
+    if (!base::equal(arr.as_span().first(4), base::Span<const int>(arr_copy.data(), 4), [](int a, int b) { return a == b; })) return false;
     base::reverse(arr.as_span());
     if (arr[0] != 19 || arr[19] != 0) return false;
     base::stable_sort(arr.as_span());
@@ -241,6 +361,18 @@ TEST(AlgoTest, QueriesBoundsCopyFillReverseLexCompare) {
     base::Array<int, 7> b{};
     base::copy(a.begin(), a.end(), b.begin());
     EXPECT_TRUE(base::equal(a.begin(), a.end(), b.begin(), b.end()));
+    EXPECT_TRUE(base::equal(a.as_span(), b.as_span()));
+    EXPECT_FALSE(base::equal(a.as_span(), b.as_span().first(6)));
+    EXPECT_TRUE(base::equal(a.as_span(), b.as_span(), [](int x, int y) { return x == y; }));
+
+    EXPECT_EQ(base::find_index(a.as_span(), 2), 1u);
+    EXPECT_EQ(base::find_index(a.as_span(), 9), 6u);
+    EXPECT_EQ(base::find_index(a.as_span(), 42), base::nullopt);
+    EXPECT_EQ(base::find_index_if(a.as_span(), [](int x) { return x > 5; }), 5u);
+    EXPECT_EQ(base::find_index_if(a.as_span(), [](int x) { return x < 0; }), base::nullopt);
+    base::Span<const int> empty_span{};
+    EXPECT_EQ(base::find_index(empty_span, 1), base::nullopt);
+    EXPECT_EQ(base::find_index_if(empty_span, [](int) { return true; }), base::nullopt);
 
     base::fill(b.begin(), b.end(), 5);
     EXPECT_TRUE(base::all_of(b.begin(), b.end(), [](int x) { return x == 5; }));

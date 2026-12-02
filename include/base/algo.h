@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
@@ -25,32 +26,34 @@ struct Less {
 };
 
 template <class T>
-[[nodiscard]] constexpr const T &min(const T &a, const T &b) {
+[[nodiscard]] constexpr const T &min(const T &a [[clang::lifetimebound]], const T &b [[clang::lifetimebound]]) {
     return (b < a) ? b : a;
 }
 
 template <class T, class Comp>
-[[nodiscard]] constexpr const T &min(const T &a, const T &b, Comp comp) {
+[[nodiscard]] constexpr const T &min(const T &a [[clang::lifetimebound]], const T &b [[clang::lifetimebound]], Comp comp) {
     return comp(b, a) ? b : a;
 }
 
 template <class T>
-[[nodiscard]] constexpr const T &max(const T &a, const T &b) {
+[[nodiscard]] constexpr const T &max(const T &a [[clang::lifetimebound]], const T &b [[clang::lifetimebound]]) {
     return (a < b) ? b : a;
 }
 
 template <class T, class Comp>
-[[nodiscard]] constexpr const T &max(const T &a, const T &b, Comp comp) {
+[[nodiscard]] constexpr const T &max(const T &a [[clang::lifetimebound]], const T &b [[clang::lifetimebound]], Comp comp) {
     return comp(a, b) ? b : a;
 }
 
 template <class T>
-[[nodiscard]] constexpr const T &clamp(const T &v, const T &lo, const T &hi) {
+[[nodiscard]] constexpr const T &clamp(const T &v [[clang::lifetimebound]], const T &lo [[clang::lifetimebound]],
+                                       const T &hi [[clang::lifetimebound]]) {
     return (v < lo) ? lo : (hi < v) ? hi : v;
 }
 
 template <class T, class Comp>
-[[nodiscard]] constexpr const T &clamp(const T &v, const T &lo, const T &hi, Comp comp) {
+[[nodiscard]] constexpr const T &clamp(const T &v [[clang::lifetimebound]], const T &lo [[clang::lifetimebound]],
+                                       const T &hi [[clang::lifetimebound]], Comp comp) {
     return comp(v, lo) ? lo : comp(hi, v) ? hi : v;
 }
 
@@ -78,6 +81,22 @@ template <class T, usize E, class U>
 template <class T, usize E, class Pred>
 [[nodiscard]] constexpr T *find_if(Span<T, E> s, Pred pred) {
     return base::find_if(s.begin(), s.end(), base::move(pred));
+}
+
+template <class T, usize E, class U>
+[[nodiscard]] constexpr Optional<usize> find_index(Span<T, E> s, const U &val) {
+    for (usize i = 0; i < s.size(); ++i) {
+        if (s[i] == val) return i;
+    }
+    return nullopt;
+}
+
+template <class T, usize E, class Pred>
+[[nodiscard]] constexpr Optional<usize> find_index_if(Span<T, E> s, Pred pred) {
+    for (usize i = 0; i < s.size(); ++i) {
+        if (pred(s[i])) return i;
+    }
+    return nullopt;
 }
 
 template <class T, usize E, class U>
@@ -161,22 +180,6 @@ template <class It, class T>
 }
 
 template <class It1, class It2, class Pred>
-[[nodiscard]] constexpr bool equal(It1 first1, It1 last1, It2 first2, Pred pred) {
-    for (; first1 != last1; ++first1, ++first2) {
-        if (!pred(*first1, *first2)) return false;
-    }
-    return true;
-}
-
-template <class It1, class It2>
-[[nodiscard]] constexpr bool equal(It1 first1, It1 last1, It2 first2) {
-    for (; first1 != last1; ++first1, ++first2) {
-        if (!(*first1 == *first2)) return false;
-    }
-    return true;
-}
-
-template <class It1, class It2, class Pred>
 [[nodiscard]] constexpr bool equal(It1 first1, It1 last1, It2 first2, It2 last2, Pred pred) {
     for (; first1 != last1 && first2 != last2; ++first1, ++first2) {
         if (!pred(*first1, *first2)) return false;
@@ -190,6 +193,24 @@ template <class It1, class It2>
         if (!(*first1 == *first2)) return false;
     }
     return first1 == last1 && first2 == last2;
+}
+
+template <class T1, usize E1, class T2, usize E2, class Pred>
+[[nodiscard]] constexpr bool equal(Span<T1, E1> a, Span<T2, E2> b, Pred pred) {
+    if (a.size() != b.size()) return false;
+    for (usize i = 0; i < a.size(); ++i) {
+        if (!pred(a[i], b[i])) return false;
+    }
+    return true;
+}
+
+template <class T1, usize E1, class T2, usize E2>
+[[nodiscard]] constexpr bool equal(Span<T1, E1> a, Span<T2, E2> b) {
+    if (a.size() != b.size()) return false;
+    for (usize i = 0; i < a.size(); ++i) {
+        if (!(a[i] == b[i])) return false;
+    }
+    return true;
 }
 
 template <class InIt, class OutIt>

@@ -186,9 +186,9 @@ void OffsetAllocator::reset() noexcept {
     insert_node_into_bin(size_, 0u);
 }
 
-OffsetAlloc OffsetAllocator::allocate(u32 size) noexcept {
+Optional<OffsetAlloc> OffsetAllocator::allocate(u32 size) noexcept {
     if (size == 0u || nodes_ == nullptr || used_bins_top_ == 0u || size > size_) {
-        return OffsetAlloc{};
+        return nullopt;
     }
 
     const u32 min_bin_index = uint_to_float_round_up(size);
@@ -207,11 +207,11 @@ OffsetAlloc OffsetAllocator::allocate(u32 size) noexcept {
 
     if (leaf_bin_index == k_unused) {
         if (min_top_bin_index + 1u >= k_num_top_bins) {
-            return OffsetAlloc{};
+            return nullopt;
         }
         const u32 top_mask = used_bins_top_ & (~0u << (min_top_bin_index + 1u));
         if (top_mask == 0u) {
-            return OffsetAlloc{};
+            return nullopt;
         }
         top_bin_index = ctz32(top_mask);
         detail::debug_assert(used_bins_[top_bin_index] != 0u);
@@ -261,19 +261,17 @@ OffsetAlloc OffsetAllocator::allocate(u32 size) noexcept {
 }
 
 void OffsetAllocator::free(OffsetAlloc alloc) noexcept {
-    if (!alloc.valid() || nodes_ == nullptr) {
-        return;
-    }
-    detail::debug_assert(alloc.metadata < max_allocs_);
-    if (alloc.metadata >= max_allocs_) {
+    detail::debug_assert(nodes_ != nullptr);
+    detail::debug_assert(alloc.metadata_ < max_allocs_);
+    if (nodes_ == nullptr || alloc.metadata_ >= max_allocs_) {
         return;
     }
 
-    const u32 node_index = alloc.metadata;
+    const u32 node_index = alloc.metadata_;
     Node &node = nodes_[node_index];
     detail::debug_assert(node.used);
-    detail::debug_assert(node.data_offset == alloc.offset);
-    if (!node.used || node.data_offset != alloc.offset) {
+    detail::debug_assert(node.data_offset == alloc.offset_);
+    if (!node.used || node.data_offset != alloc.offset_) {
         return;
     }
 
@@ -317,16 +315,15 @@ void OffsetAllocator::free(OffsetAlloc alloc) noexcept {
 }
 
 u32 OffsetAllocator::allocation_size(OffsetAlloc alloc) const noexcept {
-    if (!alloc.valid() || nodes_ == nullptr) {
+    detail::debug_assert(nodes_ != nullptr);
+    detail::debug_assert(alloc.metadata_ < max_allocs_);
+    if (nodes_ == nullptr || alloc.metadata_ >= max_allocs_) {
         return 0u;
     }
-    detail::debug_assert(alloc.metadata < max_allocs_);
-    if (alloc.metadata >= max_allocs_) {
-        return 0u;
-    }
-    const Node &node = nodes_[alloc.metadata];
+    const Node &node = nodes_[alloc.metadata_];
     detail::debug_assert(node.used);
-    if (!node.used) {
+    detail::debug_assert(node.data_offset == alloc.offset_);
+    if (!node.used || node.data_offset != alloc.offset_) {
         return 0u;
     }
     return node.data_size;

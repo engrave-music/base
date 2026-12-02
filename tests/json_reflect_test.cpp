@@ -388,6 +388,47 @@ struct ConstrainedConfig {
     bool operator==(const ConstrainedConfig &) const = default;
 };
 
+struct StrictNullDoc {
+    base::Optional<bool> flag{};
+    base::Optional<base::i32> count{};
+    base::Optional<base::i64> big{};
+    base::Optional<base::u32> ucount{};
+    base::Optional<base::u64> ubig{};
+    base::Optional<base::f32> ratio_f32{};
+    base::Optional<base::f64> ratio{};
+    base::Optional<base::String> label{};
+    base::Optional<Point> pt{};
+    base::Optional<base::Vec<base::i32>> nums{};
+    base::Optional<Fraction> frac{};
+    std::optional<std::string> std_label{};
+    std::optional<int> std_num{};
+    base::Optional<base::Vec<base::Pair<base::String, base::i32>>> kv{};
+    base::JsonNullable<base::i32> nullable_val{};
+
+    bool operator==(const StrictNullDoc &) const = default;
+};
+
+struct StrictNullParent {
+    base::Optional<StrictNullDoc> child{};
+
+    bool operator==(const StrictNullParent &) const = default;
+};
+
+struct PerFieldNullDoc {
+    base::Optional<base::i32> strict_i32{};
+    base::Optional<base::i32> loose_i32{};
+    base::Optional<base::String> strict_str{};
+    base::Optional<bool> strict_bool{};
+    base::Optional<base::Vec<base::i32>> strict_vec{};
+    base::Optional<Point> strict_pt{};
+    base::Optional<Fraction> strict_frac{};
+    std::optional<int> strict_std_opt{};
+    base::Optional<base::i32> strict_ranged{};
+    base::JsonNullable<base::String> nullable_str{};
+
+    bool operator==(const PerFieldNullDoc &) const = default;
+};
+
 } // namespace jrt
 
 namespace base {
@@ -563,8 +604,8 @@ struct JsonCodec<jrt::Fraction> {
     static constexpr auto json_kind_mask = base::JsonKindMask::String;
 
     static bool parse_str(base::StrView sv, jrt::Fraction &out, base::usize err_offset, base::JsonDecodeError &err) {
-        const base::usize slash = sv.find('/');
-        if (slash == base::StrView::npos || slash == 0 || slash + 1 >= sv.size()) {
+        const base::Optional<base::usize> slash = sv.find('/');
+        if (!slash.has_value() || *slash == 0 || *slash + 1 >= sv.size()) {
             err.code = base::JsonErrorCode::ConstraintViolated;
             err.offset = err_offset;
             err.detail.assign("fraction must be formatted as num/den");
@@ -590,7 +631,7 @@ struct JsonCodec<jrt::Fraction> {
         };
         base::i32 n = 0;
         base::i32 d = 0;
-        if (!parse_i32(sv.substr(0, slash), n) || !parse_i32(sv.substr(slash + 1), d)) {
+        if (!parse_i32(sv.substr(0, *slash), n) || !parse_i32(sv.substr(*slash + 1), d)) {
             err.code = base::JsonErrorCode::ConstraintViolated;
             err.offset = err_offset;
             err.detail.assign("invalid fraction integers");
@@ -677,6 +718,30 @@ struct JsonMeta<jrt::ConstrainedConfig> {
         }
         return true;
     }
+};
+
+template <>
+struct JsonMeta<jrt::StrictNullDoc> {
+    static constexpr auto null_policy = base::JsonNullPolicy::Reject;
+    static constexpr auto fields = base::json_fields(base::json_field(&jrt::StrictNullDoc::kv, base::json_kv_map));
+};
+
+template <>
+struct JsonMeta<jrt::StrictNullParent> {
+    static constexpr auto null_policy = base::JsonNullPolicy::Reject;
+};
+
+template <>
+struct JsonMeta<jrt::PerFieldNullDoc> {
+    static constexpr auto fields =
+        base::json_fields(base::json_field(&jrt::PerFieldNullDoc::strict_i32, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_str, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_bool, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_vec, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_pt, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_frac, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_std_opt, base::json_reject_null),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_ranged, base::json_reject_null, base::json_range(1, 10)));
 };
 
 } // namespace base
@@ -812,7 +877,7 @@ TEST(JsonReflectTest, BaseContainersRoundTripTextAndDom) {
     EXPECT_EQ(*decoded, doc);
 
     // Verify ordered KV map preserved exact insertion order.
-    EXPECT_NE(text.view().find("\"ordered_scores\":{\"z\":1,\"a\":2,\"m\":3}"), base::StrView::npos);
+    EXPECT_TRUE(text.view().find("\"ordered_scores\":{\"z\":1,\"a\":2,\"m\":3}").has_value());
 
     // DOM parity.
     const base::Json dom = base::to_json_dom(doc);
@@ -1089,7 +1154,7 @@ TEST(JsonReflectTest, StrictNumericsErrorPathsAndExactOffsets) {
     EXPECT_EQ(base::from_json_dom<base::i32>(base::Json(base::i64{2147483648LL})).error().code, base::JsonErrorCode::NumberOutOfRange);
 
     const base::StrView nested_json = "{\"items\":[{\"count\":1},{\"count\":2},{\"count\":1.5}]}";
-    const base::usize expected_offset = nested_json.find("1.5");
+    const base::usize expected_offset = *nested_json.find("1.5");
     auto bad_nested = base::from_json<jrt::OuterItems>(nested_json);
     ASSERT_FALSE(bad_nested.has_value());
     EXPECT_EQ(bad_nested.error().code, base::JsonErrorCode::ExpectedInt);
@@ -1177,7 +1242,7 @@ TEST(JsonReflectTest, TaggedVariantsDefaultsAndDuplicateTagPolicy) {
     ASSERT_FALSE(dup_tag_err.has_value());
     EXPECT_EQ(dup_tag_err.error().code, base::JsonErrorCode::DuplicateKey);
     EXPECT_EQ(dup_tag_err.error().path.view(), "kind");
-    EXPECT_EQ(dup_tag_err.error().offset, dup_tag_json.rfind("\"kind\"") + 1);
+    EXPECT_EQ(dup_tag_err.error().offset, *dup_tag_json.rfind("\"kind\"") + 1);
 
     // Duplicate tag with LastWins policy selects the last tag (plain struct alts + const_tag alts).
     auto lw_pet = base::from_json<jrt::LastWinsPet>(dup_tag_json);
@@ -1238,7 +1303,7 @@ TEST(JsonReflectTest, TaggedVariantsDefaultsAndDuplicateTagPolicy) {
 
     // Inner error inside tagged variant must report outer byte offset + full path.
     const base::StrView bad_env_wire = "{\"ops\":[{\"type\":\"special\",\"code\":\"ok\"},{\"count\":\"bad\"}]}";
-    const base::usize bad_offset = bad_env_wire.find("\"bad\"");
+    const base::usize bad_offset = *bad_env_wire.find("\"bad\"");
     auto bad_env = base::from_json<jrt::OpEnvelope>(bad_env_wire);
     ASSERT_FALSE(bad_env.has_value());
     EXPECT_EQ(bad_env.error().code, base::JsonErrorCode::ExpectedInt);
@@ -1380,7 +1445,7 @@ TEST(JsonReflectTest, KvMapOptionalNullableDuplicatesAndCodecFallbacks) {
     ASSERT_FALSE(dup_kv.has_value());
     EXPECT_EQ(dup_kv.error().code, base::JsonErrorCode::DuplicateKey);
     EXPECT_EQ(dup_kv.error().path.view(), "base_map.dup");
-    EXPECT_EQ(dup_kv.error().offset, dup_kv_json.rfind("\"dup\"") + 1);
+    EXPECT_EQ(dup_kv.error().offset, *dup_kv_json.rfind("\"dup\"") + 1);
 
     auto bad_kv = base::from_json<jrt::KvMapHolder>("{\"base_map\":{\"ok\":1,\"bad\":\"nope\"},\"std_map\":{}}");
     ASSERT_FALSE(bad_kv.has_value());
@@ -1878,6 +1943,223 @@ TEST(JsonReflectTest, DirectDispatchEdgeCasesRecursiveWideAndKvMapScale) {
         EXPECT_EQ(dec_dom->inner.a, 11);
         EXPECT_EQ(dec_dom->skipped_inner.a, 19);
         EXPECT_EQ(dec_dom->direct_mut.x, 23);
+    }
+}
+
+TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
+    // Absent fields succeed and leave all Optionals empty and JsonNullable absent.
+    {
+        auto dec = base::from_json<jrt::StrictNullDoc>("{}");
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_FALSE(dec->flag.has_value());
+        EXPECT_FALSE(dec->count.has_value());
+        EXPECT_FALSE(dec->label.has_value());
+        EXPECT_FALSE(dec->pt.has_value());
+        EXPECT_FALSE(dec->nums.has_value());
+        EXPECT_FALSE(dec->frac.has_value());
+        EXPECT_FALSE(dec->std_label.has_value());
+        EXPECT_FALSE(dec->std_num.has_value());
+        EXPECT_FALSE(dec->kv.has_value());
+        EXPECT_TRUE(dec->nullable_val.is_absent());
+
+        auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json("{}"));
+        ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
+        EXPECT_EQ(*dom_dec, *dec);
+    }
+
+    // JsonNullable still accepts explicit JSON null even under JsonNullPolicy::Reject.
+    {
+        const base::StrView wire = R"({"nullable_val":null})";
+        auto dec = base::from_json<jrt::StrictNullDoc>(wire);
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_TRUE(dec->nullable_val.is_null());
+
+        auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json(wire));
+        ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
+        EXPECT_TRUE(dom_dec->nullable_val.is_null());
+    }
+
+    // Valid non-null values decode cleanly across both text and DOM.
+    {
+        const base::StrView wire =
+            R"({"flag":true,"count":-7,"big":-9000000000,"ucount":42,"ubig":9000000000,"ratio_f32":1.5,"ratio":2.25,"label":"hi","pt":{"x":3,"y":4},"nums":[1,2],"frac":"3/4","std_label":"std","std_num":9,"kv":{"k":11},"nullable_val":5})";
+        auto dec = base::from_json<jrt::StrictNullDoc>(wire);
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str() << " at " << dec.error().path.c_str();
+        EXPECT_EQ(dec->flag, base::Optional<bool>(true));
+        EXPECT_EQ(dec->count, base::Optional<base::i32>(-7));
+        EXPECT_EQ(dec->big, base::Optional<base::i64>(-9000000000LL));
+        EXPECT_EQ(dec->ucount, base::Optional<base::u32>(42u));
+        EXPECT_EQ(dec->ubig, base::Optional<base::u64>(9000000000ULL));
+        EXPECT_EQ(dec->ratio_f32, base::Optional<base::f32>(1.5f));
+        EXPECT_EQ(dec->ratio, base::Optional<base::f64>(2.25));
+        EXPECT_EQ(dec->label, base::Optional<base::String>(base::String("hi")));
+        EXPECT_EQ(dec->pt, base::Optional<jrt::Point>(jrt::Point{3, 4}));
+        ASSERT_TRUE(dec->nums.has_value());
+        EXPECT_EQ(dec->nums->size(), 2u);
+        EXPECT_EQ(dec->frac, base::Optional<jrt::Fraction>(jrt::Fraction{3, 4}));
+        EXPECT_EQ(dec->std_label, std::optional<std::string>("std"));
+        EXPECT_EQ(dec->std_num, std::optional<int>(9));
+        ASSERT_TRUE(dec->kv.has_value());
+        ASSERT_EQ(dec->kv->size(), 1u);
+        EXPECT_EQ((*dec->kv)[0].second, 11);
+        EXPECT_EQ(dec->nullable_val, base::JsonNullable<base::i32>::of(5));
+
+        auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json(wire));
+        ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
+        EXPECT_EQ(*dom_dec, *dec);
+    }
+
+    // Explicit null on any Optional field must fail with inner Expected* code, exact path, and exact offset.
+    struct RejectCase {
+        base::StrView json;
+        base::StrView field;
+        base::JsonErrorCode expected_code;
+    };
+
+    const RejectCase cases[] = {
+        {R"({"flag": null})", "flag", base::JsonErrorCode::ExpectedBool},
+        {R"({"count": null})", "count", base::JsonErrorCode::ExpectedInt},
+        {R"({"big": null})", "big", base::JsonErrorCode::ExpectedInt},
+        {R"({"ucount": null})", "ucount", base::JsonErrorCode::ExpectedInt},
+        {R"({"ubig": null})", "ubig", base::JsonErrorCode::ExpectedInt},
+        {R"({"ratio_f32": null})", "ratio_f32", base::JsonErrorCode::ExpectedNumber},
+        {R"({"ratio": null})", "ratio", base::JsonErrorCode::ExpectedNumber},
+        {R"({"label": null})", "label", base::JsonErrorCode::ExpectedString},
+        {R"({"pt": null})", "pt", base::JsonErrorCode::ExpectedObject},
+        {R"({"nums": null})", "nums", base::JsonErrorCode::ExpectedArray},
+        {R"({"frac": null})", "frac", base::JsonErrorCode::ExpectedString},
+        {R"({"std_label": null})", "std_label", base::JsonErrorCode::ExpectedString},
+        {R"({"std_num": null})", "std_num", base::JsonErrorCode::ExpectedInt},
+        {R"({"kv": null})", "kv", base::JsonErrorCode::ExpectedObject},
+    };
+    for (const RejectCase &c : cases) {
+        const base::Optional<base::usize> null_off = c.json.find("null");
+        ASSERT_TRUE(null_off.has_value());
+
+        auto text_res = base::from_json<jrt::StrictNullDoc>(c.json);
+        ASSERT_FALSE(text_res.has_value()) << c.field.data();
+        EXPECT_EQ(text_res.error().code, c.expected_code) << c.field.data();
+        EXPECT_EQ(text_res.error().path.view(), c.field) << c.field.data();
+        EXPECT_EQ(text_res.error().offset, *null_off) << c.field.data();
+
+        auto dom_parsed = base::parse_json(c.json);
+        ASSERT_TRUE(dom_parsed.has_value());
+        auto dom_res = base::from_json_dom<jrt::StrictNullDoc>(*dom_parsed);
+        ASSERT_FALSE(dom_res.has_value()) << c.field.data();
+        EXPECT_EQ(dom_res.error().code, c.expected_code) << c.field.data();
+        EXPECT_EQ(dom_res.error().path.view(), c.field) << c.field.data();
+    }
+
+    // Nested struct paths & offsets under JsonNullPolicy::Reject.
+    {
+        const base::StrView null_child = R"({"child": null})";
+        auto t_res = base::from_json<jrt::StrictNullParent>(null_child);
+        ASSERT_FALSE(t_res.has_value());
+        EXPECT_EQ(t_res.error().code, base::JsonErrorCode::ExpectedObject);
+        EXPECT_EQ(t_res.error().path.view(), "child");
+        EXPECT_EQ(t_res.error().offset, *null_child.find("null"));
+
+        auto d_res = base::from_json_dom<jrt::StrictNullParent>(*base::parse_json(null_child));
+        ASSERT_FALSE(d_res.has_value());
+        EXPECT_EQ(d_res.error().code, base::JsonErrorCode::ExpectedObject);
+        EXPECT_EQ(d_res.error().path.view(), "child");
+
+        const base::StrView nested_bad = R"({"child": {"count": null}})";
+        auto nt_res = base::from_json<jrt::StrictNullParent>(nested_bad);
+        ASSERT_FALSE(nt_res.has_value());
+        EXPECT_EQ(nt_res.error().code, base::JsonErrorCode::ExpectedInt);
+        EXPECT_EQ(nt_res.error().path.view(), "child.count");
+        EXPECT_EQ(nt_res.error().offset, *nested_bad.find("null"));
+
+        auto nd_res = base::from_json_dom<jrt::StrictNullParent>(*base::parse_json(nested_bad));
+        ASSERT_FALSE(nd_res.has_value());
+        EXPECT_EQ(nd_res.error().code, base::JsonErrorCode::ExpectedInt);
+        EXPECT_EQ(nd_res.error().path.view(), "child.count");
+
+        const base::StrView nested_nullable_ok = R"({"child": {"nullable_val": null}})";
+        auto ok_t = base::from_json<jrt::StrictNullParent>(nested_nullable_ok);
+        ASSERT_TRUE(ok_t.has_value()) << ok_t.error().detail.c_str();
+        ASSERT_TRUE(ok_t->child.has_value());
+        EXPECT_TRUE(ok_t->child->nullable_val.is_null());
+
+        auto ok_d = base::from_json_dom<jrt::StrictNullParent>(*base::parse_json(nested_nullable_ok));
+        ASSERT_TRUE(ok_d.has_value()) << ok_d.error().detail.c_str();
+        ASSERT_TRUE(ok_d->child.has_value());
+        EXPECT_TRUE(ok_d->child->nullable_val.is_null());
+    }
+}
+
+TEST(JsonReflectTest, PerFieldRejectNullModifier) {
+    // Absent fields and null on untagged loose_i32 + nullable_str succeed.
+    {
+        const base::StrView wire = R"({"loose_i32":null,"nullable_str":null})";
+        auto dec = base::from_json<jrt::PerFieldNullDoc>(wire);
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_FALSE(dec->strict_i32.has_value());
+        EXPECT_FALSE(dec->loose_i32.has_value());
+        EXPECT_FALSE(dec->strict_str.has_value());
+        EXPECT_FALSE(dec->strict_bool.has_value());
+        EXPECT_FALSE(dec->strict_vec.has_value());
+        EXPECT_FALSE(dec->strict_pt.has_value());
+        EXPECT_FALSE(dec->strict_frac.has_value());
+        EXPECT_FALSE(dec->strict_std_opt.has_value());
+        EXPECT_FALSE(dec->strict_ranged.has_value());
+        EXPECT_TRUE(dec->nullable_str.is_null());
+
+        auto dom_dec = base::from_json_dom<jrt::PerFieldNullDoc>(*base::parse_json(wire));
+        ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
+        EXPECT_EQ(*dom_dec, *dec);
+    }
+
+    // Valid values for all fields (including constrained strict_ranged) succeed.
+    {
+        const base::StrView wire =
+            R"({"strict_i32":1,"loose_i32":2,"strict_str":"ok","strict_bool":false,"strict_vec":[7,8],"strict_pt":{"x":1,"y":2},"strict_frac":"2/3","strict_std_opt":5,"strict_ranged":9,"nullable_str":"hi"})";
+        auto dec = base::from_json<jrt::PerFieldNullDoc>(wire);
+        ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
+        EXPECT_EQ(dec->strict_i32, base::Optional<base::i32>(1));
+        EXPECT_EQ(dec->strict_bool, base::Optional<bool>(false));
+        EXPECT_EQ(dec->strict_ranged, base::Optional<base::i32>(9));
+        EXPECT_EQ(dec->nullable_str, base::JsonNullable<base::String>::of(base::String("hi")));
+
+        auto dom_dec = base::from_json_dom<jrt::PerFieldNullDoc>(*base::parse_json(wire));
+        ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
+        EXPECT_EQ(*dom_dec, *dec);
+    }
+
+    // Explicit null on every json_reject_null field fails on both text and DOM with exact code, path, and offset.
+    struct FieldRejectCase {
+        base::StrView json;
+        base::StrView field;
+        base::JsonErrorCode expected_code;
+    };
+
+    const FieldRejectCase cases[] = {
+        {R"({"loose_i32":null,"strict_i32":null})", "strict_i32", base::JsonErrorCode::ExpectedInt},
+        {R"({"strict_str": null})", "strict_str", base::JsonErrorCode::ExpectedString},
+        {R"({"strict_bool": null})", "strict_bool", base::JsonErrorCode::ExpectedBool},
+        {R"({"strict_vec": null})", "strict_vec", base::JsonErrorCode::ExpectedArray},
+        {R"({"strict_pt": null})", "strict_pt", base::JsonErrorCode::ExpectedObject},
+        {R"({"strict_frac": null})", "strict_frac", base::JsonErrorCode::ExpectedString},
+        {R"({"strict_std_opt": null})", "strict_std_opt", base::JsonErrorCode::ExpectedInt},
+        {R"({"strict_ranged": null})", "strict_ranged", base::JsonErrorCode::ExpectedInt},
+    };
+    for (const FieldRejectCase &c : cases) {
+        const base::Optional<base::usize> null_off = c.json.rfind("null");
+        ASSERT_TRUE(null_off.has_value());
+
+        auto text_res = base::from_json<jrt::PerFieldNullDoc>(c.json);
+        ASSERT_FALSE(text_res.has_value()) << c.field.data();
+        EXPECT_EQ(text_res.error().code, c.expected_code) << c.field.data();
+        EXPECT_EQ(text_res.error().path.view(), c.field) << c.field.data();
+        EXPECT_EQ(text_res.error().offset, *null_off) << c.field.data();
+
+        auto dom_parsed = base::parse_json(c.json);
+        ASSERT_TRUE(dom_parsed.has_value());
+        auto dom_res = base::from_json_dom<jrt::PerFieldNullDoc>(*dom_parsed);
+        ASSERT_FALSE(dom_res.has_value()) << c.field.data();
+        EXPECT_EQ(dom_res.error().code, c.expected_code) << c.field.data();
+        EXPECT_EQ(dom_res.error().path.view(), c.field) << c.field.data();
     }
 }
 

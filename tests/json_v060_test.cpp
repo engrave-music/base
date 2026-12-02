@@ -331,7 +331,7 @@ TEST(JsonV060BoundaryTest, ReadStringAndDomExactNonNulSweep) {
         // Pre-allocated heap destination String (bypasses is_short fast path).
         {
             base::JsonReader r(hs.view());
-            base::String out(40, 'Z');
+            base::String out = base::String::repeated('Z', 40);
             ASSERT_TRUE(r.read_string(out)) << "slen=" << slen;
             EXPECT_TRUE(r.expect_eof()) << "slen=" << slen;
             EXPECT_EQ(to_std_sv(out.view()), payload);
@@ -1394,7 +1394,7 @@ TEST(JsonV060WriterTest, MnxScoreParityWithReflectAndDom) {
                             note_obj.push_back("id", base::Json(note.id));
                             note_obj.push_back("pitch", base::Json(base::move(pitch_obj)));
                             if (note.staff) note_obj.push_back("staff", base::Json(*note.staff));
-                            if (note.tied) note_obj.push_back("tied", base::Json(*note.tied));
+                            if (note.tied.has_value()) note_obj.push_back("tied", base::Json(*note.tied));
                             if (note.markings) {
                                 base::JsonObject mk_obj;
                                 mk_obj.push_back("staccato", base::Json(note.markings->staccato));
@@ -1513,7 +1513,7 @@ TEST(JsonV060WriterTest, MnxScoreParityWithReflectAndDom) {
                                 w.key("staff");
                                 w.write_int(*note.staff);
                             }
-                            if (note.tied) {
+                            if (note.tied.has_value()) {
                                 w.key("tied");
                                 w.write_bool(*note.tied);
                             }

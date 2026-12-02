@@ -1,20 +1,26 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/traits.h"
 
 namespace base {
 
+struct OffsetAllocator;
+
 struct OffsetAlloc {
-    static constexpr u32 k_no_space = 0xffffffffu;
+    constexpr OffsetAlloc() noexcept = default;
 
-    u32 offset = k_no_space;
-    u32 metadata = k_no_space;
-
-    [[nodiscard]] constexpr bool valid() const noexcept { return metadata != k_no_space; }
-
-    [[nodiscard]] constexpr explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] constexpr u32 offset() const noexcept { return offset_; }
 
     friend constexpr bool operator==(const OffsetAlloc &, const OffsetAlloc &) noexcept = default;
+
+private:
+    friend struct OffsetAllocator;
+
+    constexpr OffsetAlloc(u32 offset, u32 metadata) noexcept : offset_(offset), metadata_(metadata) {}
+
+    u32 offset_ = 0xffffffffu;
+    u32 metadata_ = 0xffffffffu;
 };
 
 struct OffsetAllocReport {
@@ -52,7 +58,7 @@ struct OffsetAllocator {
 
     void reset() noexcept;
 
-    [[nodiscard]] OffsetAlloc allocate(u32 size) noexcept;
+    [[nodiscard]] Optional<OffsetAlloc> allocate(u32 size) noexcept;
     void free(OffsetAlloc alloc) noexcept;
 
     [[nodiscard]] u32 allocation_size(OffsetAlloc alloc) const noexcept;
@@ -71,7 +77,7 @@ private:
     static constexpr u32 k_top_bins_index_shift = 3;
     static constexpr u32 k_leaf_bins_index_mask = 0x7u;
     static constexpr u32 k_num_leaf_bins = k_num_top_bins * k_bins_per_leaf;
-    static constexpr u32 k_unused = OffsetAlloc::k_no_space;
+    static constexpr u32 k_unused = 0xffffffffu;
 
     u32 insert_node_into_bin(u32 size, u32 data_offset) noexcept;
     void remove_node_from_bin(u32 node_index) noexcept;

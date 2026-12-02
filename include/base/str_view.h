@@ -15,17 +15,15 @@ public:
     using const_iterator = const char *;
     using iterator = const char *;
 
-    static constexpr usize npos = static_cast<usize>(-1);
-
     constexpr StrView() noexcept = default;
     constexpr StrView(const StrView &) noexcept = default;
     constexpr StrView &operator=(const StrView &) noexcept = default;
 
     constexpr StrView(nullptr_t) = delete;
 
-    constexpr StrView(const char *s, usize count) noexcept : data_(s), size_(count) {}
+    constexpr StrView(const char *s [[clang::lifetimebound]], usize count) noexcept : data_(s), size_(count) {}
 
-    constexpr StrView(const char *s) noexcept : data_(s), size_(s ? cstr_len(s) : 0) {}
+    constexpr StrView(const char *s [[clang::lifetimebound]]) noexcept : data_(s), size_(s ? cstr_len(s) : 0) {}
 
     // Zero-header interop with std::string, std::string_view, Span<char>, etc.
     template <class S>
@@ -81,10 +79,22 @@ public:
         size_ -= n;
     }
 
-    [[nodiscard]] constexpr StrView substr(usize pos, usize count = npos) const noexcept {
+    [[nodiscard]] constexpr StrView substr(usize pos) const noexcept {
+        detail::debug_assert(pos <= size_);
+        if (pos >= size_) return StrView(data_ + size_, 0);
+        return StrView(data_ + pos, size_ - pos);
+    }
+
+    [[nodiscard]] constexpr StrView substr(usize pos, usize count) const noexcept {
+        detail::debug_assert(pos <= size_);
         if (pos >= size_) return StrView(data_ + size_, 0);
         const usize avail = size_ - pos;
         return StrView(data_ + pos, count < avail ? count : avail);
+    }
+
+    [[nodiscard]] constexpr StrView slice(usize begin, usize end) const noexcept {
+        detail::debug_assert(begin <= end && end <= size_);
+        return StrView(data_ + begin, end - begin);
     }
 
     [[nodiscard]] constexpr Optional<StrView> strip_prefix(StrView prefix) const noexcept {
@@ -115,7 +125,7 @@ public:
 
     [[nodiscard]] constexpr StrView trim_start(StrView chars) const noexcept {
         usize i = 0;
-        while (i < size_ && chars.find(data_[i]) != npos) ++i;
+        while (i < size_ && chars.find(data_[i]).has_value()) ++i;
         return StrView(data_ + i, size_ - i);
     }
 
@@ -127,7 +137,7 @@ public:
 
     [[nodiscard]] constexpr StrView trim_end(StrView chars) const noexcept {
         usize n = size_;
-        while (n > 0 && chars.find(data_[n - 1]) != npos) --n;
+        while (n > 0 && chars.find(data_[n - 1]).has_value()) --n;
         return StrView(data_, n);
     }
 
@@ -136,27 +146,31 @@ public:
     [[nodiscard]] constexpr StrView trim(StrView chars) const noexcept { return trim_start(chars).trim_end(chars); }
 
     [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> split_once(char delim) const noexcept {
-        const usize pos = find(delim);
-        if (pos == npos) return nullopt;
-        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + 1, size_ - pos - 1)};
+        const Optional<usize> pos = find(delim);
+        if (!pos.has_value()) return nullopt;
+        const usize i = *pos;
+        return Pair<StrView, StrView>{StrView(data_, i), StrView(data_ + i + 1, size_ - i - 1)};
     }
 
     [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> split_once(StrView delim) const noexcept {
-        const usize pos = find(delim);
-        if (pos == npos) return nullopt;
-        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + delim.size_, size_ - pos - delim.size_)};
+        const Optional<usize> pos = find(delim);
+        if (!pos.has_value()) return nullopt;
+        const usize i = *pos;
+        return Pair<StrView, StrView>{StrView(data_, i), StrView(data_ + i + delim.size_, size_ - i - delim.size_)};
     }
 
     [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> rsplit_once(char delim) const noexcept {
-        const usize pos = rfind(delim);
-        if (pos == npos) return nullopt;
-        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + 1, size_ - pos - 1)};
+        const Optional<usize> pos = rfind(delim);
+        if (!pos.has_value()) return nullopt;
+        const usize i = *pos;
+        return Pair<StrView, StrView>{StrView(data_, i), StrView(data_ + i + 1, size_ - i - 1)};
     }
 
     [[nodiscard]] constexpr Optional<Pair<StrView, StrView>> rsplit_once(StrView delim) const noexcept {
-        const usize pos = rfind(delim);
-        if (pos == npos) return nullopt;
-        return Pair<StrView, StrView>{StrView(data_, pos), StrView(data_ + pos + delim.size_, size_ - pos - delim.size_)};
+        const Optional<usize> pos = rfind(delim);
+        if (!pos.has_value()) return nullopt;
+        const usize i = *pos;
+        return Pair<StrView, StrView>{StrView(data_, i), StrView(data_ + i + delim.size_, size_ - i - delim.size_)};
     }
 
     constexpr void swap(StrView &other) noexcept {
@@ -190,21 +204,21 @@ public:
 
     [[nodiscard]] constexpr bool ends_with(char c) const noexcept { return size_ > 0 && data_[size_ - 1] == c; }
 
-    [[nodiscard]] constexpr bool contains(StrView sub) const noexcept { return find(sub) != npos; }
+    [[nodiscard]] constexpr bool contains(StrView sub) const noexcept { return find(sub).has_value(); }
 
-    [[nodiscard]] constexpr bool contains(char c) const noexcept { return find(c) != npos; }
+    [[nodiscard]] constexpr bool contains(char c) const noexcept { return find(c).has_value(); }
 
-    [[nodiscard]] constexpr usize find(char c, usize pos = 0) const noexcept {
+    [[nodiscard]] constexpr Optional<usize> find(char c, usize pos = 0) const noexcept {
         for (usize i = pos; i < size_; ++i) {
             if (data_[i] == c) return i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find(StrView needle, usize pos = 0) const noexcept {
-        if (pos > size_) return npos;
+    [[nodiscard]] constexpr Optional<usize> find(StrView needle, usize pos = 0) const noexcept {
+        if (pos > size_) return nullopt;
         if (needle.size_ == 0) return pos;
-        if (needle.size_ > size_ - pos) return npos;
+        if (needle.size_ > size_ - pos) return nullopt;
         const usize limit = size_ - needle.size_;
         const char first = needle.data_[0];
         for (usize i = pos; i <= limit; ++i) {
@@ -212,23 +226,30 @@ public:
                 return i;
             }
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize rfind(char c, usize pos = npos) const noexcept {
-        if (size_ == 0) return npos;
+    [[nodiscard]] constexpr Optional<usize> rfind(char c) const noexcept {
+        if (size_ == 0) return nullopt;
+        return rfind(c, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr Optional<usize> rfind(char c, usize pos) const noexcept {
+        if (size_ == 0) return nullopt;
         usize i = pos < size_ ? pos : size_ - 1;
         for (;;) {
             if (data_[i] == c) return i;
             if (i == 0) break;
             --i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize rfind(StrView needle, usize pos = npos) const noexcept {
+    [[nodiscard]] constexpr Optional<usize> rfind(StrView needle) const noexcept { return rfind(needle, size_); }
+
+    [[nodiscard]] constexpr Optional<usize> rfind(StrView needle, usize pos) const noexcept {
         if (needle.size_ == 0) return pos < size_ ? pos : size_;
-        if (needle.size_ > size_) return npos;
+        if (needle.size_ > size_) return nullopt;
         const usize max_start = size_ - needle.size_;
         usize i = pos < max_start ? pos : max_start;
         const char first = needle.data_[0];
@@ -239,65 +260,82 @@ public:
             if (i == 0) break;
             --i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_first_of(char c, usize pos = 0) const noexcept { return find(c, pos); }
+    [[nodiscard]] constexpr Optional<usize> find_first_of(char c, usize pos = 0) const noexcept { return find(c, pos); }
 
-    [[nodiscard]] constexpr usize find_first_of(StrView chars, usize pos = 0) const noexcept {
+    [[nodiscard]] constexpr Optional<usize> find_first_of(StrView chars, usize pos = 0) const noexcept {
         for (usize i = pos; i < size_; ++i) {
-            if (chars.find(data_[i]) != npos) return i;
+            if (chars.find(data_[i]).has_value()) return i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_last_of(char c, usize pos = npos) const noexcept { return rfind(c, pos); }
+    [[nodiscard]] constexpr Optional<usize> find_last_of(char c) const noexcept { return rfind(c); }
 
-    [[nodiscard]] constexpr usize find_last_of(StrView chars, usize pos = npos) const noexcept {
-        if (size_ == 0 || chars.size_ == 0) return npos;
+    [[nodiscard]] constexpr Optional<usize> find_last_of(char c, usize pos) const noexcept { return rfind(c, pos); }
+
+    [[nodiscard]] constexpr Optional<usize> find_last_of(StrView chars) const noexcept {
+        if (size_ == 0 || chars.size_ == 0) return nullopt;
+        return find_last_of(chars, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr Optional<usize> find_last_of(StrView chars, usize pos) const noexcept {
+        if (size_ == 0 || chars.size_ == 0) return nullopt;
         usize i = pos < size_ ? pos : size_ - 1;
         for (;;) {
-            if (chars.find(data_[i]) != npos) return i;
+            if (chars.find(data_[i]).has_value()) return i;
             if (i == 0) break;
             --i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_first_not_of(char c, usize pos = 0) const noexcept {
+    [[nodiscard]] constexpr Optional<usize> find_first_not_of(char c, usize pos = 0) const noexcept {
         for (usize i = pos; i < size_; ++i) {
             if (data_[i] != c) return i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_first_not_of(StrView chars, usize pos = 0) const noexcept {
+    [[nodiscard]] constexpr Optional<usize> find_first_not_of(StrView chars, usize pos = 0) const noexcept {
         for (usize i = pos; i < size_; ++i) {
-            if (chars.find(data_[i]) == npos) return i;
+            if (!chars.find(data_[i]).has_value()) return i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_last_not_of(char c, usize pos = npos) const noexcept {
-        if (size_ == 0) return npos;
+    [[nodiscard]] constexpr Optional<usize> find_last_not_of(char c) const noexcept {
+        if (size_ == 0) return nullopt;
+        return find_last_not_of(c, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr Optional<usize> find_last_not_of(char c, usize pos) const noexcept {
+        if (size_ == 0) return nullopt;
         usize i = pos < size_ ? pos : size_ - 1;
         for (;;) {
             if (data_[i] != c) return i;
             if (i == 0) break;
             --i;
         }
-        return npos;
+        return nullopt;
     }
 
-    [[nodiscard]] constexpr usize find_last_not_of(StrView chars, usize pos = npos) const noexcept {
-        if (size_ == 0) return npos;
+    [[nodiscard]] constexpr Optional<usize> find_last_not_of(StrView chars) const noexcept {
+        if (size_ == 0) return nullopt;
+        return find_last_not_of(chars, size_ - 1);
+    }
+
+    [[nodiscard]] constexpr Optional<usize> find_last_not_of(StrView chars, usize pos) const noexcept {
+        if (size_ == 0) return nullopt;
         usize i = pos < size_ ? pos : size_ - 1;
         for (;;) {
-            if (chars.find(data_[i]) == npos) return i;
+            if (!chars.find(data_[i]).has_value()) return i;
             if (i == 0) break;
             --i;
         }
-        return npos;
+        return nullopt;
     }
 
     [[nodiscard]] constexpr u64 hash() const noexcept {

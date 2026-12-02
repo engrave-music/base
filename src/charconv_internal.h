@@ -602,4 +602,9 @@ inline char *write_f32_to(char *p, f32 v) noexcept {
 [[nodiscard]] Expected<f64, ParseNumError> parse_f64_exact_decimal(const char *first, const char *last) noexcept;
 [[nodiscard]] Expected<f32, ParseNumError> parse_f32_exact_decimal(const char *first, const char *last) noexcept;
 
+// Exact IEEE-754 round-half-to-even Fixed/Scientific/General formatting for finite non-negative f64 magnitude (no sign prefix).
+[[nodiscard]] Optional<StrView> write_f64_formatted(Span<char> buf, f64 abs_val, FloatFormat fmt, int precision, bool uppercase,
+                                                    bool alternate_form) noexcept;
+void append_f64_formatted(StrBuf &out, f64 abs_val, FloatFormat fmt, int precision, bool uppercase, bool alternate_form);
+
 } // namespace base::detail::charconv

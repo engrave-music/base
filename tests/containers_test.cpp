@@ -157,12 +157,15 @@ static_assert(!k_constexpr_dto_exemplar.sv.is_heap());
 static_assert(k_constexpr_dto_exemplar.sv.size() == 0);
 static_assert(!k_constexpr_dto_exemplar.o.has_value());
 
-// Vec(count, val) and SmallVec(count, val) must be explicit to prevent {count, val} brace-init traps.
-template <class C>
-concept ImplicitCountValCtor = requires { [](C) {}({base::usize(3), 1}); };
+// Ambiguous (count, val) constructors are deleted in favor of Vec::filled / SmallVec::filled / String::repeated.
+static_assert(!base::is_constructible_v<base::Vec<int>, base::usize, const int &>);
+static_assert(!base::is_constructible_v<base::SmallVec<int, 4>, base::usize, const int &>);
+static_assert(!base::is_constructible_v<base::String, base::usize, char>);
 
-static_assert(!ImplicitCountValCtor<base::Vec<int>>);
-static_assert(!ImplicitCountValCtor<base::SmallVec<int, 4>>);
+template <class T>
+concept HasNpos = requires { T::npos; };
+
+static_assert(!HasNpos<base::String>);
 
 // Copy-constructible but non-copy-assignable element type (const member).
 struct ConstMemberElem {
@@ -183,14 +186,29 @@ TEST(VecTest, BasicGrowthAndOperations) {
     EXPECT_TRUE(v.empty());
     EXPECT_EQ(v.size(), 0u);
     EXPECT_EQ(v.capacity(), 0u);
-    EXPECT_EQ(v.get(0), nullptr);
+    EXPECT_FALSE(v.get(0).has_value());
 
     v.push_back(10);
     EXPECT_EQ(v.size(), 1u);
     EXPECT_EQ(v.capacity(), 8u); // sizeof(int) <= 8 initial jump to 8
     EXPECT_EQ(v[0], 10);
+    static_assert(base::SameAs<decltype(v.get(0)), base::Optional<int &>>);
+    ASSERT_TRUE(v.get(0).has_value());
     EXPECT_EQ(*v.get(0), 10);
-    EXPECT_EQ(v.get(1), nullptr);
+    *v.get(0) = 15;
+    EXPECT_EQ(v[0], 15);
+    *v.get(0) = 10;
+    const base::Vec<int> &cv = v;
+    static_assert(base::SameAs<decltype(cv.get(0)), base::Optional<const int &>>);
+    ASSERT_TRUE(cv.get(0).has_value());
+    EXPECT_EQ(*cv.get(0), 10);
+    EXPECT_FALSE(v.get(1).has_value());
+    EXPECT_EQ(v.span().size(), 1u);
+    EXPECT_EQ(cv.span().size(), 1u);
+    base::Span<int> implicit_sp = v;
+    base::Span<const int> implicit_csp = cv;
+    EXPECT_EQ(implicit_sp[0], 10);
+    EXPECT_EQ(implicit_csp[0], 10);
 
     for (int i = 1; i < 9; ++i) {
         v.push_back(10 + i);
@@ -275,6 +293,32 @@ TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
 
     auto filled = base::Vec<int>::filled(3, 7);
     EXPECT_EQ(filled, base::Vec<int>::of(7, 7, 7));
+
+    auto sv_filled_empty = base::SmallVec<int, 4>::filled(0, 9);
+    EXPECT_TRUE(sv_filled_empty.empty());
+    EXPECT_FALSE(sv_filled_empty.is_heap());
+    auto sv_filled_inline = base::SmallVec<int, 4>::filled(3, 7);
+    EXPECT_FALSE(sv_filled_inline.is_heap());
+    EXPECT_EQ(sv_filled_inline, (base::SmallVec<int, 4>::of(7, 7, 7)));
+    auto sv_filled_heap = base::SmallVec<int, 4>::filled(6, 5);
+    EXPECT_TRUE(sv_filled_heap.is_heap());
+    ASSERT_EQ(sv_filled_heap.size(), 6u);
+    EXPECT_EQ(sv_filled_heap[5], 5);
+
+    // SmallVec::get returns Optional<T&> / Optional<const T&>, plus span() & implicit Span conversion.
+    static_assert(base::SameAs<decltype(sv_filled_inline.get(0)), base::Optional<int &>>);
+    ASSERT_TRUE(sv_filled_inline.get(1).has_value());
+    *sv_filled_inline.get(1) = 42;
+    EXPECT_EQ(sv_filled_inline[1], 42);
+    EXPECT_FALSE(sv_filled_inline.get(3).has_value());
+    const auto &csv = sv_filled_inline;
+    static_assert(base::SameAs<decltype(csv.get(0)), base::Optional<const int &>>);
+    EXPECT_EQ(*csv.get(1), 42);
+    base::Span<int> sv_sp = sv_filled_inline;
+    base::Span<const int> sv_csp = csv;
+    EXPECT_EQ(sv_filled_inline.span().size(), 3u);
+    EXPECT_EQ(sv_sp[1], 42);
+    EXPECT_EQ(sv_csp[1], 42);
 
     int raw[] = {5, 6, 7};
     auto from_sp = base::Vec<int>::from_span(base::Span<const int>(raw));
@@ -561,6 +605,126 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
     EXPECT_EQ(*boxes[2], 30);
 }
 
+TEST(VecTest, RetainAndEraseIf) {
+    // Empty and no-match fast path.
+    base::Vec<int> v;
+    EXPECT_EQ(v.erase_if([](int x) { return x > 0; }), 0u);
+    v.retain([](int x) { return x > 0; });
+    EXPECT_TRUE(v.empty());
+
+    v = base::Vec<int>::of(1, 2, 3, 4, 5, 6, 7, 8);
+    EXPECT_EQ(v.erase_if([](int x) { return x > 100; }), 0u);
+    EXPECT_EQ(v.size(), 8u);
+
+    EXPECT_EQ(v.erase_if([](int x) { return (x & 1) == 0; }), 4u);
+    EXPECT_EQ(v, base::Vec<int>::of(1, 3, 5, 7));
+
+    v.retain([](int x) { return x >= 3 && x <= 5; });
+    EXPECT_EQ(v, base::Vec<int>::of(3, 5));
+
+    v.retain([](int) { return false; });
+    EXPECT_TRUE(v.empty());
+
+    // TriviallyRelocatable: zero moves/copies during erase_if and retain.
+    RelocSentinel::reset();
+    {
+        base::Vec<RelocSentinel> rv;
+        for (int i = 0; i < 10; ++i) rv.emplace_back(i);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(rv.erase_if([](const RelocSentinel &r) { return r.value % 3 == 0; }), 4u); // 0, 3, 6, 9
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::copies, 0);
+        EXPECT_EQ(RelocSentinel::dtors, 4);
+        ASSERT_EQ(rv.size(), 6u);
+        EXPECT_EQ(rv[0].value, 1);
+        EXPECT_EQ(rv[5].value, 8);
+
+        rv.retain([](const RelocSentinel &r) { return r.value > 5; }); // keeps 7, 8
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::dtors, 8);
+        ASSERT_EQ(rv.size(), 2u);
+        EXPECT_EQ(rv[0].value, 7);
+        EXPECT_EQ(rv[1].value, 8);
+    }
+    EXPECT_EQ(RelocSentinel::dtors, 10);
+
+    // Move-only Box<int> works cleanly.
+    base::Vec<base::Box<int>> boxes;
+    for (int i = 0; i < 6; ++i) boxes.push_back(base::make_box<int>(i));
+    EXPECT_EQ(boxes.erase_if([](const base::Box<int> &b) { return *b < 2 || *b == 4; }), 3u);
+    ASSERT_EQ(boxes.size(), 3u);
+    EXPECT_EQ(*boxes[0], 2);
+    EXPECT_EQ(*boxes[1], 3);
+    EXPECT_EQ(*boxes[2], 5);
+
+    // Non-trivially-relocatable SelfRef uses move-assign + destroy tail and preserves self pointers.
+    SelfRef::reset();
+    {
+        base::Vec<SelfRef> sr;
+        for (int i = 0; i < 8; ++i) sr.emplace_back(i);
+        const int moves_before = SelfRef::moves;
+        EXPECT_EQ(sr.erase_if([](const SelfRef &s) { return s.value % 2 == 1; }), 4u);
+        EXPECT_GT(SelfRef::moves, moves_before);
+        ASSERT_EQ(sr.size(), 4u);
+        for (base::usize i = 0; i < sr.size(); ++i) {
+            EXPECT_TRUE(sr[i].valid());
+            EXPECT_EQ(sr[i].value, static_cast<int>(i * 2));
+        }
+        sr.retain([](const SelfRef &s) { return s.value == 0 || s.value == 6; });
+        ASSERT_EQ(sr.size(), 2u);
+        EXPECT_TRUE(sr[0].valid());
+        EXPECT_TRUE(sr[1].valid());
+        EXPECT_EQ(sr[0].value, 0);
+        EXPECT_EQ(sr[1].value, 6);
+    }
+}
+
+TEST(SmallVecTest, RetainAndEraseIf) {
+    // Inline storage.
+    base::SmallVec<int, 4> sv = base::SmallVec<int, 4>::of(10, 20, 30, 40);
+    ASSERT_FALSE(sv.is_heap());
+    EXPECT_EQ(sv.erase_if([](int x) { return x == 20 || x == 40; }), 2u);
+    EXPECT_EQ(sv, (base::SmallVec<int, 4>::of(10, 30)));
+    sv.retain([](int x) { return x == 30; });
+    EXPECT_EQ(sv, (base::SmallVec<int, 4>::of(30)));
+
+    // Heap storage with TriviallyRelocatable (zero moves).
+    RelocSentinel::reset();
+    {
+        base::SmallVec<RelocSentinel, 2> rsv;
+        for (int i = 0; i < 8; ++i) rsv.emplace_back(i);
+        ASSERT_TRUE(rsv.is_heap());
+        EXPECT_EQ(rsv.erase_if([](const RelocSentinel &r) { return r.value % 2 == 0; }), 4u);
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::dtors, 4);
+        ASSERT_EQ(rsv.size(), 4u);
+        EXPECT_EQ(rsv[0].value, 1);
+        EXPECT_EQ(rsv[3].value, 7);
+
+        rsv.retain([](const RelocSentinel &r) { return r.value >= 5; });
+        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::dtors, 6);
+        ASSERT_EQ(rsv.size(), 2u);
+        EXPECT_EQ(rsv[0].value, 5);
+        EXPECT_EQ(rsv[1].value, 7);
+    }
+    EXPECT_EQ(RelocSentinel::dtors, 8);
+
+    // Non-trivially-relocatable SelfRef (inline and heap).
+    SelfRef::reset();
+    {
+        base::SmallVec<SelfRef, 3> sr;
+        for (int i = 0; i < 6; ++i) sr.emplace_back(i);
+        ASSERT_TRUE(sr.is_heap());
+        EXPECT_EQ(sr.erase_if([](const SelfRef &s) { return s.value < 2 || s.value == 4; }), 3u);
+        ASSERT_EQ(sr.size(), 3u);
+        EXPECT_EQ(sr[0].value, 2);
+        EXPECT_EQ(sr[1].value, 3);
+        EXPECT_EQ(sr[2].value, 5);
+        for (const auto &item : sr) EXPECT_TRUE(item.valid());
+    }
+}
+
 TEST(StringTest, SsoBoundariesAndNullTermination) {
     base::String empty;
     EXPECT_TRUE(empty.empty());
@@ -605,15 +769,17 @@ TEST(StringTest, SsoBoundariesAndNullTermination) {
         EXPECT_EQ(mv.c_str()[len], '\0');
     }
 
-    // Shrink back from heap to SSO.
-    base::String s(100, 'x');
+    // Shrink back from heap to SSO, plus String::repeated for 0, SSO, and heap counts.
+    EXPECT_EQ(base::String::repeated('x', 0), "");
+    EXPECT_EQ(base::String::repeated('x', 0).capacity(), 23u);
+    base::String s = base::String::repeated('x', 100);
     EXPECT_GE(s.capacity(), 100u);
     s.resize(23);
     s.shrink_to_fit();
     EXPECT_EQ(s.size(), 23u);
     EXPECT_EQ(s.capacity(), 23u);
     EXPECT_EQ(s.c_str()[23], '\0');
-    EXPECT_EQ(s, base::String(23, 'x'));
+    EXPECT_EQ(s, base::String::repeated('x', 23));
 }
 
 TEST(StringTest, AliasingAppendAssignAndOperators) {
@@ -675,12 +841,32 @@ TEST(StringTest, SearchSubstrHashAndResize) {
     EXPECT_TRUE(s.ends_with('g'));
     EXPECT_TRUE(s.contains("base"));
     EXPECT_TRUE(s.contains(':'));
+    static_assert(base::SameAs<decltype(s.find("base")), base::Optional<base::usize>>);
+    static_assert(base::SameAs<decltype(s.rfind(':')), base::Optional<base::usize>>);
     EXPECT_EQ(s.find("base"), 9u);
+    EXPECT_EQ(s.find("missing"), base::nullopt);
     EXPECT_EQ(s.rfind(':'), 14u);
+    EXPECT_EQ(s.rfind(':', 10), 8u);
+    EXPECT_EQ(s.rfind("::", 7), 7u);
+    EXPECT_EQ(s.rfind("::", 6), base::nullopt);
+    EXPECT_EQ(s.find_first_of(":S"), 7u);
+    EXPECT_EQ(s.find_last_of(":S"), 15u);
+    EXPECT_EQ(s.find_last_of(":S", 14), 14u);
+    EXPECT_EQ(s.find_first_not_of("engrav"), 7u);
+    EXPECT_EQ(s.find_last_not_of("gni"), 17u);
     EXPECT_EQ(s.substr(9, 4), "base");
-    EXPECT_EQ(s.substr(999), "");
+    EXPECT_EQ(s.substr(9), "base::String");
+    EXPECT_EQ(s.substr(9, 999), "base::String");
+    EXPECT_EQ(s.substr(s.size()), "");
     EXPECT_EQ(s.hash(), s.view().hash());
     EXPECT_EQ(base::String("foobar").hash(), 0x85944171f73967e8ULL);
+
+    // Implicit operator StrView and span() accessors.
+    base::StrView implicit_sv = s;
+    EXPECT_EQ(implicit_sv, "engrave::base::String");
+    EXPECT_EQ(s.span().size(), s.size());
+    const base::String &cs = s;
+    EXPECT_EQ(cs.span().size(), s.size());
 
     s.pop_back();
     EXPECT_EQ(s.back(), 'n');
@@ -694,7 +880,7 @@ TEST(StringTest, SearchSubstrHashAndResize) {
     EXPECT_EQ(s, "test");
     EXPECT_EQ(s.c_str()[4], '\0');
 
-    base::String zero(5, '\0');
+    base::String zero = base::String::repeated('\0', 5);
     EXPECT_EQ(zero.size(), 5u);
     zero[2] = 'z';
     EXPECT_EQ(zero.find('z'), 2u);
@@ -724,22 +910,22 @@ TEST(StringTest, NulInclusiveSelfAliasing) {
     EXPECT_EQ(sso2.c_str()[47], '\0');
 
     // Full heap string (size == capacity): assign and append including trailing NUL.
-    base::String heap(32, 'a');
+    base::String heap = base::String::repeated('a', 32);
     ASSERT_EQ(heap.size(), 32u);
     ASSERT_EQ(heap.capacity(), 32u);
     heap.assign(heap.data(), heap.size() + 1);
     EXPECT_EQ(heap.size(), 33u);
-    EXPECT_EQ(heap.view().substr(0, 32), base::String(32, 'a'));
+    EXPECT_EQ(heap.view().substr(0, 32), base::String::repeated('a', 32));
     EXPECT_EQ(heap[32], '\0');
     EXPECT_EQ(heap.c_str()[33], '\0');
 
-    base::String heap2(32, 'b');
+    base::String heap2 = base::String::repeated('b', 32);
     ASSERT_EQ(heap2.size(), 32u);
     ASSERT_EQ(heap2.capacity(), 32u);
     heap2.append(heap2.data(), heap2.size() + 1);
     EXPECT_EQ(heap2.size(), 65u);
-    EXPECT_EQ(heap2.view().substr(0, 32), base::String(32, 'b'));
-    EXPECT_EQ(heap2.view().substr(32, 32), base::String(32, 'b'));
+    EXPECT_EQ(heap2.view().substr(0, 32), base::String::repeated('b', 32));
+    EXPECT_EQ(heap2.view().substr(32, 32), base::String::repeated('b', 32));
     EXPECT_EQ(heap2[64], '\0');
     EXPECT_EQ(heap2.c_str()[65], '\0');
 
@@ -1182,11 +1368,11 @@ TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
     EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(8)), ThrowErr);
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
-    // 2. Fill ctor (usize, val) throwing mid-way.
+    // 2. filled(count, val) throwing mid-way.
     ThrowCopyNothrowMove::reset(2, -1);
     {
         ThrowCopyNothrowMove proto(42);
-        EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(6, proto)), ThrowErr);
+        EXPECT_THROW((base::ignore = base::Vec<ThrowCopyNothrowMove>::filled(6, proto)), ThrowErr);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
@@ -1262,11 +1448,11 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 4>(8)), ThrowErr);
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
-    // 2. Fill ctor throwing (heap).
+    // 2. filled(count, val) throwing (heap).
     ThrowCopyNothrowMove::reset(3, -1);
     {
         ThrowCopyNothrowMove proto(7);
-        EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 2>(6, proto)), ThrowErr);
+        EXPECT_THROW((base::ignore = base::SmallVec<ThrowCopyNothrowMove, 2>::filled(6, proto)), ThrowErr);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
@@ -1377,6 +1563,42 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         for (const auto &item : inline_b) EXPECT_TRUE(item.valid());
     }
     EXPECT_EQ(ThrowMove::live, 0);
+
+    // 6. Throwing predicate mid-erase_if on TriviallyRelocatable Vec & SmallVec leaves no double-dtors or leaks.
+    RelocSentinel::reset();
+    {
+        base::Vec<RelocSentinel> v;
+        for (int i = 0; i < 6; ++i) v.emplace_back(i);
+        EXPECT_THROW(base::ignore = v.erase_if([](const RelocSentinel &r) {
+            if (r.value == 4) throw ThrowErr{};
+            return r.value == 1 || r.value == 3;
+        }),
+                     ThrowErr);
+        // Elements 1 and 3 were removed before element 4 threw; 0, 2, 4, 5 remain alive and valid.
+        ASSERT_EQ(v.size(), 4u);
+        EXPECT_EQ(v[0].value, 0);
+        EXPECT_EQ(v[1].value, 2);
+        EXPECT_EQ(v[2].value, 4);
+        EXPECT_EQ(v[3].value, 5);
+    }
+    EXPECT_EQ(RelocSentinel::dtors, 6);
+
+    RelocSentinel::reset();
+    {
+        base::SmallVec<RelocSentinel, 4> sv;
+        for (int i = 0; i < 6; ++i) sv.emplace_back(i);
+        EXPECT_THROW(base::ignore = sv.erase_if([](const RelocSentinel &r) {
+            if (r.value == 4) throw ThrowErr{};
+            return r.value == 1 || r.value == 3;
+        }),
+                     ThrowErr);
+        ASSERT_EQ(sv.size(), 4u);
+        EXPECT_EQ(sv[0].value, 0);
+        EXPECT_EQ(sv[1].value, 2);
+        EXPECT_EQ(sv[2].value, 4);
+        EXPECT_EQ(sv[3].value, 5);
+    }
+    EXPECT_EQ(RelocSentinel::dtors, 6);
 }
 
 #endif // defined(__cpp_exceptions)

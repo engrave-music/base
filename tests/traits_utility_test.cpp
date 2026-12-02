@@ -1,6 +1,7 @@
 #include <functional>
 
 #include <base/traits.h>
+#include <base/types.h>
 #include <base/utility.h>
 #include <gtest/gtest.h>
 
@@ -114,6 +115,35 @@ static_assert(sizeof(base::uptr) == sizeof(void *));
 static_assert(sizeof(base::iptr) == sizeof(void *));
 static_assert(base::UnsignedIntegral<base::uptr>);
 static_assert(base::SignedIntegral<base::iptr>);
+
+// base::types namespace aliases match base:: top-level aliases and exact widths.
+static_assert(base::SameAs<base::types::i8, base::i8> && sizeof(base::types::i8) == 1 && base::SignedIntegral<base::types::i8>);
+static_assert(base::SameAs<base::types::i16, base::i16> && sizeof(base::types::i16) == 2 && base::SignedIntegral<base::types::i16>);
+static_assert(base::SameAs<base::types::i32, base::i32> && sizeof(base::types::i32) == 4 && base::SignedIntegral<base::types::i32>);
+static_assert(base::SameAs<base::types::i64, base::i64> && sizeof(base::types::i64) == 8 && base::SignedIntegral<base::types::i64>);
+static_assert(base::SameAs<base::types::u8, base::u8> && sizeof(base::types::u8) == 1 && base::UnsignedIntegral<base::types::u8>);
+static_assert(base::SameAs<base::types::u16, base::u16> && sizeof(base::types::u16) == 2 && base::UnsignedIntegral<base::types::u16>);
+static_assert(base::SameAs<base::types::u32, base::u32> && sizeof(base::types::u32) == 4 && base::UnsignedIntegral<base::types::u32>);
+static_assert(base::SameAs<base::types::u64, base::u64> && sizeof(base::types::u64) == 8 && base::UnsignedIntegral<base::types::u64>);
+static_assert(base::SameAs<base::types::isize, base::isize> && base::SameAs<base::ptrdiff_t, base::isize>);
+static_assert(base::SameAs<base::types::usize, base::usize> && base::SameAs<base::size_t, base::usize>);
+static_assert(base::SameAs<base::types::iptr, base::iptr> && base::SameAs<base::types::uptr, base::uptr>);
+static_assert(base::SameAs<base::types::f32, base::f32> && sizeof(base::types::f32) == 4 && base::FloatingPoint<base::types::f32>);
+static_assert(base::SameAs<base::types::f64, base::f64> && sizeof(base::types::f64) == 8 && base::FloatingPoint<base::types::f64>);
+
+constexpr base::types::i32 test_using_namespace_types() {
+    using namespace base::types;
+    i8 a = -1;
+    u16 b = 10;
+    i32 c = static_cast<i32>(a) + static_cast<i32>(b);
+    f32 d = 2.0f;
+    f64 e = 3.0;
+    usize u = 4;
+    isize s = -2;
+    return c + static_cast<i32>(d) + static_cast<i32>(e) + static_cast<i32>(u) + static_cast<i32>(s);
+}
+
+static_assert(test_using_namespace_types() == 16);
 
 static_assert(base::is_trivially_copyable_v<int>);
 static_assert(base::is_trivially_destructible_v<int>);

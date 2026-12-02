@@ -49,11 +49,6 @@ void thread_join(u64 handle) noexcept {
     CloseHandle(h);
 }
 
-void thread_detach(u64 handle) noexcept {
-    HANDLE h = reinterpret_cast<HANDLE>(static_cast<uptr>(handle));
-    CloseHandle(h);
-}
-
 u32 thread_hardware_concurrency() noexcept {
     DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (count == 0) {
@@ -126,8 +121,6 @@ ThreadStartResult thread_spawn(ThreadTask *task) noexcept {
 }
 
 void thread_join(u64 handle) noexcept { pthread_join(decode_pthread(handle), nullptr); }
-
-void thread_detach(u64 handle) noexcept { pthread_detach(decode_pthread(handle)); }
 
 u32 thread_hardware_concurrency() noexcept {
     const long n = sysconf(_SC_NPROCESSORS_ONLN);

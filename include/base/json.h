@@ -1120,13 +1120,14 @@ namespace detail {
 enum JsonFieldFlag : u16 {
     kFieldNone = 0,
     kFieldRequired = 1u << 0,
-    kFieldOptional = 1u << 1,    // absent or null -> empty; omitted on write unless EmitNull
+    kFieldOptional = 1u << 1,    // absent or null -> empty (unless kFieldRejectNull); omitted on write unless EmitNull
     kFieldNullable = 1u << 2,    // 3-state JsonNullable: absent / null / value
     kFieldDefaultable = 1u << 3, // absent keeps C++ initializer
     kFieldEmitNull = 1u << 4,    // write null for empty Optional
     kFieldSkip = 1u << 5,        // ignore on read & write
     kFieldConstTag = 1u << 6,    // constant literal string checked on read & emitted on write
     kFieldSimpleKey = 1u << 7,   // wire_key holds pre-quoted ",\"<name>\":" requiring no JSON escaping
+    kFieldRejectNull = 1u << 8,  // reject JSON null on Optional field (absent still decodes as empty)
 };
 
 enum class JsonFieldKind : u8 {

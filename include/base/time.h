@@ -94,6 +94,7 @@ struct Duration {
 
     friend constexpr bool operator>=(Duration a, Duration b) noexcept { return a.nanos_ >= b.nanos_; }
 
+private:
     i64 nanos_ = 0;
 };
 
@@ -135,6 +136,49 @@ struct TimePoint {
 
     friend constexpr bool operator>=(TimePoint a, TimePoint b) noexcept { return a.nanos_ >= b.nanos_; }
 
+private:
+    i64 nanos_ = 0;
+};
+
+struct SystemTime {
+    constexpr SystemTime() noexcept = default;
+
+    [[nodiscard]] static constexpr SystemTime from_unix_epoch(Duration d) noexcept { return SystemTime(d.as_ns()); }
+
+    [[nodiscard]] constexpr Duration since_unix_epoch() const noexcept { return Duration(nanos_); }
+
+    constexpr SystemTime &operator+=(Duration d) noexcept {
+        nanos_ += d.as_ns();
+        return *this;
+    }
+
+    constexpr SystemTime &operator-=(Duration d) noexcept {
+        nanos_ -= d.as_ns();
+        return *this;
+    }
+
+    friend constexpr Duration operator-(SystemTime a, SystemTime b) noexcept { return Duration(a.nanos_ - b.nanos_); }
+
+    friend constexpr SystemTime operator+(SystemTime t, Duration d) noexcept { return SystemTime(t.nanos_ + d.as_ns()); }
+
+    friend constexpr SystemTime operator+(Duration d, SystemTime t) noexcept { return SystemTime(d.as_ns() + t.nanos_); }
+
+    friend constexpr SystemTime operator-(SystemTime t, Duration d) noexcept { return SystemTime(t.nanos_ - d.as_ns()); }
+
+    friend constexpr bool operator==(SystemTime a, SystemTime b) noexcept = default;
+    friend constexpr bool operator!=(SystemTime a, SystemTime b) noexcept = default;
+
+    friend constexpr bool operator<(SystemTime a, SystemTime b) noexcept { return a.nanos_ < b.nanos_; }
+
+    friend constexpr bool operator<=(SystemTime a, SystemTime b) noexcept { return a.nanos_ <= b.nanos_; }
+
+    friend constexpr bool operator>(SystemTime a, SystemTime b) noexcept { return a.nanos_ > b.nanos_; }
+
+    friend constexpr bool operator>=(SystemTime a, SystemTime b) noexcept { return a.nanos_ >= b.nanos_; }
+
+private:
+    constexpr explicit SystemTime(i64 nanos) noexcept : nanos_(nanos) {}
+
     i64 nanos_ = 0;
 };
 
@@ -145,7 +189,7 @@ struct SteadyClock {
 inline Duration TimePoint::elapsed() const noexcept { return SteadyClock::now() - *this; }
 
 struct SystemClock {
-    [[nodiscard]] static i64 now_unix_ns() noexcept;
+    [[nodiscard]] static SystemTime now() noexcept;
 };
 
 } // namespace base

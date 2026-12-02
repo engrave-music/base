@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -19,6 +20,34 @@ struct Point2D {
     int y = 0;
 };
 
+struct MoveOnlyState {
+    int value = 0;
+
+    explicit MoveOnlyState(int v) noexcept : value(v) {}
+
+    MoveOnlyState(const MoveOnlyState &) = delete;
+    MoveOnlyState &operator=(const MoveOnlyState &) = delete;
+
+    MoveOnlyState(MoveOnlyState &&other) noexcept : value(base::exchange(other.value, -1)) {}
+
+    MoveOnlyState &operator=(MoveOnlyState &&other) noexcept {
+        value = base::exchange(other.value, -1);
+        return *this;
+    }
+};
+
+struct ImmobileState {
+    int a = 0;
+    int b = 0;
+
+    ImmobileState(int x, int y) noexcept : a(x), b(y) {}
+
+    ImmobileState(const ImmobileState &) = delete;
+    ImmobileState &operator=(const ImmobileState &) = delete;
+    ImmobileState(ImmobileState &&) = delete;
+    ImmobileState &operator=(ImmobileState &&) = delete;
+};
+
 } // namespace
 
 template <>
@@ -34,20 +63,143 @@ struct base::Formatter<Point2D> {
 
 namespace {
 
+template <class T>
+concept HasNanosField = requires(T x) { x.nanos_; };
+
+template <class T>
+concept HasGetMut = requires(T x) { x.get_mut(); };
+
+template <class T>
+concept HasUnlock = requires(T x) { x.unlock(); };
+
+template <class G>
+concept HasBareCondVarWait = requires(base::CondVar &cv, G &g) { cv.wait(g); };
+
+template <class T>
+concept HasDetach = requires(T &t) { t.detach(); };
+
 static_assert(base::is_trivially_relocatable_v<base::StrBuf>);
 static_assert(base::is_trivially_copyable_v<base::Duration>);
 static_assert(base::is_trivially_copyable_v<base::TimePoint>);
+static_assert(base::is_trivially_copyable_v<base::SystemTime>);
+static_assert(!base::SameAs<base::TimePoint, base::SystemTime>);
+static_assert(!base::is_convertible_v<base::TimePoint, base::SystemTime>);
+static_assert(!base::is_convertible_v<base::SystemTime, base::TimePoint>);
+static_assert(!HasNanosField<base::Duration>);
+static_assert(!HasNanosField<base::TimePoint>);
+static_assert(!HasNanosField<base::SystemTime>);
+
 static_assert(base::is_trivially_copyable_v<base::ThreadId>);
 static_assert(base::is_trivially_relocatable_v<base::StopToken>);
+static_assert(base::is_trivially_relocatable_v<base::StopSource>);
 static_assert(base::is_trivially_relocatable_v<base::Thread>);
-static_assert(base::is_trivially_relocatable_v<base::UniqueLock<base::Mutex>>);
+static_assert(base::is_trivially_relocatable_v<base::MutexGuard<int>>);
+static_assert(base::is_trivially_relocatable_v<base::MutexGuard<void>>);
 static_assert(!base::is_constructible_v<base::StopToken, base::detail::StopState *>);
+static_assert(!base::is_constructible_v<base::StopSource, base::detail::StopState *>);
+static_assert(!base::is_copy_constructible_v<base::Mutex<int>>);
+static_assert(!base::is_move_constructible_v<base::Mutex<int>>);
+static_assert(!base::is_copy_constructible_v<base::Mutex<void>>);
+static_assert(!base::is_move_constructible_v<base::Mutex<void>>);
+static_assert(!base::is_copy_constructible_v<base::MutexGuard<int>>);
+static_assert(base::is_move_constructible_v<base::MutexGuard<int>>);
+static_assert(!base::is_copy_constructible_v<base::MutexGuard<void>>);
+static_assert(base::is_move_constructible_v<base::MutexGuard<void>>);
+static_assert(!HasGetMut<const base::Mutex<int> &>);
+static_assert(!HasUnlock<base::Mutex<int> &>);
+static_assert(!HasUnlock<base::Mutex<void> &>);
+static_assert(!HasBareCondVarWait<base::MutexGuard<int>>);
+static_assert(!HasBareCondVarWait<base::MutexGuard<void>>);
+static_assert(!HasDetach<base::Thread>);
+
 #if defined(_WIN32)
-static_assert(sizeof(base::Mutex) == 8);
+static_assert(sizeof(base::Mutex<void>) == 8);
+static_assert(sizeof(base::Mutex<>) == 8);
 static_assert(sizeof(base::CondVar) == 8);
+#elif defined(__linux__) && defined(__x86_64__)
+static_assert(sizeof(base::Mutex<void>) == 40);
+static_assert(sizeof(base::Mutex<>) == 40);
+static_assert(sizeof(base::CondVar) == 48);
 #endif
 
-// Compile-time duration & time point arithmetic checks.
+// Compile-time format spec vs argument type validation checks (positive & negative).
+static_assert(base::detail::is_valid_format_string<>("plain {{}}"));
+static_assert(!base::detail::is_valid_format_string<>("{}"));
+static_assert(!base::detail::is_valid_format_string<int>("no placeholder"));
+static_assert(base::detail::is_valid_format_string<int>("{}"));
+static_assert(base::detail::is_valid_format_string<int>("{:+08d}"));
+static_assert(base::detail::is_valid_format_string<int>("{:#06x}"));
+static_assert(base::detail::is_valid_format_string<base::u64>("{:#X}"));
+static_assert(base::detail::is_valid_format_string<int>("{:#b}"));
+static_assert(base::detail::is_valid_format_string<int>("{:#B}"));
+static_assert(base::detail::is_valid_format_string<int>("{:#o}"));
+static_assert(base::detail::is_valid_format_string<int>("{:c}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:+c}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:#c}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:04c}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:.2f}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:.2}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:s}"));
+static_assert(!base::detail::is_valid_format_string<int>("{:p}"));
+
+static_assert(base::detail::is_valid_format_string<double>("{}"));
+static_assert(base::detail::is_valid_format_string<double>("{:+#010.3f}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.2F}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.2e}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.2E}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.4g}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.4G}"));
+static_assert(base::detail::is_valid_format_string<double>("{:.4}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:d}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:x}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:b}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:o}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:s}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:p}"));
+static_assert(!base::detail::is_valid_format_string<double>("{:c}"));
+
+static_assert(base::detail::is_valid_format_string<const char *>("{}"));
+static_assert(base::detail::is_valid_format_string<const char *>("{:*^8.4s}"));
+static_assert(base::detail::is_valid_format_string<base::StrView>("{:.4}"));
+static_assert(base::detail::is_valid_format_string<base::String>("{:>10s}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:+s}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:#s}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:08s}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:d}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:x}"));
+static_assert(!base::detail::is_valid_format_string<const char *>("{:p}"));
+
+static_assert(base::detail::is_valid_format_string<bool>("{}"));
+static_assert(base::detail::is_valid_format_string<bool>("{:>6s}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:d}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:x}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:+}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:#}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:04}"));
+static_assert(!base::detail::is_valid_format_string<bool>("{:.2}"));
+
+static_assert(base::detail::is_valid_format_string<char>("{}"));
+static_assert(base::detail::is_valid_format_string<char>("{:>4c}"));
+static_assert(!base::detail::is_valid_format_string<char>("{:d}"));
+static_assert(!base::detail::is_valid_format_string<char>("{:x}"));
+static_assert(!base::detail::is_valid_format_string<char>("{:+c}"));
+static_assert(!base::detail::is_valid_format_string<char>("{:04c}"));
+static_assert(!base::detail::is_valid_format_string<char>("{:.1c}"));
+
+static_assert(base::detail::is_valid_format_string<const void *>("{}"));
+static_assert(base::detail::is_valid_format_string<const void *>("{:>12p}"));
+static_assert(base::detail::is_valid_format_string<base::nullptr_t>("{:p}"));
+static_assert(!base::detail::is_valid_format_string<const void *>("{:x}"));
+static_assert(!base::detail::is_valid_format_string<const void *>("{:+p}"));
+static_assert(!base::detail::is_valid_format_string<const void *>("{:#p}"));
+static_assert(!base::detail::is_valid_format_string<const void *>("{:08p}"));
+static_assert(!base::detail::is_valid_format_string<const void *>("{:.2p}"));
+
+static_assert(base::detail::is_valid_format_string<Point2D>("{}"));
+static_assert(base::detail::is_valid_format_string<Point2D>("{:#}"));
+static_assert(base::detail::is_valid_format_string<Point2D>("{:#08.2f}"));
+
+// Compile-time duration, TimePoint, and SystemTime arithmetic checks.
 constexpr bool constexpr_time_checks() {
     constexpr auto d1 = base::Duration::ms(250);
     constexpr auto d2 = base::Duration::us(500'000);
@@ -70,6 +222,17 @@ constexpr bool constexpr_time_checks() {
     if ((t1 - t0) != base::Duration::ms(500)) return false;
     if ((t1 - base::Duration::ms(500)) != t0) return false;
     if (!(t0 < t1) || !(t1 > t0)) return false;
+
+    constexpr base::SystemTime s0 = base::SystemTime::from_unix_epoch(base::Duration::s(1'700'000'000LL));
+    constexpr base::SystemTime s1 = s0 + base::Duration::ms(250);
+    if (s0.since_unix_epoch() != base::Duration::s(1'700'000'000LL)) return false;
+    if ((s1 - s0) != base::Duration::ms(250)) return false;
+    if ((s1 - base::Duration::ms(250)) != s0) return false;
+    if (!(s0 < s1) || !(s1 > s0)) return false;
+    base::SystemTime s2 = s0;
+    s2 += base::Duration::ms(500);
+    s2 -= base::Duration::ms(250);
+    if (s2 != s1) return false;
     return true;
 }
 
@@ -78,8 +241,9 @@ static_assert(constexpr_time_checks());
 TEST(FmtTest, BasicTypesAndEscapes) {
     EXPECT_EQ(base::format("plain literal"), "plain literal");
     EXPECT_EQ(base::format("{{braces}} = {}", 42), "{braces} = 42");
-    EXPECT_EQ(base::format("bool: {} / {}", true, false), "bool: true / false");
-    EXPECT_EQ(base::format("char: {}", 'A'), "char: A");
+    EXPECT_EQ(base::format("bool: {} / {:s}", true, false), "bool: true / false");
+    EXPECT_EQ(base::format("char: {} / {:c}", 'A', 'Z'), "char: A / Z");
+    EXPECT_EQ(base::format("int-char: {:c}", 65), "int-char: A");
     EXPECT_EQ(base::format("cstr: {}", "hello"), "cstr: hello");
 
     const char *cptr = "world";
@@ -95,9 +259,9 @@ TEST(FmtTest, BasicTypesAndEscapes) {
     EXPECT_EQ(base::format("{} + {}", std_s, std_sv), "std-string + std-sv");
 
     // Pointer and nullptr.
-    EXPECT_EQ(base::format("{}", nullptr), "0x0");
+    EXPECT_EQ(base::format("{} {:p}", nullptr, nullptr), "0x0 0x0");
     const int x = 0;
-    base::String ptr_str = base::format("{}", static_cast<const void *>(&x));
+    base::String ptr_str = base::format("{:p}", static_cast<const void *>(&x));
     EXPECT_TRUE(ptr_str.starts_with("0x"));
     EXPECT_NE(ptr_str, "0x0");
 }
@@ -134,8 +298,12 @@ TEST(FmtTest, FloatingPointAndSpecialValues) {
     EXPECT_EQ(base::format("{:.2e}", 1234.5), "1.23e+03");
     EXPECT_EQ(base::format("{:.2E}", 1234.5), "1.23E+03");
     EXPECT_EQ(base::format("{:.4g}", 12.3456), "12.35");
+    EXPECT_EQ(base::format("{:.4G}", 123456.0), "1.235E+05");
+    EXPECT_EQ(base::format("{:.3}", 12.3456), "12.3");
+    EXPECT_EQ(base::format("{:+09.2f}", 3.5), "+00003.50");
+    EXPECT_EQ(base::format("{:09.2f}", -3.5), "-00003.50");
     EXPECT_EQ(base::format("{}", 0.5), "0.5");
-    EXPECT_EQ(base::format("{:d}", 3.14159), "3.14159");
+    EXPECT_EQ(base::format("{:#}", 2.0), "2.");
 
     const double pos_inf = std::numeric_limits<double>::infinity();
     const double neg_inf = -pos_inf;
@@ -155,6 +323,7 @@ TEST(FmtTest, AlignmentPrecisionStrBufAndCustomFormatter) {
     EXPECT_EQ(base::format("{:^6}", "hi"), "  hi  ");
     EXPECT_EQ(base::format("{:*^7}", "hi"), "**hi***");
     EXPECT_EQ(base::format("{:.4s}", "abcdef"), "abcd");
+    EXPECT_EQ(base::format("{:.4}", "abcdef"), "abcd");
 
     Point2D pt{3, -7};
     EXPECT_EQ(base::format("{}", pt), "(3, -7)");
@@ -177,6 +346,44 @@ TEST(FmtTest, AlignmentPrecisionStrBufAndCustomFormatter) {
     EXPECT_EQ(out, "start: x=0f");
 }
 
+TEST(FmtTest, BoundedSpanFormatTo) {
+    // Empty output into null/empty Span succeeds without dereferencing nullptr.
+    const auto empty_ok = base::format_to(base::Span<char>(), "");
+    ASSERT_TRUE(empty_ok.has_value());
+    EXPECT_EQ(*empty_ok, "");
+
+    // Non-empty output into empty Span fails cleanly.
+    EXPECT_FALSE(base::format_to(base::Span<char>(), "x").has_value());
+
+    // Exact-size heap buffer & 1-byte-too-small buffer under ASan.
+    const base::StrView expected = "n=42 hex=0a f=3.14 pt=Point(1, 2)";
+    Point2D pt{1, 2};
+    {
+        auto exact = std::make_unique<char[]>(expected.size());
+        const auto res =
+            base::format_to(base::Span<char>(exact.get(), expected.size()), "n={} hex={:02x} f={:.2f} pt={:#}", 42, 0x0a, 3.14159, pt);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(*res, expected);
+    }
+    {
+        auto small = std::make_unique<char[]>(expected.size() - 1);
+        const auto res =
+            base::format_to(base::Span<char>(small.get(), expected.size() - 1), "n={} hex={:02x} f={:.2f} pt={:#}", 42, 0x0a, 3.14159, pt);
+        EXPECT_FALSE(res.has_value());
+    }
+
+    // Large precision float overflow fails cleanly without writing out of bounds.
+    char tiny[16];
+    EXPECT_FALSE(base::format_to(base::Span<char>(tiny), "{:.100f}", 1.5).has_value());
+
+    // Self-aliasing Span<char> where a StrView argument points inside destination buf.
+    char alias_buf[32] = "hello";
+    const base::StrView aliased_arg(alias_buf, 5);
+    const auto aliased_res = base::format_to(base::Span<char>(alias_buf, sizeof(alias_buf)), "[{}:{}]", aliased_arg, aliased_arg);
+    ASSERT_TRUE(aliased_res.has_value());
+    EXPECT_EQ(*aliased_res, "[hello:hello]");
+}
+
 TEST(FmtTest, SelfAliasingFormatTo) {
     // Small SSO String self-aliasing (stays SSO then crosses into heap).
     base::String sso("hello");
@@ -192,12 +399,12 @@ TEST(FmtTest, SelfAliasingFormatTo) {
     EXPECT_EQ(sso23, "0123456789012345678901201234567890123456789012");
 
     // Full heap String filled to exact capacity (next append must reallocate).
-    base::String heap(64, 'a');
+    base::String heap = base::String::repeated('a', 64);
     heap.shrink_to_fit();
     ASSERT_EQ(heap.size(), heap.capacity());
     base::format_to(heap, "{}", heap);
     EXPECT_EQ(heap.size(), 128u);
-    EXPECT_EQ(heap, base::String(128, 'a'));
+    EXPECT_EQ(heap, base::String::repeated('a', 128));
 
     heap.shrink_to_fit();
     ASSERT_EQ(heap.size(), heap.capacity());
@@ -228,70 +435,97 @@ TEST(TimeTest, SteadyAndSystemClocks) {
     EXPECT_GE((t1 - t0).as_ms(), 5);
     EXPECT_GE(t0.elapsed().as_ms(), 5);
 
-    // Unix epoch timestamp should be after 2020-01-01 (1577836800s).
-    const base::i64 unix_ns = base::SystemClock::now_unix_ns();
-    EXPECT_GT(unix_ns, 1'577'836'800LL * 1'000'000'000LL);
+    // Unix epoch SystemTime should be after 2020-01-01 (1577836800s).
+    const base::SystemTime wall0 = base::SystemClock::now();
+    EXPECT_GT(wall0.since_unix_epoch().as_ns(), 1'577'836'800LL * 1'000'000'000LL);
+    const base::SystemTime wall_plus = wall0 + base::Duration::s(5);
+    EXPECT_EQ(wall_plus - wall0, base::Duration::s(5));
 }
 
-TEST(SyncTest, MutexLockGuardAndUniqueLock) {
-    base::Mutex m;
-    {
-        base::LockGuard guard(m);
-        EXPECT_FALSE(m.try_lock());
-    }
-    EXPECT_TRUE(m.try_lock());
-    m.unlock();
+TEST(SyncTest, DataOwningMutexAndVoidMutex) {
+    struct Counter {
+        int count = 0;
+        int tag = 0;
+    };
 
+    base::Mutex<Counter> m(10, 20);
     {
-        base::UniqueLock<base::Mutex> defer(m, base::defer_lock);
-        EXPECT_FALSE(defer.owns_lock());
-        EXPECT_FALSE(static_cast<bool>(defer));
-        defer.lock();
-        EXPECT_TRUE(defer.owns_lock());
-        EXPECT_EQ(defer.mutex(), &m);
+        auto guard = m.lock();
+        EXPECT_EQ(guard->count, 10);
+        EXPECT_EQ(guard->tag, 20);
+        EXPECT_FALSE(m.try_lock().has_value());
 
-        base::UniqueLock<base::Mutex> moved(base::move(defer));
-        EXPECT_FALSE(defer.owns_lock());
-        EXPECT_EQ(defer.mutex(), nullptr);
-        EXPECT_TRUE(moved.owns_lock());
+        // Deep-const access through const guard reference.
+        const auto &const_guard = guard;
+        static_assert(base::SameAs<decltype(*const_guard), const Counter &>);
+        static_assert(base::SameAs<decltype(const_guard.get()), const Counter *>);
+        EXPECT_EQ((*const_guard).count, 10);
+
+        guard->count = 42;
+        auto moved = base::move(guard);
+        EXPECT_EQ(moved->count, 42);
         moved.unlock();
-        EXPECT_FALSE(moved.owns_lock());
-        EXPECT_TRUE(moved.try_lock());
 
-        base::swap(defer, moved);
-        EXPECT_TRUE(defer.owns_lock());
-        EXPECT_FALSE(moved.owns_lock());
-        base::swap(defer, moved);
+        auto relocked = m.try_lock();
+        ASSERT_TRUE(relocked.has_value());
+        EXPECT_EQ((*relocked)->count, 42);
     }
 
-    // AdoptLock and TryToLock.
-    m.lock();
+    // Exclusive non-const get_mut() without locking.
+    m.get_mut().tag = 99;
+    EXPECT_EQ(m.get_mut().tag, 99);
+
+    // Move-only payload + into_inner().
+    base::Mutex<MoveOnlyState> move_mtx(77);
     {
-        base::UniqueLock<base::Mutex> adopted(m, base::adopt_lock);
-        EXPECT_TRUE(adopted.owns_lock());
+        auto g = move_mtx.lock();
+        EXPECT_EQ(g->value, 77);
+        g->value = 88;
     }
+    MoveOnlyState extracted = base::move(move_mtx).into_inner();
+    EXPECT_EQ(extracted.value, 88);
+
+    // Immobile payload constructed in-place.
+    base::Mutex<ImmobileState> immobile(3, 4);
     {
-        base::UniqueLock<base::Mutex> tried(m, base::try_to_lock);
-        EXPECT_TRUE(tried.owns_lock());
+        auto g = immobile.lock();
+        EXPECT_EQ(g->a, 3);
+        EXPECT_EQ(g->b, 4);
     }
+
+    // Mutex<void> / Mutex<> for protecting external state.
+    base::Mutex<> raw_m;
+    {
+        auto g = raw_m.lock();
+        EXPECT_FALSE(raw_m.try_lock().has_value());
+        auto g2 = base::move(g);
+        g2.unlock();
+        auto tried = raw_m.try_lock();
+        ASSERT_TRUE(tried.has_value());
+    }
+    EXPECT_TRUE(raw_m.try_lock().has_value());
 }
 
 TEST(SyncTest, CondVarWaitWaitForWaitUntil) {
-    base::Mutex m;
-    base::CondVar cv;
-    bool ready = false;
+    struct ReadyState {
+        bool ready = false;
+        int value = 0;
+    };
 
-    // Timeout case with predicate returning false.
+    base::Mutex<ReadyState> m;
+    base::CondVar cv;
+
+    // Timeout case with value-taking predicate returning false.
     {
-        base::UniqueLock lock(m);
-        const bool ok = cv.wait_for(lock, base::Duration::ms(15), [&] { return ready; });
+        auto guard = m.lock();
+        const bool ok = cv.wait_for(guard, base::Duration::ms(15), [](const ReadyState &s) { return s.ready; });
         EXPECT_FALSE(ok);
     }
 
-    // wait_until timeout case.
+    // wait_until timeout case with 0-arg predicate.
     {
-        base::UniqueLock lock(m);
-        const bool ok = cv.wait_until(lock, base::SteadyClock::now() + base::Duration::ms(15), [&] { return ready; });
+        auto guard = m.lock();
+        const bool ok = cv.wait_until(guard, base::SteadyClock::now() + base::Duration::ms(15), [&] { return guard->ready; });
         EXPECT_FALSE(ok);
     }
 
@@ -299,18 +533,191 @@ TEST(SyncTest, CondVarWaitWaitForWaitUntil) {
     base::Thread producer([&] {
         base::this_thread::sleep_for(base::Duration::ms(10));
         {
-            base::LockGuard g(m);
-            ready = true;
+            auto g = m.lock();
+            g->value = 123;
+            g->ready = true;
         }
         cv.notify_one();
     });
 
     {
-        base::UniqueLock lock(m);
-        const bool ok = cv.wait_for(lock, base::Duration::s(2), [&] { return ready; });
+        auto guard = m.lock();
+        const bool ok = cv.wait_for(guard, base::Duration::s(2), [](const ReadyState &s) { return s.ready; });
         EXPECT_TRUE(ok);
+        EXPECT_EQ(guard->value, 123);
     }
     producer.join();
+
+    // Mutex<void> with CondVar.
+    base::Mutex<void> vm;
+    base::CondVar vcv;
+    bool vready = false;
+    base::Thread vprod([&] {
+        {
+            auto g = vm.lock();
+            vready = true;
+        }
+        vcv.notify_one();
+    });
+    {
+        auto g = vm.lock();
+        vcv.wait(g, [&] { return vready; });
+    }
+    vprod.join();
+}
+
+TEST(SyncTest, StopSourceAndCondVarStopWait) {
+    // StopSource::none() has no shared state.
+    base::StopSource empty_src = base::StopSource::none();
+    EXPECT_FALSE(empty_src.stop_possible());
+    EXPECT_FALSE(empty_src.stop_requested());
+    EXPECT_FALSE(empty_src.request_stop());
+    EXPECT_FALSE(empty_src.get_token().stop_possible());
+
+    // Live StopSource refcounting and single true transition.
+    base::StopSource src;
+    EXPECT_TRUE(src.stop_possible());
+    EXPECT_FALSE(src.stop_requested());
+    base::StopSource src_copy = src;
+    EXPECT_EQ(src, src_copy);
+    base::StopToken tok = src.get_token();
+    EXPECT_TRUE(tok.stop_possible());
+    EXPECT_FALSE(tok.stop_requested());
+    EXPECT_TRUE(src.request_stop());
+    EXPECT_FALSE(src.request_stop());
+    EXPECT_FALSE(src_copy.request_stop());
+    EXPECT_TRUE(src_copy.stop_requested());
+    EXPECT_TRUE(tok.stop_requested());
+
+    // Already-stopped token returns immediately from wait / wait_for / wait_until.
+    {
+        base::Mutex<bool> m(false);
+        base::CondVar cv;
+        auto g = m.lock();
+        EXPECT_FALSE(cv.wait(g, tok, [](const bool &ready) { return ready; }));
+        EXPECT_FALSE(cv.wait_for(g, tok, base::Duration::s(5), [](const bool &ready) { return ready; }));
+        *g = true;
+        EXPECT_TRUE(cv.wait(g, tok, [](const bool &ready) { return ready; }));
+    }
+
+    // Parked worker woken immediately by StopSource::request_stop() (without setting pred!).
+    {
+        struct State {
+            bool parked = false;
+            bool work_ready = false;
+        };
+
+        base::Mutex<State> m;
+        base::CondVar cv;
+        base::StopSource stop_src;
+        std::atomic<bool> wait_returned_false{false};
+
+        base::Thread worker([&] {
+            auto g = m.lock();
+            g->parked = true;
+            cv.notify_one();
+            const bool res = cv.wait_for(g, stop_src.get_token(), base::Duration::s(10), [](const State &s) { return s.work_ready; });
+            wait_returned_false.store(!res, std::memory_order_release);
+        });
+
+        {
+            auto g = m.lock();
+            cv.wait(g, [](const State &s) { return s.parked; });
+        }
+        const base::TimePoint before_stop = base::SteadyClock::now();
+        EXPECT_TRUE(stop_src.request_stop());
+        worker.join();
+        EXPECT_TRUE(wait_returned_false.load(std::memory_order_acquire));
+        EXPECT_LT(before_stop.elapsed().as_ms(), 2000);
+    }
+
+    // Parked Thread([](StopToken)) woken automatically by ~Thread().
+    {
+        struct State {
+            bool parked = false;
+            bool never_ready = false;
+        };
+
+        base::Mutex<State> m;
+        base::CondVar cv;
+        std::atomic<bool> exited_via_stop{false};
+
+        {
+            base::Thread worker([&](base::StopToken st) {
+                auto g = m.lock();
+                g->parked = true;
+                cv.notify_one();
+                const bool ok = cv.wait(g, st, [](const State &s) { return s.never_ready; });
+                exited_via_stop.store(!ok && st.stop_requested(), std::memory_order_release);
+            });
+            auto g = m.lock();
+            cv.wait(g, [](const State &s) { return s.parked; });
+            // Scope exit invokes request_stop() -> wakes CondVar::wait -> joins!
+        }
+        EXPECT_TRUE(exited_via_stop.load(std::memory_order_acquire));
+    }
+}
+
+TEST(SyncTest, CondVarStopWaitMultiThreadStress) {
+    // Stress-tests concurrent register_waiter / unregister_waiter / request_stop / notify_all
+    // (including the in-flight notifying handoff) cleanly under TSan.
+    constexpr int kRounds = 120;
+    constexpr int kWorkers = 4;
+
+    for (int round = 0; round < kRounds; ++round) {
+        struct State {
+            int entered = 0;
+            bool pred = false;
+        };
+
+        base::Mutex<State> m;
+        base::CondVar cv;
+        base::StopSource stop_src;
+        std::atomic<int> finished{0};
+
+        base::Vec<base::Thread> workers;
+        workers.reserve(kWorkers);
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&, w] {
+                const base::StopToken st = stop_src.get_token();
+                auto g = m.lock();
+                ++g->entered;
+                const bool ok = ((w & 1) == 0) ? cv.wait(g, st, [](const State &s) { return s.pred; }) :
+                                                 cv.wait_for(g, st, base::Duration::ms(50), [](const State &s) { return s.pred; });
+                if (ok) {
+                    EXPECT_TRUE(g->pred);
+                }
+                finished.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        // Race request_stop() against worker registration and occasional pred flips.
+        if (round % 4 == 0) {
+            // Immediate stop racing with worker startup & registration.
+            (void) stop_src.request_stop();
+        } else if (round % 4 == 1) {
+            // Yield briefly, then flip pred and request_stop concurrently.
+            base::this_thread::yield();
+            {
+                auto g = m.lock();
+                g->pred = true;
+            }
+            cv.notify_all();
+            (void) stop_src.request_stop();
+        } else {
+            // Wait until at least half the workers are in/past lock, then stop.
+            for (int spin = 0; spin < 200; ++spin) {
+                auto g = m.lock();
+                if (g->entered >= kWorkers / 2) break;
+                g.unlock();
+                base::this_thread::yield();
+            }
+            (void) stop_src.request_stop();
+        }
+
+        workers.clear();
+        EXPECT_EQ(finished.load(std::memory_order_relaxed), kWorkers);
+    }
 }
 
 TEST(SyncTest, OnceFlagConcurrentSingleRun) {
@@ -341,7 +748,7 @@ TEST(SyncTest, OnceFlagConcurrentSingleRun) {
     EXPECT_EQ(observed_value.load(), kThreads);
 }
 
-TEST(ThreadTest, AutoJoinStopTokenDetachAndIds) {
+TEST(ThreadTest, AutoJoinStopTokenAndIds) {
     EXPECT_GE(base::Thread::hardware_concurrency(), 1u);
 
     // Default-constructed thread is non-joinable.
@@ -372,15 +779,20 @@ TEST(ThreadTest, AutoJoinStopTokenDetachAndIds) {
     EXPECT_TRUE(saw_stop.load(std::memory_order_acquire));
 
     // ThreadId observed from parent matches this_thread::id() inside child.
-    base::Mutex id_mtx;
+    struct IdState {
+        base::ThreadId child_self_id{};
+        bool recorded = false;
+    };
+
+    base::Mutex<IdState> id_mtx;
     base::CondVar id_cv;
-    base::ThreadId child_self_id{};
-    bool id_recorded = false;
 
     base::Thread id_thread([&] {
-        base::LockGuard g(id_mtx);
-        child_self_id = base::this_thread::id();
-        id_recorded = true;
+        {
+            auto g = id_mtx.lock();
+            g->child_self_id = base::this_thread::id();
+            g->recorded = true;
+        }
         id_cv.notify_one();
     });
     const base::ThreadId parent_seen_id = id_thread.id();
@@ -388,31 +800,12 @@ TEST(ThreadTest, AutoJoinStopTokenDetachAndIds) {
     EXPECT_NE(parent_seen_id, base::this_thread::id());
 
     {
-        base::UniqueLock lock(id_mtx);
-        id_cv.wait(lock, [&] { return id_recorded; });
+        auto g = id_mtx.lock();
+        id_cv.wait(g, [](const IdState &s) { return s.recorded; });
+        EXPECT_EQ(parent_seen_id, g->child_self_id);
     }
-    EXPECT_EQ(parent_seen_id, child_self_id);
     id_thread.join();
     EXPECT_FALSE(id_thread.joinable());
-
-    // Detach test with synchronized completion so we don't leak stack refs.
-    base::Mutex det_mtx;
-    base::CondVar det_cv;
-    bool det_done = false;
-    {
-        base::Thread detached([&] {
-            base::LockGuard g(det_mtx);
-            det_done = true;
-            det_cv.notify_one();
-        });
-        EXPECT_TRUE(detached.joinable());
-        detached.detach();
-        EXPECT_FALSE(detached.joinable());
-    }
-    {
-        base::UniqueLock lock(det_mtx);
-        det_cv.wait(lock, [&] { return det_done; });
-    }
 }
 
 TEST(ThreadTest, TrySpawnAndNativeHandle) {

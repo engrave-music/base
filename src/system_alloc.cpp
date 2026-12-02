@@ -1,5 +1,5 @@
-#include <cstdlib>
-#include <cstring>
+#include <stdlib.h>
+#include <string.h>
 
 #include "base/alloc.h"
 
@@ -19,7 +19,7 @@ void *alloc_bytes(usize bytes, usize align) noexcept {
     if (bytes == 0) return nullptr;
     if (!is_power_of_two(align)) return nullptr;
     if (align <= default_align) {
-        return std::malloc(bytes);
+        return ::malloc(bytes);
     }
 #if defined(_WIN32)
     return _aligned_malloc(bytes, align);
@@ -41,13 +41,13 @@ void *realloc_bytes(void *ptr, usize old_bytes, usize new_bytes, usize align) no
         return alloc_bytes(new_bytes, align);
     }
     if (align <= default_align) {
-        return std::realloc(ptr, new_bytes);
+        return ::realloc(ptr, new_bytes);
     }
     void *next = alloc_bytes(new_bytes, align);
     if (next == nullptr) return nullptr;
     const usize copy_bytes = old_bytes < new_bytes ? old_bytes : new_bytes;
     if (copy_bytes > 0) {
-        std::memcpy(next, ptr, copy_bytes);
+        ::memcpy(next, ptr, copy_bytes);
     }
     free_bytes(ptr, old_bytes, align);
     return next;
@@ -56,13 +56,13 @@ void *realloc_bytes(void *ptr, usize old_bytes, usize new_bytes, usize align) no
 void free_bytes(void *ptr, usize, usize align) noexcept {
     if (ptr == nullptr) return;
     if (align <= default_align) {
-        std::free(ptr);
+        ::free(ptr);
         return;
     }
 #if defined(_WIN32)
     _aligned_free(ptr);
 #else
-    std::free(ptr);
+    ::free(ptr);
 #endif
 }
 
