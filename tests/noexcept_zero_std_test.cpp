@@ -73,6 +73,13 @@ static_assert(loia::SameAs<loia::types::f64, loia::f64>);
 static_assert(loia::TriviallyRelocatable<loia::Box<int>>);
 static_assert(loia::TriviallyRelocatable<loia::Optional<loia::Box<int>>>);
 static_assert(sizeof(loia::Optional<loia::Box<int>>) == sizeof(void *));
+static_assert(loia::TriviallyRelocatable<loia::Arc<int>>);
+static_assert(loia::TriviallyRelocatable<loia::Weak<int>>);
+static_assert(loia::TriviallyRelocatable<loia::Optional<loia::Arc<int>>>);
+static_assert(sizeof(loia::Optional<loia::Arc<int>>) == sizeof(loia::Arc<int>));
+static_assert(loia::TriviallyRelocatable<loia::Variant<int, loia::String>>);
+static_assert(loia::TriviallyRelocatable<loia::Tuple<int, loia::String>>);
+static_assert(loia::TriviallyRelocatable<loia::Ring<int>>);
 static_assert(loia::TriviallyRelocatable<loia::Optional<int &>>);
 static_assert(sizeof(loia::Optional<int &>) == sizeof(void *));
 static_assert(loia::TriviallyRelocatable<loia::Optional<loia::FnRef<int(int) noexcept>>>);
@@ -459,6 +466,53 @@ int main() {
     csb.push_back(',');
     loia::append_chars(csb, 0.25);
     if (csb.view() != "-7,f,2.5,0.25") return 49;
+
+    // v0.8.0 M1: Atomic, Arc/Weak, Variant, Tuple, Ring, Rng, Limits, Math under -fno-exceptions and zero std headers.
+    {
+        loia::Atomic<loia::u32> atm{10};
+        if (atm.fetch_add(5, loia::MemoryOrder::Relaxed) != 10 || atm.load() != 15) return 100;
+        loia::u32 expected = 15;
+        if (!atm.compare_exchange_strong(expected, 42) || atm.load() != 42) return 101;
+
+        auto arc = loia::make_arc<int>(99);
+        loia::Weak<int> weak = arc.downgrade();
+        auto up = weak.upgrade();
+        if (!up || **up != 99 || arc.use_count() != 2) return 102;
+        loia::Optional<loia::Arc<int>> oarc = loia::try_make_arc<int>(77);
+        if (!oarc || **oarc != 77) return 103;
+
+        loia::Variant<loia::Monostate, int, loia::String> var(loia::String("hi"));
+        if (!loia::holds_alternative<loia::String>(var)) return 104;
+        const int vres = loia::visit(
+            loia::Overloaded{[](loia::Monostate) noexcept { return 0; }, [](int v) noexcept { return v; },
+                             [](const loia::String &s) noexcept { return static_cast<int>(s.size()); }},
+            var);
+        if (vres != 2) return 105;
+
+        auto tup = loia::make_tuple(3, loia::String("ab"));
+        if (loia::get<0>(tup) != 3 || loia::get<1>(tup).view() != "ab") return 106;
+        const int ares = loia::apply([](int a, const loia::String &b) noexcept { return a + static_cast<int>(b.size()); }, tup);
+        if (ares != 5) return 107;
+
+        loia::Ring<int> ring;
+        ring.push_back(1);
+        ring.push_front(0);
+        ring.push_back(2);
+        if (ring.size() != 3 || ring.front() != 0 || ring.back() != 2) return 108;
+        if (ring.try_pop_front() != 0 || ring.front() != 1) return 109;
+
+        loia::Xoshiro256 rng(12345);
+        if (rng.uniform_u64(10) >= 10) return 110;
+        const auto os_rng = loia::Xoshiro256::from_os();
+        if (!os_rng.has_value()) return 111;
+
+        if (loia::Limits<loia::i32>::max() != 2147483647 || !loia::is_inf(loia::infinity<loia::f64>()) ||
+            !loia::is_nan(loia::quiet_nan<loia::f64>()))
+            return 112;
+        if (loia::abs(-7) != 7 || !loia::approx_eq(loia::sqrt(9.0), 3.0, 1e-12) ||
+            !loia::approx_eq(loia::floor(2.9), 2.0, 1e-12))
+            return 113;
+    }
 
     return 0;
 }
