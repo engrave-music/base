@@ -1,11 +1,11 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/time.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/time.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 struct CondVar;
 struct Thread;
@@ -42,7 +42,7 @@ public:
     void unlock() noexcept;
 
 private:
-    friend struct base::CondVar;
+    friend struct loia::CondVar;
 #if defined(_WIN32)
     alignas(8) unsigned char storage_[8]{};
 #elif defined(__linux__) && defined(__x86_64__)
@@ -58,7 +58,7 @@ struct StopWaiter {
     StopWaiter *prev = nullptr;
     StopWaiter *next = nullptr;
     RawMutex *inner_mu = nullptr;
-    base::CondVar *cv = nullptr;
+    loia::CondVar *cv = nullptr;
     bool linked = false;
     bool notifying = false;
 };
@@ -95,10 +95,10 @@ struct StopToken {
         if (state_) detail::stop_state_retain(state_);
     }
 
-    StopToken(StopToken &&other) noexcept : state_(base::exchange(other.state_, nullptr)) {}
+    StopToken(StopToken &&other) noexcept : state_(loia::exchange(other.state_, nullptr)) {}
 
     StopToken &operator=(const StopToken &other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (other.state_) detail::stop_state_retain(other.state_);
             if (state_) detail::stop_state_release(state_);
             state_ = other.state_;
@@ -107,9 +107,9 @@ struct StopToken {
     }
 
     StopToken &operator=(StopToken &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (state_) detail::stop_state_release(state_);
-            state_ = base::exchange(other.state_, nullptr);
+            state_ = loia::exchange(other.state_, nullptr);
         }
         return *this;
     }
@@ -122,7 +122,7 @@ struct StopToken {
 
     [[nodiscard]] bool stop_possible() const noexcept { return state_ != nullptr; }
 
-    void swap(StopToken &other) noexcept { base::swap(state_, other.state_); }
+    void swap(StopToken &other) noexcept { loia::swap(state_, other.state_); }
 
     friend bool operator==(const StopToken &a, const StopToken &b) noexcept = default;
     friend bool operator!=(const StopToken &a, const StopToken &b) noexcept = default;
@@ -160,10 +160,10 @@ public:
         if (state_) detail::stop_state_retain(state_);
     }
 
-    StopSource(StopSource &&other) noexcept : state_(base::exchange(other.state_, nullptr)) {}
+    StopSource(StopSource &&other) noexcept : state_(loia::exchange(other.state_, nullptr)) {}
 
     StopSource &operator=(const StopSource &other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (other.state_) detail::stop_state_retain(other.state_);
             if (state_) detail::stop_state_release(state_);
             state_ = other.state_;
@@ -172,9 +172,9 @@ public:
     }
 
     StopSource &operator=(StopSource &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (state_) detail::stop_state_release(state_);
-            state_ = base::exchange(other.state_, nullptr);
+            state_ = loia::exchange(other.state_, nullptr);
         }
         return *this;
     }
@@ -191,7 +191,7 @@ public:
 
     [[nodiscard]] StopToken get_token() const noexcept { return StopToken(state_); }
 
-    void swap(StopSource &other) noexcept { base::swap(state_, other.state_); }
+    void swap(StopSource &other) noexcept { loia::swap(state_, other.state_); }
 
     friend bool operator==(const StopSource &a, const StopSource &b) noexcept = default;
     friend bool operator!=(const StopSource &a, const StopSource &b) noexcept = default;
@@ -211,7 +211,7 @@ struct IsTriviallyRelocatable<StopSource> : true_type {};
 
 template <class T>
 class Mutex {
-    static_assert(!is_reference_v<T>, "base::Mutex cannot hold a reference type");
+    static_assert(!is_reference_v<T>, "loia::Mutex cannot hold a reference type");
 
 public:
     constexpr Mutex() noexcept(is_nothrow_default_constructible_v<T>)
@@ -221,7 +221,7 @@ public:
     template <class... Args>
         requires(sizeof...(Args) > 0 && !(sizeof...(Args) == 1 && (SameAs<remove_cvref_t<Args>, Mutex> && ...)) &&
                  is_constructible_v<T, Args...>)
-    constexpr explicit Mutex(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) : value_(base::forward<Args>(args)...) {}
+    constexpr explicit Mutex(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) : value_(loia::forward<Args>(args)...) {}
 
     ~Mutex() = default;
 
@@ -238,7 +238,7 @@ public:
     [[nodiscard]] constexpr T into_inner() && noexcept(is_nothrow_move_constructible_v<T>)
         requires(is_move_constructible_v<T>)
     {
-        return base::move(value_);
+        return loia::move(value_);
     }
 
 private:
@@ -276,14 +276,14 @@ public:
     MutexGuard(const MutexGuard &) = delete;
     MutexGuard &operator=(const MutexGuard &) = delete;
 
-    MutexGuard(MutexGuard &&other) noexcept : mutex_(base::exchange(other.mutex_, nullptr)) {}
+    MutexGuard(MutexGuard &&other) noexcept : mutex_(loia::exchange(other.mutex_, nullptr)) {}
 
     MutexGuard &operator=(MutexGuard &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (mutex_ != nullptr) {
                 mutex_->raw_.unlock();
             }
-            mutex_ = base::exchange(other.mutex_, nullptr);
+            mutex_ = loia::exchange(other.mutex_, nullptr);
         }
         return *this;
     }
@@ -314,22 +314,22 @@ public:
 
     [[nodiscard]] T *operator->() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
-        return base::addressof(mutex_->value_);
+        return loia::addressof(mutex_->value_);
     }
 
     [[nodiscard]] const T *operator->() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
-        return base::addressof(mutex_->value_);
+        return loia::addressof(mutex_->value_);
     }
 
     [[nodiscard]] T *get() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
-        return base::addressof(mutex_->value_);
+        return loia::addressof(mutex_->value_);
     }
 
     [[nodiscard]] const T *get() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
-        return base::addressof(mutex_->value_);
+        return loia::addressof(mutex_->value_);
     }
 
 private:
@@ -338,7 +338,7 @@ private:
 
     explicit MutexGuard(Mutex<T> *m) noexcept : mutex_(m) {}
 
-    [[nodiscard]] detail::RawMutex *raw_mutex() const noexcept { return mutex_ ? base::addressof(mutex_->raw_) : nullptr; }
+    [[nodiscard]] detail::RawMutex *raw_mutex() const noexcept { return mutex_ ? loia::addressof(mutex_->raw_) : nullptr; }
 
     Mutex<T> *mutex_ = nullptr;
 };
@@ -349,14 +349,14 @@ public:
     MutexGuard(const MutexGuard &) = delete;
     MutexGuard &operator=(const MutexGuard &) = delete;
 
-    MutexGuard(MutexGuard &&other) noexcept : mutex_(base::exchange(other.mutex_, nullptr)) {}
+    MutexGuard(MutexGuard &&other) noexcept : mutex_(loia::exchange(other.mutex_, nullptr)) {}
 
     MutexGuard &operator=(MutexGuard &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (mutex_ != nullptr) {
                 mutex_->raw_.unlock();
             }
-            mutex_ = base::exchange(other.mutex_, nullptr);
+            mutex_ = loia::exchange(other.mutex_, nullptr);
         }
         return *this;
     }
@@ -381,7 +381,7 @@ private:
 
     explicit MutexGuard(Mutex<void> *m) noexcept : mutex_(m) {}
 
-    [[nodiscard]] detail::RawMutex *raw_mutex() const noexcept { return mutex_ ? base::addressof(mutex_->raw_) : nullptr; }
+    [[nodiscard]] detail::RawMutex *raw_mutex() const noexcept { return mutex_ ? loia::addressof(mutex_->raw_) : nullptr; }
 
     Mutex<void> *mutex_ = nullptr;
 };
@@ -441,7 +441,7 @@ struct CondVar {
         if (timeout.as_ns() <= 0) {
             return eval_pred(guard, pred);
         }
-        return wait_until(guard, deadline_from_timeout(timeout), base::move(pred));
+        return wait_until(guard, deadline_from_timeout(timeout), loia::move(pred));
     }
 
     template <class T, class Pred>
@@ -473,17 +473,17 @@ struct CondVar {
             return true;
         }
         if (!stop.stop_possible()) {
-            wait(guard, base::move(pred));
+            wait(guard, loia::move(pred));
             return true;
         }
         detail::StopState *const state = stop.state_;
         detail::StopWaiter waiter{};
-        waiter.inner_mu = base::addressof(inner_mu_);
+        waiter.inner_mu = loia::addressof(inner_mu_);
         waiter.cv = this;
         if (!detail::stop_state_register_waiter(state, &waiter)) {
             return false;
         }
-        auto unregister = base::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
+        auto unregister = loia::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
         for (;;) {
             inner_mu_.lock();
             if (detail::stop_state_is_requested(state)) {
@@ -507,7 +507,7 @@ struct CondVar {
         if (timeout.as_ns() <= 0) {
             return eval_pred(guard, pred);
         }
-        return wait_until(guard, base::move(stop), deadline_from_timeout(timeout), base::move(pred));
+        return wait_until(guard, loia::move(stop), deadline_from_timeout(timeout), loia::move(pred));
     }
 
     template <class T, class Pred>
@@ -519,16 +519,16 @@ struct CondVar {
             return true;
         }
         if (!stop.stop_possible()) {
-            return wait_until(guard, deadline, base::move(pred));
+            return wait_until(guard, deadline, loia::move(pred));
         }
         detail::StopState *const state = stop.state_;
         detail::StopWaiter waiter{};
-        waiter.inner_mu = base::addressof(inner_mu_);
+        waiter.inner_mu = loia::addressof(inner_mu_);
         waiter.cv = this;
         if (!detail::stop_state_register_waiter(state, &waiter)) {
             return false;
         }
-        auto unregister = base::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
+        auto unregister = loia::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
         for (;;) {
             inner_mu_.lock();
             if (detail::stop_state_is_requested(state)) {
@@ -570,12 +570,12 @@ private:
     [[nodiscard]] static bool eval_pred(const MutexGuard<T> &guard, Pred &pred) {
         if constexpr (!is_void_v<T>) {
             if constexpr (Invocable<Pred &, const T &>) {
-                return static_cast<bool>(base::invoke(pred, *guard));
+                return static_cast<bool>(loia::invoke(pred, *guard));
             } else {
-                return static_cast<bool>(base::invoke(pred));
+                return static_cast<bool>(loia::invoke(pred));
             }
         } else {
-            return static_cast<bool>(base::invoke(pred));
+            return static_cast<bool>(loia::invoke(pred));
         }
     }
 
@@ -614,9 +614,9 @@ void call_once(OnceFlag &flag, Fn &&fn, Args &&...args) {
     if (__atomic_load_n(&flag.state_, __ATOMIC_ACQUIRE) == 2u) {
         return;
     }
-    auto thunk = [&]() { base::invoke(base::forward<Fn>(fn), base::forward<Args>(args)...); };
+    auto thunk = [&]() { loia::invoke(loia::forward<Fn>(fn), loia::forward<Args>(args)...); };
     using Thunk = decltype(thunk);
-    detail::call_once_slow(flag.state_, [](void *ctx) { (*static_cast<Thunk *>(ctx))(); }, static_cast<void *>(base::addressof(thunk)));
+    detail::call_once_slow(flag.state_, [](void *ctx) { (*static_cast<Thunk *>(ctx))(); }, static_cast<void *>(loia::addressof(thunk)));
 }
 
-} // namespace base
+} // namespace loia

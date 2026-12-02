@@ -1,13 +1,13 @@
 #pragma once
 
-#include "base/alloc.h"
-#include "base/optional.h"
-#include "base/sync.h"
-#include "base/time.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/alloc.h"
+#include "loia/optional.h"
+#include "loia/sync.h"
+#include "loia/time.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 struct ThreadId {
     constexpr ThreadId() noexcept = default;
@@ -56,17 +56,17 @@ struct ThreadPayload : ThreadTask {
     StopToken token;
 
     template <class F>
-    ThreadPayload(F &&f, StopToken tok) : ThreadTask{&ThreadPayload::trampoline}, fn(base::forward<F>(f)), token(base::move(tok)) {}
+    ThreadPayload(F &&f, StopToken tok) : ThreadTask{&ThreadPayload::trampoline}, fn(loia::forward<F>(f)), token(loia::move(tok)) {}
 
     static void trampoline(ThreadTask *base_task) noexcept {
         auto *self = static_cast<ThreadPayload *>(base_task);
         if constexpr (TakesStopToken) {
-            base::invoke(base::move(self->fn), base::move(self->token));
+            loia::invoke(loia::move(self->fn), loia::move(self->token));
         } else {
-            base::invoke(base::move(self->fn));
+            loia::invoke(loia::move(self->fn));
         }
-        base::destroy_at(self);
-        base::free_bytes(self, sizeof(ThreadPayload), alignof(ThreadPayload));
+        loia::destroy_at(self);
+        loia::free_bytes(self, sizeof(ThreadPayload), alignof(ThreadPayload));
     }
 };
 
@@ -86,16 +86,16 @@ struct Thread {
     template <class Fn>
         requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>, StopToken>)
     explicit Thread(Fn &&fn) {
-        if (!try_start<decay_t<Fn>, true>(base::forward<Fn>(fn))) {
-            base::oom_abort();
+        if (!try_start<decay_t<Fn>, true>(loia::forward<Fn>(fn))) {
+            loia::oom_abort();
         }
     }
 
     template <class Fn>
         requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>, StopToken> && Invocable<decay_t<Fn>>)
     explicit Thread(Fn &&fn) {
-        if (!try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
-            base::oom_abort();
+        if (!try_start<decay_t<Fn>, false>(loia::forward<Fn>(fn))) {
+            loia::oom_abort();
         }
     }
 
@@ -103,7 +103,7 @@ struct Thread {
         requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>, StopToken>)
     [[nodiscard]] static Optional<Thread> try_spawn(Fn &&fn) {
         Optional<Thread> opt(in_place);
-        if (!opt->try_start<decay_t<Fn>, true>(base::forward<Fn>(fn))) {
+        if (!opt->try_start<decay_t<Fn>, true>(loia::forward<Fn>(fn))) {
             return nullopt;
         }
         return opt;
@@ -113,7 +113,7 @@ struct Thread {
         requires(!SameAs<remove_cvref_t<Fn>, Thread> && !Invocable<decay_t<Fn>, StopToken> && Invocable<decay_t<Fn>>)
     [[nodiscard]] static Optional<Thread> try_spawn(Fn &&fn) {
         Optional<Thread> opt(in_place);
-        if (!opt->try_start<decay_t<Fn>, false>(base::forward<Fn>(fn))) {
+        if (!opt->try_start<decay_t<Fn>, false>(loia::forward<Fn>(fn))) {
             return nullopt;
         }
         return opt;
@@ -125,15 +125,15 @@ struct Thread {
         requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>>)
     [[nodiscard]] static bool spawn_detached(Fn &&fn) {
         using Payload = detail::ThreadPayload<decay_t<Fn>, false>;
-        void *mem = base::alloc_bytes(sizeof(Payload), alignof(Payload));
+        void *mem = loia::alloc_bytes(sizeof(Payload), alignof(Payload));
         if (!mem) return false;
-        auto alloc_guard = base::make_defer([&]() noexcept { base::free_bytes(mem, sizeof(Payload), alignof(Payload)); });
-        auto *payload = base::construct_at(static_cast<Payload *>(mem), base::forward<Fn>(fn), StopToken{});
+        auto alloc_guard = loia::make_defer([&]() noexcept { loia::free_bytes(mem, sizeof(Payload), alignof(Payload)); });
+        auto *payload = loia::construct_at(static_cast<Payload *>(mem), loia::forward<Fn>(fn), StopToken{});
         alloc_guard.dismiss();
 
         if (!detail::thread_spawn_detached(payload)) {
-            base::destroy_at(payload);
-            base::free_bytes(payload, sizeof(Payload), alignof(Payload));
+            loia::destroy_at(payload);
+            loia::free_bytes(payload, sizeof(Payload), alignof(Payload));
             return false;
         }
         return true;
@@ -143,19 +143,19 @@ struct Thread {
     Thread &operator=(const Thread &) = delete;
 
     Thread(Thread &&other) noexcept
-        : handle_(base::exchange(other.handle_, 0)), id_(base::exchange(other.id_, ThreadId{})),
-          stop_source_(base::exchange(other.stop_source_, StopSource::none())), joinable_(base::exchange(other.joinable_, false)) {}
+        : handle_(loia::exchange(other.handle_, 0)), id_(loia::exchange(other.id_, ThreadId{})),
+          stop_source_(loia::exchange(other.stop_source_, StopSource::none())), joinable_(loia::exchange(other.joinable_, false)) {}
 
     Thread &operator=(Thread &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             if (joinable_) {
                 request_stop();
                 join();
             }
-            handle_ = base::exchange(other.handle_, 0);
-            id_ = base::exchange(other.id_, ThreadId{});
-            stop_source_ = base::exchange(other.stop_source_, StopSource::none());
-            joinable_ = base::exchange(other.joinable_, false);
+            handle_ = loia::exchange(other.handle_, 0);
+            id_ = loia::exchange(other.id_, ThreadId{});
+            stop_source_ = loia::exchange(other.stop_source_, StopSource::none());
+            joinable_ = loia::exchange(other.joinable_, false);
         }
         return *this;
     }
@@ -187,10 +187,10 @@ struct Thread {
     [[nodiscard]] u64 native_handle() const noexcept { return handle_; }
 
     void swap(Thread &other) noexcept {
-        base::swap(handle_, other.handle_);
-        base::swap(id_, other.id_);
-        base::swap(stop_source_, other.stop_source_);
-        base::swap(joinable_, other.joinable_);
+        loia::swap(handle_, other.handle_);
+        loia::swap(id_, other.id_);
+        loia::swap(stop_source_, other.stop_source_);
+        loia::swap(joinable_, other.joinable_);
     }
 
     [[nodiscard]] static u32 hardware_concurrency() noexcept { return detail::thread_hardware_concurrency(); }
@@ -203,25 +203,25 @@ private:
         if constexpr (TakesStopToken) {
             Optional<StopSource> created = StopSource::try_create();
             if (!created.has_value()) return false;
-            src = base::move(*created);
+            src = loia::move(*created);
         }
 
-        void *mem = base::alloc_bytes(sizeof(Payload), alignof(Payload));
+        void *mem = loia::alloc_bytes(sizeof(Payload), alignof(Payload));
         if (!mem) {
             return false;
         }
-        auto alloc_guard = base::make_defer([&]() noexcept { base::free_bytes(mem, sizeof(Payload), alignof(Payload)); });
+        auto alloc_guard = loia::make_defer([&]() noexcept { loia::free_bytes(mem, sizeof(Payload), alignof(Payload)); });
         StopToken child_token = TakesStopToken ? src.get_token() : StopToken{};
-        auto *payload = base::construct_at(static_cast<Payload *>(mem), base::forward<F>(fn), base::move(child_token));
+        auto *payload = loia::construct_at(static_cast<Payload *>(mem), loia::forward<F>(fn), loia::move(child_token));
         alloc_guard.dismiss();
 
         const detail::ThreadStartResult res = detail::thread_spawn(payload);
         if (!res.started) {
-            base::destroy_at(payload);
-            base::free_bytes(payload, sizeof(Payload), alignof(Payload));
+            loia::destroy_at(payload);
+            loia::free_bytes(payload, sizeof(Payload), alignof(Payload));
             return false;
         }
-        stop_source_ = base::move(src);
+        stop_source_ = loia::move(src);
         handle_ = res.handle;
         id_ = res.id;
         joinable_ = true;
@@ -239,4 +239,4 @@ inline void swap(Thread &lhs, Thread &rhs) noexcept { lhs.swap(rhs); }
 template <>
 struct IsTriviallyRelocatable<Thread> : true_type {};
 
-} // namespace base
+} // namespace loia

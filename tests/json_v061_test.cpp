@@ -4,15 +4,15 @@
 #include <string_view>
 #include <vector>
 
-#include <base/json.h>
 #include <gtest/gtest.h>
+#include <loia/json.h>
 
 namespace {
 
 // Exact-size heap allocation with NO trailing NUL byte so ASan traps any 1-byte or SWAR/SIMD over-read past end.
 struct HeapSlice {
     std::unique_ptr<char[]> buf;
-    base::usize len = 0;
+    loia::usize len = 0;
 
     explicit HeapSlice(std::string_view sv) : buf(sv.empty() ? nullptr : std::make_unique<char[]>(sv.size())), len(sv.size()) {
         if (!sv.empty()) {
@@ -20,40 +20,40 @@ struct HeapSlice {
         }
     }
 
-    [[nodiscard]] base::StrView view() const noexcept { return base::StrView(buf.get(), len); }
+    [[nodiscard]] loia::StrView view() const noexcept { return loia::StrView(buf.get(), len); }
 };
 
-[[nodiscard]] inline std::string_view to_std_sv(base::StrView sv) noexcept { return std::string_view(sv.data(), sv.size()); }
+[[nodiscard]] inline std::string_view to_std_sv(loia::StrView sv) noexcept { return std::string_view(sv.data(), sv.size()); }
 
-[[nodiscard]] bool is_zero_copy_in(base::StrView out, base::StrView input) noexcept {
+[[nodiscard]] bool is_zero_copy_in(loia::StrView out, loia::StrView input) noexcept {
     if (!out.data() || !input.data()) return false;
-    const base::uptr lo = reinterpret_cast<base::uptr>(input.data());
-    const base::uptr hi = lo + input.size();
-    const base::uptr p_lo = reinterpret_cast<base::uptr>(out.data());
-    const base::uptr p_hi = p_lo + out.size();
+    const loia::uptr lo = reinterpret_cast<loia::uptr>(input.data());
+    const loia::uptr hi = lo + input.size();
+    const loia::uptr p_lo = reinterpret_cast<loia::uptr>(out.data());
+    const loia::uptr p_hi = p_lo + out.size();
     return p_lo >= lo && p_hi <= hi;
 }
 
-[[nodiscard]] std::string make_ascii_pattern(base::usize len, char base_ch = 'a') {
+[[nodiscard]] std::string make_ascii_pattern(loia::usize len, char base_ch = 'a') {
     std::string out(len, base_ch);
-    for (base::usize i = 0; i < len; ++i) {
+    for (loia::usize i = 0; i < len; ++i) {
         out[i] = static_cast<char>('a' + (i % 26));
     }
     return out;
 }
 
 // Parity helper: runs read_string and read_string_view on identical HeapSlice inputs and asserts 100% matching state.
-void assert_read_string_parity(std::string_view raw, base::JsonReadOptions opts = {}, bool expect_zero_copy_if_ok = false,
+void assert_read_string_parity(std::string_view raw, loia::JsonReadOptions opts = {}, bool expect_zero_copy_if_ok = false,
                                bool expect_scratch_alias_if_ok = false) {
     const HeapSlice hs_ref(raw);
     const HeapSlice hs_view(raw);
 
-    base::JsonReader r_ref(hs_ref.view(), opts);
-    base::JsonReader r_view(hs_view.view(), opts);
+    loia::JsonReader r_ref(hs_ref.view(), opts);
+    loia::JsonReader r_view(hs_view.view(), opts);
 
-    base::String s_ref("REF_INIT");
-    base::StrView sv_out{};
-    base::String scratch("SENTINEL");
+    loia::String s_ref("REF_INIT");
+    loia::StrView sv_out{};
+    loia::String scratch("SENTINEL");
 
     const bool ok_ref = r_ref.read_string(s_ref);
     const bool ok_view = r_view.read_string_view(sv_out, scratch);
@@ -76,14 +76,14 @@ void assert_read_string_parity(std::string_view raw, base::JsonReadOptions opts 
 
 // Parity helper: runs an entire object key/value loop comparing next_object_key_with_offset vs
 // next_object_key_view and next_object_key_view_with_offset on exact-size non-NUL HeapSlices.
-void assert_object_loop_parity(std::string_view raw, base::JsonReadOptions opts = {}) {
+void assert_object_loop_parity(std::string_view raw, loia::JsonReadOptions opts = {}) {
     const HeapSlice hs_ref(raw);
     const HeapSlice hs_view(raw);
     const HeapSlice hs_view_off(raw);
 
-    base::JsonReader r_ref(hs_ref.view(), opts);
-    base::JsonReader r_view(hs_view.view(), opts);
-    base::JsonReader r_view_off(hs_view_off.view(), opts);
+    loia::JsonReader r_ref(hs_ref.view(), opts);
+    loia::JsonReader r_view(hs_view.view(), opts);
+    loia::JsonReader r_view_off(hs_view_off.view(), opts);
 
     const bool b_ref = r_ref.begin_object();
     const bool b_view = r_view.begin_object();
@@ -101,13 +101,13 @@ void assert_object_loop_parity(std::string_view raw, base::JsonReadOptions opts 
     bool f_ref = true;
     bool f_view = true;
     bool f_view_off = true;
-    base::String k_ref;
-    base::StrView k_view{};
-    base::StrView k_view_off{};
-    base::usize ks_ref = 777;
-    base::usize ks_view_off = 777;
-    base::String scratch1("SENTINEL");
-    base::String scratch2("SENTINEL");
+    loia::String k_ref;
+    loia::StrView k_view{};
+    loia::StrView k_view_off{};
+    loia::usize ks_ref = 777;
+    loia::usize ks_view_off = 777;
+    loia::String scratch1("SENTINEL");
+    loia::String scratch2("SENTINEL");
 
     for (int iter = 0; iter < 1024; ++iter) {
         const bool ok_ref = r_ref.next_object_key_with_offset(f_ref, k_ref, ks_ref);
@@ -157,7 +157,7 @@ TEST(JsonV061ReaderViewTest, ReadStringViewZeroCopySweepAsciiAndUtf8) {
     const std::vector<std::string> suffixes = {"", "   ", "                    "};
     const std::string heap_sentinel(80, 'S');
 
-    for (base::usize len = 0; len <= 96; ++len) {
+    for (loia::usize len = 0; len <= 96; ++len) {
         const std::string content = make_ascii_pattern(len);
         for (const std::string &pfx : prefixes) {
             for (const std::string &sfx : suffixes) {
@@ -166,9 +166,9 @@ TEST(JsonV061ReaderViewTest, ReadStringViewZeroCopySweepAsciiAndUtf8) {
 
                 // SSO sentinel scratch.
                 {
-                    base::JsonReader r(hs.view());
-                    base::StrView out{};
-                    base::String scratch("SENTINEL");
+                    loia::JsonReader r(hs.view());
+                    loia::StrView out{};
+                    loia::String scratch("SENTINEL");
                     ASSERT_TRUE(r.read_string_view(out, scratch)) << "len=" << len;
                     EXPECT_EQ(to_std_sv(out), content) << "len=" << len;
                     EXPECT_TRUE(is_zero_copy_in(out, hs.view())) << "len=" << len;
@@ -179,9 +179,9 @@ TEST(JsonV061ReaderViewTest, ReadStringViewZeroCopySweepAsciiAndUtf8) {
 
                 // Heap-allocated sentinel scratch (verifies fast path does not require is_short(scratch)).
                 {
-                    base::JsonReader r(hs.view());
-                    base::StrView out{};
-                    base::String scratch(base::StrView(heap_sentinel.data(), heap_sentinel.size()));
+                    loia::JsonReader r(hs.view());
+                    loia::StrView out{};
+                    loia::String scratch(loia::StrView(heap_sentinel.data(), heap_sentinel.size()));
                     const char *const scratch_ptr = scratch.data();
                     ASSERT_TRUE(r.read_string_view(out, scratch)) << "len=" << len;
                     EXPECT_EQ(to_std_sv(out), content) << "len=" << len;
@@ -201,17 +201,17 @@ TEST(JsonV061ReaderViewTest, ReadStringViewZeroCopySweepAsciiAndUtf8) {
         "\xF0\x9D\x84\x9E", // U+1D11E '𝄞' (4B)
     };
     for (const std::string &tok : utf8_tokens) {
-        for (base::usize pfx_len : {base::usize{0}, base::usize{1}, base::usize{7}, base::usize{8}, base::usize{15}, base::usize{16},
-                                    base::usize{17}, base::usize{31}, base::usize{32}, base::usize{33}, base::usize{64}}) {
-            for (base::usize tail_len : {base::usize{0}, base::usize{1}, base::usize{15}, base::usize{20}}) {
+        for (loia::usize pfx_len : {loia::usize{0}, loia::usize{1}, loia::usize{7}, loia::usize{8}, loia::usize{15}, loia::usize{16},
+                                    loia::usize{17}, loia::usize{31}, loia::usize{32}, loia::usize{33}, loia::usize{64}}) {
+            for (loia::usize tail_len : {loia::usize{0}, loia::usize{1}, loia::usize{15}, loia::usize{20}}) {
                 const std::string content = make_ascii_pattern(pfx_len) + tok + make_ascii_pattern(tail_len, 'z');
                 for (bool validate : {true, false}) {
                     for (bool pad : {false, true}) {
                         const std::string json = "\"" + content + "\"" + (pad ? std::string(24, ' ') : std::string{});
                         const HeapSlice hs(json);
-                        base::JsonReader r(hs.view(), {.validate_utf8 = validate});
-                        base::StrView out{};
-                        base::String scratch("SENTINEL");
+                        loia::JsonReader r(hs.view(), {.validate_utf8 = validate});
+                        loia::StrView out{};
+                        loia::String scratch("SENTINEL");
                         ASSERT_TRUE(r.read_string_view(out, scratch))
                             << "pfx=" << pfx_len << " tail=" << tail_len << " validate=" << validate;
                         EXPECT_EQ(to_std_sv(out), content);
@@ -227,51 +227,51 @@ TEST(JsonV061ReaderViewTest, ReadStringViewZeroCopySweepAsciiAndUtf8) {
 
 TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts) {
     const std::string heap_sentinel(80, 'H');
-    for (base::usize len = 0; len <= 96; ++len) {
+    for (loia::usize len = 0; len <= 96; ++len) {
         const std::string k1 = make_ascii_pattern(len);
         const std::string k2 = make_ascii_pattern(len > 0 ? len - 1 : 0);
 
         struct Layout {
             const char *name;
             std::string json;
-            base::usize off1;
-            base::usize off2;
+            loia::usize off1;
+            loia::usize off2;
         };
 
         std::vector<Layout> layouts;
         // 1. Compact exact-size non-NUL.
         {
             std::string j = "{\"" + k1 + "\":1,\"" + k2 + "\":2}";
-            const base::usize o1 = 2;
-            const base::usize o2 = 2 + k1.size() + 5;
+            const loia::usize o1 = 2;
+            const loia::usize o2 = 2 + k1.size() + 5;
             layouts.push_back({"compact", j, o1, o2});
         }
         // 2. Compact with trailing padding (forces interior >= 18 / >= 19 fast path even for k2).
         {
             std::string j = "{\"" + k1 + "\":1,\"" + k2 + "\":2}                    ";
-            const base::usize o1 = 2;
-            const base::usize o2 = 2 + k1.size() + 5;
+            const loia::usize o1 = 2;
+            const loia::usize o2 = 2 + k1.size() + 5;
             layouts.push_back({"compact_padded", j, o1, o2});
         }
         // 3. Single-space JSON.
         {
             std::string j = "{ \"" + k1 + "\": 1, \"" + k2 + "\": 2 }                    ";
-            const base::usize o1 = 3;
-            const base::usize o2 = 3 + k1.size() + 7;
+            const loia::usize o1 = 3;
+            const loia::usize o2 = 3 + k1.size() + 7;
             layouts.push_back({"single_space", j, o1, o2});
         }
         // 4. Single-newline JSON (indent=0 style).
         {
             std::string j = "{\n\"" + k1 + "\":1,\n\"" + k2 + "\":2\n}                    ";
-            const base::usize o1 = 3;
-            const base::usize o2 = 3 + k1.size() + 6;
+            const loia::usize o1 = 3;
+            const loia::usize o2 = 3 + k1.size() + 6;
             layouts.push_back({"single_newline", j, o1, o2});
         }
         // 5. Pretty multi-whitespace + space before colon.
         {
             std::string j = "{\n  \"" + k1 + "\" : 1 ,\n  \"" + k2 + "\" : 2\n}";
-            const base::usize o1 = 5;
-            const base::usize o2 = 5 + k1.size() + 11;
+            const loia::usize o1 = 5;
+            const loia::usize o2 = 5 + k1.size() + 11;
             layouts.push_back({"pretty", j, o1, o2});
         }
 
@@ -280,11 +280,11 @@ TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts)
 
             // next_object_key_view
             {
-                base::JsonReader r(hs.view());
+                loia::JsonReader r(hs.view());
                 ASSERT_TRUE(r.begin_object()) << lay.name << " len=" << len;
                 bool first = true;
-                base::StrView key{};
-                base::String scratch("SENTINEL");
+                loia::StrView key{};
+                loia::String scratch("SENTINEL");
 
                 ASSERT_TRUE(r.next_object_key_view(first, key, scratch)) << lay.name << " len=" << len;
                 EXPECT_FALSE(first);
@@ -312,12 +312,12 @@ TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts)
 
             // next_object_key_view_with_offset (with heap-allocated sentinel scratch)
             {
-                base::JsonReader r(hs.view());
+                loia::JsonReader r(hs.view());
                 ASSERT_TRUE(r.begin_object()) << lay.name << " len=" << len;
                 bool first = true;
-                base::StrView key{};
-                base::usize key_start = 999;
-                base::String scratch(base::StrView(heap_sentinel.data(), heap_sentinel.size()));
+                loia::StrView key{};
+                loia::usize key_start = 999;
+                loia::String scratch(loia::StrView(heap_sentinel.data(), heap_sentinel.size()));
                 const char *const scratch_ptr = scratch.data();
 
                 ASSERT_TRUE(r.next_object_key_view_with_offset(first, key, key_start, scratch)) << lay.name << " len=" << len;
@@ -342,7 +342,7 @@ TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts)
 
                 EXPECT_FALSE(r.next_object_key_view_with_offset(first, key, key_start, scratch));
                 EXPECT_FALSE(r.has_error());
-                EXPECT_EQ(key_start, base::usize{0});
+                EXPECT_EQ(key_start, loia::usize{0});
                 EXPECT_EQ(to_std_sv(scratch.view()), heap_sentinel);
                 EXPECT_EQ(scratch.data(), scratch_ptr);
                 EXPECT_TRUE(r.expect_eof());
@@ -354,30 +354,30 @@ TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts)
     {
         const std::string json = "{\"caf\xC3\xA9\":1,\"\xE2\x82\xAC\xE4\xB8\xAD\xF0\x9D\x84\x9E\":2}";
         const HeapSlice hs(json);
-        base::JsonReader r(hs.view());
+        loia::JsonReader r(hs.view());
         ASSERT_TRUE(r.begin_object());
         bool first = true;
-        base::StrView k{};
-        base::usize key_start = 0;
-        base::String scratch("SENTINEL");
+        loia::StrView k{};
+        loia::usize key_start = 0;
+        loia::String scratch("SENTINEL");
 
         ASSERT_TRUE(r.next_object_key_view_with_offset(first, k, key_start, scratch));
         EXPECT_EQ(to_std_sv(k), "caf\xC3\xA9");
-        EXPECT_EQ(key_start, base::usize{2});
+        EXPECT_EQ(key_start, loia::usize{2});
         EXPECT_TRUE(is_zero_copy_in(k, hs.view()));
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
         ASSERT_TRUE(r.skip_value());
 
         ASSERT_TRUE(r.next_object_key_view_with_offset(first, k, key_start, scratch));
         EXPECT_EQ(to_std_sv(k), "\xE2\x82\xAC\xE4\xB8\xAD\xF0\x9D\x84\x9E");
-        EXPECT_EQ(key_start, base::usize{12});
+        EXPECT_EQ(key_start, loia::usize{12});
         EXPECT_TRUE(is_zero_copy_in(k, hs.view()));
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
         ASSERT_TRUE(r.skip_value());
 
         EXPECT_FALSE(r.next_object_key_view_with_offset(first, k, key_start, scratch));
         EXPECT_FALSE(r.has_error());
-        EXPECT_EQ(key_start, base::usize{0});
+        EXPECT_EQ(key_start, loia::usize{0});
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
         EXPECT_TRUE(r.expect_eof());
     }
@@ -385,16 +385,16 @@ TEST(JsonV061ReaderViewTest, NextObjectKeyViewZeroCopySweepAllLengthsAndLayouts)
     // Empty objects across whitespace layouts.
     for (std::string_view empty_obj : {"{}", "{ }", "{\n}", "{  \n\t }"}) {
         const HeapSlice hs(empty_obj);
-        base::JsonReader r(hs.view());
+        loia::JsonReader r(hs.view());
         ASSERT_TRUE(r.begin_object());
         bool first = true;
-        base::StrView k("PRIOR");
-        base::usize key_start = 123;
-        base::String scratch("SENTINEL");
+        loia::StrView k("PRIOR");
+        loia::usize key_start = 123;
+        loia::String scratch("SENTINEL");
         EXPECT_FALSE(r.next_object_key_view_with_offset(first, k, key_start, scratch));
         EXPECT_FALSE(r.has_error());
         EXPECT_FALSE(first);
-        EXPECT_EQ(key_start, base::usize{0});
+        EXPECT_EQ(key_start, loia::usize{0});
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
         EXPECT_TRUE(r.expect_eof());
     }
@@ -420,9 +420,9 @@ TEST(JsonV061ReaderViewTest, EscapedStringsAndMixedObjects) {
     for (const auto &[raw, expected] : cases) {
         assert_read_string_parity(raw, {}, false, true);
         const HeapSlice hs(raw);
-        base::JsonReader r(hs.view());
-        base::StrView out{};
-        base::String scratch("SENTINEL");
+        loia::JsonReader r(hs.view());
+        loia::StrView out{};
+        loia::String scratch("SENTINEL");
         ASSERT_TRUE(r.read_string_view(out, scratch)) << raw;
         EXPECT_EQ(to_std_sv(out), expected);
         EXPECT_EQ(out.data(), scratch.data());
@@ -430,7 +430,7 @@ TEST(JsonV061ReaderViewTest, EscapedStringsAndMixedObjects) {
     }
 
     // Escapes at every prefix length 0..66 (crossing 8B/16B/32B/64B SWAR/SIMD boundaries).
-    for (base::usize pfx = 0; pfx <= 66; ++pfx) {
+    for (loia::usize pfx = 0; pfx <= 66; ++pfx) {
         const std::string head = make_ascii_pattern(pfx);
         const std::string raw = "\"" + head + "\\t" + "end\"";
         assert_read_string_parity(raw, {}, false, true);
@@ -453,13 +453,13 @@ TEST(JsonV061ReaderViewTest, EscapedStringsAndMixedObjects) {
         assert_object_loop_parity(json);
 
         const HeapSlice hs(json);
-        base::JsonReader r(hs.view());
+        loia::JsonReader r(hs.view());
         ASSERT_TRUE(r.begin_object());
         bool first = true;
-        base::StrView k{};
-        base::StrView v{};
-        base::usize ks = 0;
-        base::String scratch("SENTINEL");
+        loia::StrView k{};
+        loia::StrView v{};
+        loia::usize ks = 0;
+        loia::String scratch("SENTINEL");
 
         // 1. plain1 -> zero-copy, scratch untouched.
         ASSERT_TRUE(r.next_object_key_view_with_offset(first, k, ks, scratch));
@@ -532,7 +532,7 @@ TEST(JsonV061ReaderViewTest, EscapedStringsAndMixedObjects) {
 
         EXPECT_FALSE(r.next_object_key_view_with_offset(first, k, ks, scratch));
         EXPECT_FALSE(r.has_error());
-        EXPECT_EQ(ks, base::usize{0});
+        EXPECT_EQ(ks, loia::usize{0});
         EXPECT_TRUE(r.expect_eof());
     }
 }
@@ -559,11 +559,11 @@ TEST(JsonV061ReaderViewTest, ParityOnInvalidUtf8ControlCharsEscapesAndObjectErro
         assert_object_loop_parity(obj_json, {.validate_utf8 = true});
         {
             const HeapSlice hs(str_json);
-            base::JsonReader r(hs.view(), {.validate_utf8 = true});
-            base::StrView out{};
-            base::String scratch("SENTINEL");
+            loia::JsonReader r(hs.view(), {.validate_utf8 = true});
+            loia::StrView out{};
+            loia::String scratch("SENTINEL");
             EXPECT_FALSE(r.read_string_view(out, scratch));
-            EXPECT_EQ(r.error().code, base::JsonErrorCode::InvalidUtf8);
+            EXPECT_EQ(r.error().code, loia::JsonErrorCode::InvalidUtf8);
             EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
         }
 
@@ -579,8 +579,8 @@ TEST(JsonV061ReaderViewTest, ParityOnInvalidUtf8ControlCharsEscapesAndObjectErro
 
     // Control characters < 0x20 at every offset 0..40 (both fast-path window and beyond, padded and exact).
     for (int ch = 0; ch < 0x20; ++ch) {
-        for (base::usize pos : {base::usize{0}, base::usize{1}, base::usize{7}, base::usize{8}, base::usize{15}, base::usize{16},
-                                base::usize{31}, base::usize{32}, base::usize{40}}) {
+        for (loia::usize pos : {loia::usize{0}, loia::usize{1}, loia::usize{7}, loia::usize{8}, loia::usize{15}, loia::usize{16},
+                                loia::usize{31}, loia::usize{32}, loia::usize{40}}) {
             std::string raw = "\"" + make_ascii_pattern(pos) + std::string(1, static_cast<char>(ch)) + "tail\"";
             assert_read_string_parity(raw);
             assert_read_string_parity(raw + "                    ");
@@ -664,7 +664,7 @@ TEST(JsonV061ReaderViewTest, TruncationParityAtEveryByteOffset) {
     };
 
     for (const std::string &doc : docs) {
-        for (base::usize cut = 0; cut <= doc.size(); ++cut) {
+        for (loia::usize cut = 0; cut <= doc.size(); ++cut) {
             assert_object_loop_parity(doc.substr(0, cut));
         }
     }
@@ -677,7 +677,7 @@ TEST(JsonV061ReaderViewTest, TruncationParityAtEveryByteOffset) {
         "\"0123456789abcdef\\n\\uD834\\uDD1E\xF0\x9D\x84\x9E_tail\"",
     };
     for (const std::string &doc : str_docs) {
-        for (base::usize cut = 0; cut <= doc.size(); ++cut) {
+        for (loia::usize cut = 0; cut <= doc.size(); ++cut) {
             assert_read_string_parity(doc.substr(0, cut));
         }
     }
@@ -685,9 +685,9 @@ TEST(JsonV061ReaderViewTest, TruncationParityAtEveryByteOffset) {
 
 TEST(JsonV061ReaderViewTest, ExactInteriorWindowBoundariesAndPreExistingError) {
     // Exercise exact remaining-byte thresholds (15..22 bytes) around 17B / 18B / 19B fast-path guards under ASan.
-    for (base::usize klen = 0; klen <= 18; ++klen) {
+    for (loia::usize klen = 0; klen <= 18; ++klen) {
         const std::string k = make_ascii_pattern(klen);
-        for (base::usize pad = 0; pad <= 8; ++pad) {
+        for (loia::usize pad = 0; pad <= 8; ++pad) {
             const std::string sp(pad, ' ');
             assert_read_string_parity("\"" + k + "\"" + sp, {}, true, false);
             assert_read_string_parity(" \"" + k + "\"" + sp, {}, true, false);
@@ -700,49 +700,49 @@ TEST(JsonV061ReaderViewTest, ExactInteriorWindowBoundariesAndPreExistingError) {
 
     // Default-constructed empty StrView{} (nullptr data, 0 size) must never dereference nullptr.
     {
-        base::JsonReader r(base::StrView{});
-        base::StrView out{};
-        base::String scratch("SENTINEL");
+        loia::JsonReader r(loia::StrView{});
+        loia::StrView out{};
+        loia::String scratch("SENTINEL");
         EXPECT_FALSE(r.read_string_view(out, scratch));
-        EXPECT_EQ(r.error().code, base::JsonErrorCode::UnexpectedEof);
+        EXPECT_EQ(r.error().code, loia::JsonErrorCode::UnexpectedEof);
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
     }
     {
-        base::JsonReader r(base::StrView{});
+        loia::JsonReader r(loia::StrView{});
         bool first = true;
-        base::StrView k{};
-        base::usize ks = 42;
-        base::String scratch("SENTINEL");
+        loia::StrView k{};
+        loia::usize ks = 42;
+        loia::String scratch("SENTINEL");
         EXPECT_FALSE(r.next_object_key_view_with_offset(first, k, ks, scratch));
-        EXPECT_EQ(r.error().code, base::JsonErrorCode::UnexpectedEof);
-        EXPECT_EQ(ks, base::usize{0});
+        EXPECT_EQ(r.error().code, loia::JsonErrorCode::UnexpectedEof);
+        EXPECT_EQ(ks, loia::usize{0});
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
     }
 
     // Pre-existing error: all three methods immediately return false, preserve error, zero key_start, leave scratch untouched.
     {
         const HeapSlice hs("{\"a\":\"b\"}                    ");
-        base::JsonReader r(hs.view());
-        r.fail(base::JsonErrorCode::ConstraintViolated, 3, "prior");
+        loia::JsonReader r(hs.view());
+        r.fail(loia::JsonErrorCode::ConstraintViolated, 3, "prior");
 
-        base::StrView out{};
-        base::String scratch("SENTINEL");
+        loia::StrView out{};
+        loia::String scratch("SENTINEL");
         EXPECT_FALSE(r.read_string_view(out, scratch));
-        EXPECT_EQ(r.error().code, base::JsonErrorCode::ConstraintViolated);
-        EXPECT_EQ(r.error().offset, base::usize{3});
+        EXPECT_EQ(r.error().code, loia::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(r.error().offset, loia::usize{3});
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
 
         bool first = true;
         EXPECT_FALSE(r.next_object_key_view(first, out, scratch));
         EXPECT_TRUE(first);
-        EXPECT_EQ(r.error().code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(r.error().code, loia::JsonErrorCode::ConstraintViolated);
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
 
-        base::usize ks = 99;
+        loia::usize ks = 99;
         EXPECT_FALSE(r.next_object_key_view_with_offset(first, out, ks, scratch));
         EXPECT_TRUE(first);
-        EXPECT_EQ(ks, base::usize{0});
-        EXPECT_EQ(r.error().code, base::JsonErrorCode::ConstraintViolated);
+        EXPECT_EQ(ks, loia::usize{0});
+        EXPECT_EQ(r.error().code, loia::JsonErrorCode::ConstraintViolated);
         EXPECT_EQ(to_std_sv(scratch.view()), "SENTINEL");
     }
 
@@ -750,16 +750,16 @@ TEST(JsonV061ReaderViewTest, ExactInteriorWindowBoundariesAndPreExistingError) {
     {
         const std::string json = "{\"a\":{\"b\":1},\"c\":{\"d\":2}}                    ";
         const HeapSlice hs(json);
-        base::JsonReader r(hs.view(), {.max_depth = 2});
+        loia::JsonReader r(hs.view(), {.max_depth = 2});
         ASSERT_TRUE(r.begin_object());
         bool f1 = true;
-        base::StrView k1{};
-        base::String scratch("SENTINEL");
+        loia::StrView k1{};
+        loia::String scratch("SENTINEL");
         int count = 0;
         while (r.next_object_key_view(f1, k1, scratch)) {
             ASSERT_TRUE(r.begin_object());
             bool f2 = true;
-            base::StrView k2{};
+            loia::StrView k2{};
             ASSERT_TRUE(r.next_object_key_view(f2, k2, scratch));
             int v = 0;
             ASSERT_TRUE(r.read_int(v));

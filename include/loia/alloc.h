@@ -1,8 +1,8 @@
 #pragma once
 
-#include "base/traits.h"
+#include "loia/traits.h"
 
-namespace base {
+namespace loia {
 
 struct MaxAlign {
     long long a;
@@ -45,4 +45,4 @@ inline void free_array(T *ptr, usize n) noexcept {
     free_bytes(ptr, n * sizeof(T), alignof(T));
 }
 
-} // namespace base
+} // namespace loia

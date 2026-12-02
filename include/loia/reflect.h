@@ -1,11 +1,11 @@
 #pragma once
 
-#include "base/array.h"
-#include "base/str_view.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/array.h"
+#include "loia/str_view.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 template <usize N>
 struct FixedStr {
@@ -52,7 +52,7 @@ FixedStr(const char (&)[N]) -> FixedStr<N - 1>;
 
 namespace reflect {
 
-using base::FixedStr;
+using loia::FixedStr;
 
 // Compiler-specific aggregate reflection backend isolated in detail so P2996
 // can replace it without changing any caller-facing API.
@@ -123,7 +123,7 @@ constexpr decltype(auto) forward_member(Member &m) noexcept {
     if constexpr (is_lvalue_reference_v<Owner>) {
         return (m);
     } else {
-        return base::move(m);
+        return loia::move(m);
     }
 }
 
@@ -157,7 +157,7 @@ template <class T, usize I>
 consteval auto make_field_name_fixed() noexcept {
     constexpr StrView raw = field_name_raw<T, I>();
     constexpr ParsedMemberName parsed = parse_pretty_member_name(raw);
-    static_assert(parsed.ok, "base::reflect: unexpected __PRETTY_FUNCTION__ format for aggregate member name");
+    static_assert(parsed.ok, "loia::reflect: unexpected __PRETTY_FUNCTION__ format for aggregate member name");
     return FixedStr<parsed.len>(raw.substr(parsed.start, parsed.len));
 }
 
@@ -196,10 +196,10 @@ template <class T, class F>
 constexpr decltype(auto) visit_fields_impl(T &&obj, F &&fn) {
     using Raw = remove_cvref_t<T>;
     if constexpr (compute_field_count<Raw>() == 0) {
-        return base::forward<F>(fn)();
+        return loia::forward<F>(fn)();
     } else {
         auto &&[... fields] = obj;
-        return base::forward<F>(fn)(forward_member<T>(fields)...);
+        return loia::forward<F>(fn)(forward_member<T>(fields)...);
     }
 }
 
@@ -271,19 +271,19 @@ template <class T>
 template <usize I, class T>
     requires(ReflectableAggregate<T> && I < field_count<T>)
 [[nodiscard]] constexpr decltype(auto) get_field(T &&obj) noexcept {
-    return detail::get_field_impl<I>(base::forward<T>(obj));
+    return detail::get_field_impl<I>(loia::forward<T>(obj));
 }
 
 template <class T, class F>
     requires ReflectableAggregate<T>
 constexpr decltype(auto) visit_fields(T &&obj, F &&fn) {
-    return detail::visit_fields_impl(base::forward<T>(obj), base::forward<F>(fn));
+    return detail::visit_fields_impl(loia::forward<T>(obj), loia::forward<F>(fn));
 }
 
 template <class T, class F>
     requires ConstexprExemplar<T>
 constexpr void for_each_field(T &&obj, F &&fn) {
-    detail::for_each_field_indexed(base::forward<T>(obj), base::forward<F>(fn), MakeIndexSeq<field_count<remove_cvref_t<T>>>{});
+    detail::for_each_field_indexed(loia::forward<T>(obj), loia::forward<F>(fn), MakeIndexSeq<field_count<remove_cvref_t<T>>>{});
 }
 
 template <class T, class M>
@@ -307,8 +307,8 @@ static_assert(field_name<CalibrationProbe, 0>() == "alpha");
 static_assert(field_name<CalibrationProbe, 1>() == "beta_2");
 static_assert(field_names<CalibrationProbe>()[0] == "alpha");
 static_assert(field_names<CalibrationProbe>()[1] == "beta_2");
-static_assert(SameAs<base::reflect::field_type_t<CalibrationProbe, 0>, int>);
-static_assert(SameAs<base::reflect::field_type_t<CalibrationProbe, 1>, double>);
+static_assert(SameAs<loia::reflect::field_type_t<CalibrationProbe, 0>, int>);
+static_assert(SameAs<loia::reflect::field_type_t<CalibrationProbe, 1>, double>);
 static_assert(field_index_of(&CalibrationProbe::alpha) == 0);
 static_assert(field_index_of(&CalibrationProbe::beta_2) == 1);
 
@@ -320,4 +320,4 @@ static_assert(field_names<EmptyProbe>().empty());
 
 } // namespace reflect
 
-} // namespace base
+} // namespace loia

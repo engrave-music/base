@@ -1,13 +1,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "base/alloc.h"
+#include "loia/alloc.h"
 
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
 
-namespace base {
+namespace loia {
 
 namespace {
 
@@ -68,4 +68,4 @@ void free_bytes(void *ptr, usize, usize align) noexcept {
 
 [[noreturn]] void oom_abort() noexcept { __builtin_trap(); }
 
-} // namespace base
+} // namespace loia

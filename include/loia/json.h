@@ -1,17 +1,17 @@
 #pragma once
 
-#include "base/alloc.h"
-#include "base/expected.h"
-#include "base/fmt.h"
-#include "base/optional.h"
-#include "base/small_vec.h"
-#include "base/span.h"
-#include "base/str_view.h"
-#include "base/string.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/alloc.h"
+#include "loia/expected.h"
+#include "loia/fmt.h"
+#include "loia/optional.h"
+#include "loia/small_vec.h"
+#include "loia/span.h"
+#include "loia/str_view.h"
+#include "loia/string.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 // Strict RFC 3629 UTF-8 validation (rejects overlongs, UTF-16 surrogates, > U+10FFFF, and truncated sequences).
 [[nodiscard]] bool is_valid_utf8(StrView text) noexcept;
@@ -100,7 +100,7 @@ struct JsonFastAccess;
 
 [[nodiscard]] bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects = false) noexcept;
 
-static_assert(sizeof(usize) == 8, "base::Json 32-byte layout requires a 64-bit platform");
+static_assert(sizeof(usize) == 8, "loia::Json 32-byte layout requires a 64-bit platform");
 
 struct JsonArray {
     using value_type = Json;
@@ -117,7 +117,7 @@ struct JsonArray {
     JsonArray(const JsonArray &other);
 
     constexpr JsonArray(JsonArray &&other) noexcept
-        : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_(base::exchange(other.cap_, 0)) {}
+        : data_(loia::exchange(other.data_, nullptr)), size_(loia::exchange(other.size_, 0)), cap_(loia::exchange(other.cap_, 0)) {}
 
     JsonArray &operator=(JsonArray other) noexcept;
 
@@ -172,9 +172,9 @@ struct JsonArray {
     void pop_back() noexcept;
 
     void swap(JsonArray &other) noexcept {
-        base::swap(data_, other.data_);
-        base::swap(size_, other.size_);
-        base::swap(cap_, other.cap_);
+        loia::swap(data_, other.data_);
+        loia::swap(size_, other.size_);
+        loia::swap(cap_, other.cap_);
     }
 
     friend bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept;
@@ -198,7 +198,7 @@ private:
 
 inline void swap(JsonArray &a, JsonArray &b) noexcept { a.swap(b); }
 
-static_assert(sizeof(JsonArray) == 24 && alignof(JsonArray) == 8, "base::JsonArray must be 24 bytes and 8-byte aligned");
+static_assert(sizeof(JsonArray) == 24 && alignof(JsonArray) == 8, "loia::JsonArray must be 24 bytes and 8-byte aligned");
 
 template <>
 struct IsTriviallyRelocatable<JsonArray> : true_type {};
@@ -228,7 +228,7 @@ struct JsonObject {
     JsonObject(const JsonObject &other);
 
     constexpr JsonObject(JsonObject &&other) noexcept
-        : data_(base::exchange(other.data_, nullptr)), size_(base::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
+        : data_(loia::exchange(other.data_, nullptr)), size_(loia::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
         other.cap_and_flags_ &= kSortedFlag;
     }
 
@@ -287,9 +287,9 @@ struct JsonObject {
     void deduplicate();
 
     void swap(JsonObject &other) noexcept {
-        base::swap(data_, other.data_);
-        base::swap(size_, other.size_);
-        base::swap(cap_and_flags_, other.cap_and_flags_);
+        loia::swap(data_, other.data_);
+        loia::swap(size_, other.size_);
+        loia::swap(cap_and_flags_, other.cap_and_flags_);
     }
 
     friend bool operator==(const JsonObject &lhs, const JsonObject &rhs) noexcept;
@@ -313,7 +313,7 @@ private:
 
 inline void swap(JsonObject &a, JsonObject &b) noexcept { a.swap(b); }
 
-static_assert(sizeof(JsonObject) == 24 && alignof(JsonObject) == 8, "base::JsonObject must be 24 bytes and 8-byte aligned");
+static_assert(sizeof(JsonObject) == 24 && alignof(JsonObject) == 8, "loia::JsonObject must be 24 bytes and 8-byte aligned");
 
 template <>
 struct IsTriviallyRelocatable<JsonObject> : true_type {};
@@ -351,16 +351,16 @@ struct Json {
         storage_.d = static_cast<f64>(v);
     }
 
-    Json(String s) noexcept : kind_(JsonKind::String) { base::construct_at(&storage_.s, base::move(s)); }
+    Json(String s) noexcept : kind_(JsonKind::String) { loia::construct_at(&storage_.s, loia::move(s)); }
 
-    Json(StrView sv) : kind_(JsonKind::String) { base::construct_at(&storage_.s, sv); }
+    Json(StrView sv) : kind_(JsonKind::String) { loia::construct_at(&storage_.s, sv); }
 
     Json(const char *s) {
         if (!s) {
             kind_ = JsonKind::Null;
         } else {
             kind_ = JsonKind::String;
-            base::construct_at(&storage_.s, s);
+            loia::construct_at(&storage_.s, s);
         }
     }
 
@@ -368,12 +368,12 @@ struct Json {
         requires(!SameAs<remove_cvref_t<S>, Json> && !SameAs<remove_cvref_t<S>, String> && !SameAs<remove_cvref_t<S>, StrView> &&
                  !is_pointer_v<remove_cvref_t<S>> && !is_array_v<remove_cvref_t<S>> && ConvertibleTo<const S &, StrView>)
     Json(const S &s) : kind_(JsonKind::String) {
-        base::construct_at(&storage_.s, StrView(s));
+        loia::construct_at(&storage_.s, StrView(s));
     }
 
-    Json(JsonArray arr) noexcept : kind_(JsonKind::Array) { base::construct_at(&storage_.arr, base::move(arr)); }
+    Json(JsonArray arr) noexcept : kind_(JsonKind::Array) { loia::construct_at(&storage_.arr, loia::move(arr)); }
 
-    Json(JsonObject obj) noexcept : kind_(JsonKind::Object) { base::construct_at(&storage_.obj, base::move(obj)); }
+    Json(JsonObject obj) noexcept : kind_(JsonKind::Object) { loia::construct_at(&storage_.obj, loia::move(obj)); }
 
     Json(const Json &other);
     Json(Json &&other) noexcept;
@@ -390,21 +390,21 @@ struct Json {
     [[nodiscard]] static Json array() noexcept {
         Json j;
         j.kind_ = JsonKind::Array;
-        base::construct_at(&j.storage_.arr);
+        loia::construct_at(&j.storage_.arr);
         return j;
     }
 
     [[nodiscard]] static Json object() noexcept {
         Json j;
         j.kind_ = JsonKind::Object;
-        base::construct_at(&j.storage_.obj);
+        loia::construct_at(&j.storage_.obj);
         return j;
     }
 
     [[nodiscard]] static Json sorted_object() noexcept {
         Json j;
         j.kind_ = JsonKind::Object;
-        base::construct_at(&j.storage_.obj, JsonObject::sorted());
+        loia::construct_at(&j.storage_.obj, JsonObject::sorted());
         return j;
     }
 
@@ -556,16 +556,16 @@ struct Json {
     template <class F>
     decltype(auto) visit(F &&fn) const {
         switch (kind_) {
-            case JsonKind::Null: return base::invoke(base::forward<F>(fn), nullptr);
-            case JsonKind::Bool: return base::invoke(base::forward<F>(fn), bool(storage_.b));
-            case JsonKind::Int: return base::invoke(base::forward<F>(fn), i64(storage_.i));
-            case JsonKind::Uint: return base::invoke(base::forward<F>(fn), u64(storage_.u));
-            case JsonKind::Double: return base::invoke(base::forward<F>(fn), f64(storage_.d));
-            case JsonKind::String: return base::invoke(base::forward<F>(fn), static_cast<const String &>(storage_.s));
-            case JsonKind::Array: return base::invoke(base::forward<F>(fn), static_cast<const JsonArray &>(storage_.arr));
-            case JsonKind::Object: return base::invoke(base::forward<F>(fn), static_cast<const JsonObject &>(storage_.obj));
+            case JsonKind::Null: return loia::invoke(loia::forward<F>(fn), nullptr);
+            case JsonKind::Bool: return loia::invoke(loia::forward<F>(fn), bool(storage_.b));
+            case JsonKind::Int: return loia::invoke(loia::forward<F>(fn), i64(storage_.i));
+            case JsonKind::Uint: return loia::invoke(loia::forward<F>(fn), u64(storage_.u));
+            case JsonKind::Double: return loia::invoke(loia::forward<F>(fn), f64(storage_.d));
+            case JsonKind::String: return loia::invoke(loia::forward<F>(fn), static_cast<const String &>(storage_.s));
+            case JsonKind::Array: return loia::invoke(loia::forward<F>(fn), static_cast<const JsonArray &>(storage_.arr));
+            case JsonKind::Object: return loia::invoke(loia::forward<F>(fn), static_cast<const JsonObject &>(storage_.obj));
         }
-        base::unreachable();
+        loia::unreachable();
     }
 
     template <class F>
@@ -573,17 +573,17 @@ struct Json {
         switch (kind_) {
             case JsonKind::Null: {
                 nullptr_t n = nullptr;
-                return base::invoke(base::forward<F>(fn), n);
+                return loia::invoke(loia::forward<F>(fn), n);
             }
-            case JsonKind::Bool: return base::invoke(base::forward<F>(fn), storage_.b);
-            case JsonKind::Int: return base::invoke(base::forward<F>(fn), storage_.i);
-            case JsonKind::Uint: return base::invoke(base::forward<F>(fn), storage_.u);
-            case JsonKind::Double: return base::invoke(base::forward<F>(fn), storage_.d);
-            case JsonKind::String: return base::invoke(base::forward<F>(fn), storage_.s);
-            case JsonKind::Array: return base::invoke(base::forward<F>(fn), storage_.arr);
-            case JsonKind::Object: return base::invoke(base::forward<F>(fn), storage_.obj);
+            case JsonKind::Bool: return loia::invoke(loia::forward<F>(fn), storage_.b);
+            case JsonKind::Int: return loia::invoke(loia::forward<F>(fn), storage_.i);
+            case JsonKind::Uint: return loia::invoke(loia::forward<F>(fn), storage_.u);
+            case JsonKind::Double: return loia::invoke(loia::forward<F>(fn), storage_.d);
+            case JsonKind::String: return loia::invoke(loia::forward<F>(fn), storage_.s);
+            case JsonKind::Array: return loia::invoke(loia::forward<F>(fn), storage_.arr);
+            case JsonKind::Object: return loia::invoke(loia::forward<F>(fn), storage_.obj);
         }
-        base::unreachable();
+        loia::unreachable();
     }
 
     void swap(Json &other) noexcept;
@@ -619,7 +619,7 @@ private:
 
 inline void swap(Json &a, Json &b) noexcept { a.swap(b); }
 
-static_assert(sizeof(Json) == 32 && alignof(Json) == 8, "base::Json must be 32 bytes and 8-byte aligned on 64-bit platforms");
+static_assert(sizeof(Json) == 32 && alignof(Json) == 8, "loia::Json must be 32 bytes and 8-byte aligned on 64-bit platforms");
 
 template <>
 struct IsTriviallyRelocatable<Json> : true_type {};
@@ -726,8 +726,8 @@ struct JsonRef {
     // Dispatches nullptr_t (when missing or Null), bool, i64, u64, f64, const String &, const JsonArray &, or const JsonObject &.
     template <class F>
     decltype(auto) visit(F &&fn) const {
-        if (!ptr_) return base::invoke(base::forward<F>(fn), nullptr);
-        return ptr_->visit(base::forward<F>(fn));
+        if (!ptr_) return loia::invoke(loia::forward<F>(fn), nullptr);
+        return ptr_->visit(loia::forward<F>(fn));
     }
 
 private:
@@ -735,7 +735,7 @@ private:
 };
 
 static_assert(sizeof(JsonRef) == 8 && alignof(JsonRef) == 8 && is_trivially_copyable_v<JsonRef>,
-              "base::JsonRef must be an 8-byte trivially copyable pointer wrapper");
+              "loia::JsonRef must be an 8-byte trivially copyable pointer wrapper");
 
 inline JsonRef Json::ref() const & noexcept { return JsonRef(*this); }
 
@@ -792,30 +792,30 @@ template <class... Args>
     requires(is_constructible_v<Json, Args &&...>)
 inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
     if (size_ < cap_) [[likely]] {
-        Json *slot = base::construct_at(data_ + size_, base::forward<Args>(args)...);
+        Json *slot = loia::construct_at(data_ + size_, loia::forward<Args>(args)...);
         ++size_;
         return *slot;
     }
-    return emplace_back_slow(base::forward<Args>(args)...);
+    return emplace_back_slow(loia::forward<Args>(args)...);
 }
 
 template <class... Args>
     requires(is_constructible_v<Json, Args &&...>)
 [[gnu::noinline]] JsonArray::reference JsonArray::emplace_back_slow(Args &&...args) {
     const usize new_cap = grow_capacity(size_ + 1);
-    if (new_cap == 0) base::oom_abort();
-    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
-    if (!mem) base::oom_abort();
+    if (new_cap == 0) loia::oom_abort();
+    void *mem = loia::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
+    if (!mem) loia::oom_abort();
     Json *new_data = static_cast<Json *>(mem);
-    auto guard = base::make_defer([new_data, new_cap]() noexcept { base::free_bytes(new_data, new_cap * sizeof(Json), alignof(Json)); });
-    Json *slot = base::construct_at(new_data + size_, base::forward<Args>(args)...);
+    auto guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(Json), alignof(Json)); });
+    Json *slot = loia::construct_at(new_data + size_, loia::forward<Args>(args)...);
     guard.dismiss();
     for (usize i = 0; i < size_; ++i) {
-        base::construct_at(new_data + i, base::move(data_[i]));
-        base::destroy_at(data_ + i);
+        loia::construct_at(new_data + i, loia::move(data_[i]));
+        loia::destroy_at(data_ + i);
     }
     if (data_) {
-        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+        loia::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
     }
     data_ = new_data;
     cap_ = new_cap;
@@ -848,7 +848,7 @@ inline const Json *JsonObject::find_value(StrView key) const noexcept {
 
 inline bool JsonObject::contains(StrView key) const noexcept { return find(key) != end(); }
 
-inline Json &JsonObject::set(StrView key, Json value) { return insert_or_assign(key, base::move(value)); }
+inline Json &JsonObject::set(StrView key, Json value) { return insert_or_assign(key, loia::move(value)); }
 
 constexpr usize JsonObject::max_size() noexcept {
     constexpr usize by_bytes = static_cast<usize>(-1) / sizeof(value_type);
@@ -985,7 +985,7 @@ struct JsonWriter {
         ArrayScope(const ArrayScope &) = delete;
         ArrayScope &operator=(const ArrayScope &) = delete;
 
-        ArrayScope(ArrayScope &&other) noexcept : w_(base::exchange(other.w_, nullptr)) {}
+        ArrayScope(ArrayScope &&other) noexcept : w_(loia::exchange(other.w_, nullptr)) {}
 
         ArrayScope &operator=(ArrayScope &&) = delete;
 
@@ -1003,7 +1003,7 @@ struct JsonWriter {
         ObjectScope(const ObjectScope &) = delete;
         ObjectScope &operator=(const ObjectScope &) = delete;
 
-        ObjectScope(ObjectScope &&other) noexcept : w_(base::exchange(other.w_, nullptr)) {}
+        ObjectScope(ObjectScope &&other) noexcept : w_(loia::exchange(other.w_, nullptr)) {}
 
         ObjectScope &operator=(ObjectScope &&) = delete;
 
@@ -1024,7 +1024,7 @@ struct JsonWriter {
 
     JsonWriter(JsonWriter &&other) noexcept
         : opts_(other.opts_), owned_(detach_for_move(other)), out_(other.out_ == &other.owned_ ? &owned_ : other.out_),
-          stack_(base::move(other.stack_)), after_key_(base::exchange(other.after_key_, false)) {
+          stack_(loia::move(other.stack_)), after_key_(loia::exchange(other.after_key_, false)) {
         other.out_ = &other.owned_;
     }
 
@@ -1035,10 +1035,10 @@ struct JsonWriter {
         other.cur_ = {};
         other.fast_depth_ = 0;
         opts_ = other.opts_;
-        owned_ = base::move(other.owned_);
+        owned_ = loia::move(other.owned_);
         out_ = (other.out_ == &other.owned_) ? &owned_ : other.out_;
-        stack_ = base::move(other.stack_);
-        after_key_ = base::exchange(other.after_key_, false);
+        stack_ = loia::move(other.stack_);
+        after_key_ = loia::exchange(other.after_key_, false);
         other.out_ = &other.owned_;
         return *this;
     }
@@ -1094,7 +1094,7 @@ private:
     static StrBuf &&detach_for_move(JsonWriter &other) noexcept {
         other.cur_ = {};
         other.fast_depth_ = 0;
-        return base::move(other.owned_);
+        return loia::move(other.owned_);
     }
 
     void attach_cursor() noexcept;
@@ -1139,7 +1139,7 @@ enum class JsonFieldKind : u8 {
     U64,
     F32,
     F64,
-    BaseString,
+    LoiaString,
     OptBool,
     OptI32,
     OptI64,
@@ -1147,14 +1147,14 @@ enum class JsonFieldKind : u8 {
     OptU64,
     OptF32,
     OptF64,
-    OptBaseString,
+    OptLoiaString,
     NestedObject,
     OptNestedObject,
     VecNestedObject,
     VecI32,
     VecI64,
     VecF64,
-    VecBaseString,
+    VecLoiaString,
 };
 
 struct JsonObjectDesc;
@@ -1205,4 +1205,4 @@ void encode_object(JsonWriter &w, const JsonObjectDesc &desc, const void *obj);
 
 } // namespace detail
 
-} // namespace base
+} // namespace loia

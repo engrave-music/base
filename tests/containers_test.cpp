@@ -1,12 +1,12 @@
 #include <string>
 #include <string_view>
 
-#include <base/box.h>
-#include <base/optional.h>
-#include <base/small_vec.h>
-#include <base/string.h>
-#include <base/vec.h>
 #include <gtest/gtest.h>
+#include <loia/box.h>
+#include <loia/optional.h>
+#include <loia/small_vec.h>
+#include <loia/string.h>
+#include <loia/vec.h>
 
 namespace {
 
@@ -96,48 +96,48 @@ struct SelfRef {
 };
 
 struct alignas(64) Aligned64 {
-    base::u64 data[8]{};
+    loia::u64 data[8]{};
 
-    explicit Aligned64(base::u64 v = 0) noexcept {
-        for (int i = 0; i < 8; ++i) data[i] = v + static_cast<base::u64>(i);
+    explicit Aligned64(loia::u64 v = 0) noexcept {
+        for (int i = 0; i < 8; ++i) data[i] = v + static_cast<loia::u64>(i);
     }
 };
 
 struct NonTrivialCopyItem {
-    base::String label;
+    loia::String label;
     int tag = 0;
 
-    NonTrivialCopyItem(base::StrView s, int t) : label(s), tag(t) {}
+    NonTrivialCopyItem(loia::StrView s, int t) : label(s), tag(t) {}
 };
 
 // Static layout & relocation trait assertions.
-static_assert(sizeof(base::Vec<int>) == 24);
-static_assert(sizeof(base::Vec<SelfRef>) == 24);
-static_assert(sizeof(base::String) == 24);
+static_assert(sizeof(loia::Vec<int>) == 24);
+static_assert(sizeof(loia::Vec<SelfRef>) == 24);
+static_assert(sizeof(loia::String) == 24);
 
-static_assert(base::TriviallyRelocatable<RelocSentinel>);
-static_assert(!base::TriviallyRelocatable<SelfRef>);
-static_assert(base::TriviallyRelocatable<base::Vec<int>>);
-static_assert(base::TriviallyRelocatable<base::Vec<SelfRef>>);
-static_assert(base::TriviallyRelocatable<base::String>);
-static_assert(base::TriviallyRelocatable<base::SmallVec<int, 4>>);
-static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
-static_assert(base::TriviallyRelocatable<base::SmallVec<RelocSentinel, 4>>);
-static_assert(!base::TriviallyRelocatable<base::SmallVec<SelfRef, 4>>);
-static_assert(base::TriviallyRelocatable<base::Vec<base::Box<int>>>);
-static_assert(!base::Copyable<base::Vec<base::Box<int>>>);
-static_assert(!base::Copyable<base::SmallVec<base::Box<int>, 4>>);
-static_assert(!base::is_constructible_v<base::String, base::nullptr_t>);
+static_assert(loia::TriviallyRelocatable<RelocSentinel>);
+static_assert(!loia::TriviallyRelocatable<SelfRef>);
+static_assert(loia::TriviallyRelocatable<loia::Vec<int>>);
+static_assert(loia::TriviallyRelocatable<loia::Vec<SelfRef>>);
+static_assert(loia::TriviallyRelocatable<loia::String>);
+static_assert(loia::TriviallyRelocatable<loia::SmallVec<int, 4>>);
+static_assert(loia::TriviallyRelocatable<loia::SmallVec<loia::String, 4>>);
+static_assert(loia::TriviallyRelocatable<loia::SmallVec<RelocSentinel, 4>>);
+static_assert(!loia::TriviallyRelocatable<loia::SmallVec<SelfRef, 4>>);
+static_assert(loia::TriviallyRelocatable<loia::Vec<loia::Box<int>>>);
+static_assert(!loia::Copyable<loia::Vec<loia::Box<int>>>);
+static_assert(!loia::Copyable<loia::SmallVec<loia::Box<int>, 4>>);
+static_assert(!loia::is_constructible_v<loia::String, loia::nullptr_t>);
 
-// Constexpr empty default construction and destruction (required for <base/reflect.h> exemplar DTOs),
+// Constexpr empty default construction and destruction (required for <loia/reflect.h> exemplar DTOs),
 // plus short-literal constexpr String member defaults.
 struct ConstexprDto {
-    base::String s;
-    base::String fmt = "mscz";
-    base::String max_sso = "01234567890123456789012";
-    base::Vec<int> v;
-    base::SmallVec<int, 4> sv;
-    base::Optional<base::String> o;
+    loia::String s;
+    loia::String fmt = "mscz";
+    loia::String max_sso = "01234567890123456789012";
+    loia::Vec<int> v;
+    loia::SmallVec<int, 4> sv;
+    loia::Optional<loia::String> o;
 };
 
 inline constexpr ConstexprDto k_constexpr_dto_exemplar{};
@@ -158,23 +158,23 @@ static_assert(k_constexpr_dto_exemplar.sv.size() == 0);
 static_assert(!k_constexpr_dto_exemplar.o.has_value());
 
 // Ambiguous (count, val) constructors are deleted in favor of Vec::filled / SmallVec::filled / String::repeated.
-static_assert(!base::is_constructible_v<base::Vec<int>, base::usize, const int &>);
-static_assert(!base::is_constructible_v<base::SmallVec<int, 4>, base::usize, const int &>);
-static_assert(!base::is_constructible_v<base::String, base::usize, char>);
+static_assert(!loia::is_constructible_v<loia::Vec<int>, loia::usize, const int &>);
+static_assert(!loia::is_constructible_v<loia::SmallVec<int, 4>, loia::usize, const int &>);
+static_assert(!loia::is_constructible_v<loia::String, loia::usize, char>);
 
 template <class T>
 concept HasNpos = requires { T::npos; };
 
-static_assert(!HasNpos<base::String>);
+static_assert(!HasNpos<loia::String>);
 
 template <class S>
-concept HasCountCharAppend = requires(S &s) { s.append(base::usize(3), 'x'); };
+concept HasCountCharAppend = requires(S &s) { s.append(loia::usize(3), 'x'); };
 
 template <class S>
-concept HasCountCharAssign = requires(S &s) { s.assign(base::usize(3), 'x'); };
+concept HasCountCharAssign = requires(S &s) { s.assign(loia::usize(3), 'x'); };
 
-static_assert(!HasCountCharAppend<base::String>);
-static_assert(!HasCountCharAssign<base::String>);
+static_assert(!HasCountCharAppend<loia::String>);
+static_assert(!HasCountCharAssign<loia::String>);
 
 // Copy-constructible but non-copy-assignable element type (const member).
 struct ConstMemberElem {
@@ -183,15 +183,15 @@ struct ConstMemberElem {
     explicit ConstMemberElem(int v) noexcept : x(v) {}
 };
 
-static_assert(base::is_copy_constructible_v<ConstMemberElem>);
-static_assert(!base::is_copy_assignable_v<ConstMemberElem>);
-static_assert(base::is_copy_constructible_v<base::Vec<ConstMemberElem>>);
-static_assert(base::is_copy_assignable_v<base::Vec<ConstMemberElem>>);
-static_assert(base::is_copy_constructible_v<base::SmallVec<ConstMemberElem, 4>>);
-static_assert(base::is_copy_assignable_v<base::SmallVec<ConstMemberElem, 4>>);
+static_assert(loia::is_copy_constructible_v<ConstMemberElem>);
+static_assert(!loia::is_copy_assignable_v<ConstMemberElem>);
+static_assert(loia::is_copy_constructible_v<loia::Vec<ConstMemberElem>>);
+static_assert(loia::is_copy_assignable_v<loia::Vec<ConstMemberElem>>);
+static_assert(loia::is_copy_constructible_v<loia::SmallVec<ConstMemberElem, 4>>);
+static_assert(loia::is_copy_assignable_v<loia::SmallVec<ConstMemberElem, 4>>);
 
 TEST(VecTest, BasicGrowthAndOperations) {
-    base::Vec<int> v;
+    loia::Vec<int> v;
     EXPECT_TRUE(v.empty());
     EXPECT_EQ(v.size(), 0u);
     EXPECT_EQ(v.capacity(), 0u);
@@ -201,21 +201,21 @@ TEST(VecTest, BasicGrowthAndOperations) {
     EXPECT_EQ(v.size(), 1u);
     EXPECT_EQ(v.capacity(), 8u); // sizeof(int) <= 8 initial jump to 8
     EXPECT_EQ(v[0], 10);
-    static_assert(base::SameAs<decltype(v.get(0)), base::Optional<int &>>);
+    static_assert(loia::SameAs<decltype(v.get(0)), loia::Optional<int &>>);
     ASSERT_TRUE(v.get(0).has_value());
     EXPECT_EQ(*v.get(0), 10);
     *v.get(0) = 15;
     EXPECT_EQ(v[0], 15);
     *v.get(0) = 10;
-    const base::Vec<int> &cv = v;
-    static_assert(base::SameAs<decltype(cv.get(0)), base::Optional<const int &>>);
+    const loia::Vec<int> &cv = v;
+    static_assert(loia::SameAs<decltype(cv.get(0)), loia::Optional<const int &>>);
     ASSERT_TRUE(cv.get(0).has_value());
     EXPECT_EQ(*cv.get(0), 10);
     EXPECT_FALSE(v.get(1).has_value());
     EXPECT_EQ(v.span().size(), 1u);
     EXPECT_EQ(cv.span().size(), 1u);
-    base::Span<int> implicit_sp = v;
-    base::Span<const int> implicit_csp = cv;
+    loia::Span<int> implicit_sp = v;
+    loia::Span<const int> implicit_csp = cv;
     EXPECT_EQ(implicit_sp[0], 10);
     EXPECT_EQ(implicit_csp[0], 10);
 
@@ -238,28 +238,28 @@ TEST(VecTest, BasicGrowthAndOperations) {
     v.shrink_to_fit();
     EXPECT_EQ(v.capacity(), 7u);
 
-    base::Vec<int> copy = v;
+    loia::Vec<int> copy = v;
     EXPECT_EQ(copy, v);
     copy[0] = 999;
     EXPECT_NE(copy, v);
     EXPECT_LT(v, copy);
     EXPECT_GT(copy, v);
 
-    base::Vec<int> moved = base::move(copy);
+    loia::Vec<int> moved = loia::move(copy);
     EXPECT_TRUE(copy.empty());
     EXPECT_EQ(copy.data(), nullptr);
     EXPECT_EQ(moved[0], 999);
 }
 
 TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
-    auto v = base::Vec<int>::of(1, 2, 3, 4);
+    auto v = loia::Vec<int>::of(1, 2, 3, 4);
     EXPECT_EQ(v.size(), 4u);
     EXPECT_EQ(v[0], 1);
     EXPECT_EQ(v[3], 4);
 
-    auto empty_vec = base::Vec<int>::of();
+    auto empty_vec = loia::Vec<int>::of();
     EXPECT_TRUE(empty_vec.empty());
-    auto empty_sv = base::SmallVec<int, 4>::of();
+    auto empty_sv = loia::SmallVec<int, 4>::of();
     EXPECT_TRUE(empty_sv.empty());
     EXPECT_FALSE(empty_sv.is_heap());
 
@@ -269,85 +269,85 @@ TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
         int b;
     };
 
-    base::Vec<int PtmHost::*> ptm_vec(4);
+    loia::Vec<int PtmHost::*> ptm_vec(4);
     for (auto pm : ptm_vec) {
         EXPECT_EQ(pm, nullptr);
     }
-    base::SmallVec<int PtmHost::*, 2> ptm_sv(4);
+    loia::SmallVec<int PtmHost::*, 2> ptm_sv(4);
     for (auto pm : ptm_sv) {
         EXPECT_EQ(pm, nullptr);
     }
 
     // Copy-constructible non-copy-assignable elements work in Vec and SmallVec.
-    base::Vec<ConstMemberElem> cm_vec;
+    loia::Vec<ConstMemberElem> cm_vec;
     cm_vec.emplace_back(11);
     cm_vec.emplace_back(22);
-    base::Vec<ConstMemberElem> cm_copy = cm_vec;
-    base::Vec<ConstMemberElem> cm_assigned;
+    loia::Vec<ConstMemberElem> cm_copy = cm_vec;
+    loia::Vec<ConstMemberElem> cm_assigned;
     cm_assigned = cm_copy;
     ASSERT_EQ(cm_assigned.size(), 2u);
     EXPECT_EQ(cm_assigned[0].x, 11);
     EXPECT_EQ(cm_assigned[1].x, 22);
 
-    base::SmallVec<ConstMemberElem, 2> cm_sv;
+    loia::SmallVec<ConstMemberElem, 2> cm_sv;
     cm_sv.emplace_back(33);
     cm_sv.emplace_back(44);
     cm_sv.emplace_back(55);
-    base::SmallVec<ConstMemberElem, 2> cm_sv_copy = cm_sv;
-    base::SmallVec<ConstMemberElem, 2> cm_sv_assigned;
+    loia::SmallVec<ConstMemberElem, 2> cm_sv_copy = cm_sv;
+    loia::SmallVec<ConstMemberElem, 2> cm_sv_assigned;
     cm_sv_assigned = cm_sv_copy;
     ASSERT_EQ(cm_sv_assigned.size(), 3u);
     EXPECT_EQ(cm_sv_assigned[0].x, 33);
     EXPECT_EQ(cm_sv_assigned[2].x, 55);
 
-    auto filled = base::Vec<int>::filled(3, 7);
-    EXPECT_EQ(filled, base::Vec<int>::of(7, 7, 7));
+    auto filled = loia::Vec<int>::filled(3, 7);
+    EXPECT_EQ(filled, loia::Vec<int>::of(7, 7, 7));
 
-    auto sv_filled_empty = base::SmallVec<int, 4>::filled(0, 9);
+    auto sv_filled_empty = loia::SmallVec<int, 4>::filled(0, 9);
     EXPECT_TRUE(sv_filled_empty.empty());
     EXPECT_FALSE(sv_filled_empty.is_heap());
-    auto sv_filled_inline = base::SmallVec<int, 4>::filled(3, 7);
+    auto sv_filled_inline = loia::SmallVec<int, 4>::filled(3, 7);
     EXPECT_FALSE(sv_filled_inline.is_heap());
-    EXPECT_EQ(sv_filled_inline, (base::SmallVec<int, 4>::of(7, 7, 7)));
-    auto sv_filled_heap = base::SmallVec<int, 4>::filled(6, 5);
+    EXPECT_EQ(sv_filled_inline, (loia::SmallVec<int, 4>::of(7, 7, 7)));
+    auto sv_filled_heap = loia::SmallVec<int, 4>::filled(6, 5);
     EXPECT_TRUE(sv_filled_heap.is_heap());
     ASSERT_EQ(sv_filled_heap.size(), 6u);
     EXPECT_EQ(sv_filled_heap[5], 5);
 
     // SmallVec::get returns Optional<T&> / Optional<const T&>, plus span() & implicit Span conversion.
-    static_assert(base::SameAs<decltype(sv_filled_inline.get(0)), base::Optional<int &>>);
+    static_assert(loia::SameAs<decltype(sv_filled_inline.get(0)), loia::Optional<int &>>);
     ASSERT_TRUE(sv_filled_inline.get(1).has_value());
     *sv_filled_inline.get(1) = 42;
     EXPECT_EQ(sv_filled_inline[1], 42);
     EXPECT_FALSE(sv_filled_inline.get(3).has_value());
     const auto &csv = sv_filled_inline;
-    static_assert(base::SameAs<decltype(csv.get(0)), base::Optional<const int &>>);
+    static_assert(loia::SameAs<decltype(csv.get(0)), loia::Optional<const int &>>);
     EXPECT_EQ(*csv.get(1), 42);
-    base::Span<int> sv_sp = sv_filled_inline;
-    base::Span<const int> sv_csp = csv;
+    loia::Span<int> sv_sp = sv_filled_inline;
+    loia::Span<const int> sv_csp = csv;
     EXPECT_EQ(sv_filled_inline.span().size(), 3u);
     EXPECT_EQ(sv_sp[1], 42);
     EXPECT_EQ(sv_csp[1], 42);
 
     int raw[] = {5, 6, 7};
-    auto from_sp = base::Vec<int>::from_span(base::Span<const int>(raw));
-    EXPECT_EQ(from_sp, base::Vec<int>::of(5, 6, 7));
+    auto from_sp = loia::Vec<int>::from_span(loia::Span<const int>(raw));
+    EXPECT_EQ(from_sp, loia::Vec<int>::of(5, 6, 7));
 
-    base::Vec<int> sized(4);
-    EXPECT_EQ(sized, base::Vec<int>::of(0, 0, 0, 0));
+    loia::Vec<int> sized(4);
+    EXPECT_EQ(sized, loia::Vec<int>::of(0, 0, 0, 0));
 
     v.insert(v.begin() + 2, 99);
-    EXPECT_EQ(v, base::Vec<int>::of(1, 2, 99, 3, 4));
+    EXPECT_EQ(v, loia::Vec<int>::of(1, 2, 99, 3, 4));
 
     auto *after_erase = v.erase(v.begin() + 2);
     EXPECT_EQ(*after_erase, 3);
-    EXPECT_EQ(v, base::Vec<int>::of(1, 2, 3, 4));
+    EXPECT_EQ(v, loia::Vec<int>::of(1, 2, 3, 4));
 
     v.erase(v.begin() + 1, v.begin() + 3);
-    EXPECT_EQ(v, base::Vec<int>::of(1, 4));
+    EXPECT_EQ(v, loia::Vec<int>::of(1, 4));
 
     v.resize(5, 8);
-    EXPECT_EQ(v, base::Vec<int>::of(1, 4, 8, 8, 8));
+    EXPECT_EQ(v, loia::Vec<int>::of(1, 4, 8, 8, 8));
 
     v.resize_for_overwrite(7);
     v[5] = 11;
@@ -356,13 +356,13 @@ TEST(VecTest, FactoriesRangesResizeAndEraseInsert) {
     EXPECT_EQ(v[6], 12);
 
     v.assign(raw, raw + 3);
-    EXPECT_EQ(v, base::Vec<int>::of(5, 6, 7));
+    EXPECT_EQ(v, loia::Vec<int>::of(5, 6, 7));
 }
 
 TEST(VecTest, TriviallyRelocatableZeroMoveCtors) {
     RelocSentinel::reset();
     {
-        base::Vec<RelocSentinel> v;
+        loia::Vec<RelocSentinel> v;
         for (int i = 0; i < 64; ++i) {
             v.emplace_back(i);
         }
@@ -396,15 +396,15 @@ TEST(VecTest, TriviallyRelocatableZeroMoveCtors) {
 TEST(VecTest, SelfRefNonRelocatableInvokesMoveAndDtor) {
     SelfRef::reset();
     {
-        base::Vec<SelfRef> v;
+        loia::Vec<SelfRef> v;
         for (int i = 0; i < 32; ++i) {
             v.emplace_back(i);
         }
         EXPECT_GT(SelfRef::moves, 0);
         EXPECT_EQ(SelfRef::moves, SelfRef::dtors);
         for (int i = 0; i < 32; ++i) {
-            EXPECT_TRUE(v[static_cast<base::usize>(i)].valid());
-            EXPECT_EQ(v[static_cast<base::usize>(i)].value, i);
+            EXPECT_TRUE(v[static_cast<loia::usize>(i)].valid());
+            EXPECT_EQ(v[static_cast<loia::usize>(i)].value, i);
         }
 
         const int moves_before = SelfRef::moves;
@@ -425,7 +425,7 @@ TEST(VecTest, SelfRefNonRelocatableInvokesMoveAndDtor) {
 }
 
 TEST(VecTest, AliasingSafetyAcrossRealloc) {
-    base::Vec<base::String> v;
+    loia::Vec<loia::String> v;
     v.reserve_exact(2);
     v.emplace_back("alpha-long-heap-string-exceeding-23-bytes");
     v.emplace_back("beta");
@@ -452,10 +452,10 @@ TEST(VecTest, AliasingSafetyAcrossRealloc) {
 
     // Self append_range across realloc.
     v.shrink_to_fit();
-    const base::usize prev_size = v.size();
+    const loia::usize prev_size = v.size();
     v.append_range(v.as_span());
     EXPECT_EQ(v.size(), prev_size * 2);
-    for (base::usize i = 0; i < prev_size; ++i) {
+    for (loia::usize i = 0; i < prev_size; ++i) {
         EXPECT_EQ(v[i], v[i + prev_size]);
     }
 
@@ -466,7 +466,7 @@ TEST(VecTest, AliasingSafetyAcrossRealloc) {
     EXPECT_EQ(v[1], "alpha-long-heap-string-exceeding-23-bytes");
 
     // Emplace from member of element inside vector across realloc.
-    base::Vec<NonTrivialCopyItem> items;
+    loia::Vec<NonTrivialCopyItem> items;
     items.reserve_exact(1);
     items.emplace_back("hello-from-element", 1);
     items.emplace_back(items[0].label.view(), 2);
@@ -475,35 +475,35 @@ TEST(VecTest, AliasingSafetyAcrossRealloc) {
 }
 
 TEST(VecTest, MoveOnlyAndOverAlignedAndTryReserve) {
-    base::Vec<base::Box<int>> boxes;
+    loia::Vec<loia::Box<int>> boxes;
     for (int i = 0; i < 20; ++i) {
-        boxes.push_back(base::make_box<int>(i * 3));
+        boxes.push_back(loia::make_box<int>(i * 3));
     }
     EXPECT_EQ(boxes.size(), 20u);
     EXPECT_EQ(*boxes[19], 57);
-    boxes.insert(boxes.begin(), base::make_box<int>(999));
+    boxes.insert(boxes.begin(), loia::make_box<int>(999));
     EXPECT_EQ(*boxes[0], 999);
     boxes.erase(boxes.begin() + 1);
     EXPECT_EQ(*boxes[1], 3);
     boxes.swap_remove(0);
     EXPECT_EQ(*boxes[0], 57);
 
-    base::Vec<Aligned64> aligned;
-    for (base::u64 i = 0; i < 20; ++i) {
+    loia::Vec<Aligned64> aligned;
+    for (loia::u64 i = 0; i < 20; ++i) {
         aligned.emplace_back(i);
-        EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+        EXPECT_EQ(reinterpret_cast<loia::uptr>(aligned.data()) % 64u, 0u);
     }
     EXPECT_EQ(aligned[19].data[7], 26u);
 
-    base::Vec<int> v;
+    loia::Vec<int> v;
     EXPECT_TRUE(v.try_reserve(16));
     EXPECT_GE(v.capacity(), 16u);
-    EXPECT_FALSE(v.try_reserve(base::Vec<int>::max_size() + 1));
-    EXPECT_FALSE(v.try_reserve_exact(base::Vec<int>::max_size() + 1));
+    EXPECT_FALSE(v.try_reserve(loia::Vec<int>::max_size() + 1));
+    EXPECT_FALSE(v.try_reserve_exact(loia::Vec<int>::max_size() + 1));
 }
 
 TEST(SmallVecTest, InlineToHeapAndShrink) {
-    base::SmallVec<int, 4> sv;
+    loia::SmallVec<int, 4> sv;
     EXPECT_FALSE(sv.is_heap());
     EXPECT_EQ(sv.capacity(), 4u);
 
@@ -518,7 +518,7 @@ TEST(SmallVecTest, InlineToHeapAndShrink) {
     EXPECT_EQ(sv.size(), 5u);
     EXPECT_GE(sv.capacity(), 6u);
     for (int i = 0; i < 5; ++i) {
-        EXPECT_EQ(sv[static_cast<base::usize>(i)], i * 10);
+        EXPECT_EQ(sv[static_cast<loia::usize>(i)], i * 10);
     }
 
     sv.pop_back();
@@ -533,7 +533,7 @@ TEST(SmallVecTest, InlineToHeapAndShrink) {
 TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
     RelocSentinel::reset();
     {
-        base::SmallVec<RelocSentinel, 4> sv;
+        loia::SmallVec<RelocSentinel, 4> sv;
         for (int i = 0; i < 20; ++i) {
             sv.emplace_back(i);
         }
@@ -543,7 +543,7 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
         sv.swap_remove(0);
         EXPECT_EQ(RelocSentinel::moves, 0);
 
-        base::SmallVec<RelocSentinel, 4> moved = base::move(sv);
+        loia::SmallVec<RelocSentinel, 4> moved = loia::move(sv);
         EXPECT_EQ(RelocSentinel::moves, 0);
         EXPECT_FALSE(sv.is_heap());
         EXPECT_TRUE(sv.empty());
@@ -552,10 +552,10 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
 
     SelfRef::reset();
     {
-        base::SmallVec<SelfRef, 4> a;
+        loia::SmallVec<SelfRef, 4> a;
         a.emplace_back(1);
         a.emplace_back(2);
-        base::SmallVec<SelfRef, 4> b = base::move(a); // inline -> inline move
+        loia::SmallVec<SelfRef, 4> b = loia::move(a); // inline -> inline move
         EXPECT_GT(SelfRef::moves, 0);
         EXPECT_TRUE(a.empty());
         EXPECT_EQ(b.size(), 2u);
@@ -571,7 +571,7 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
 
         // Swap heap vs inline.
         a.emplace_back(99);
-        base::swap(a, b);
+        loia::swap(a, b);
         EXPECT_TRUE(a.is_heap());
         EXPECT_FALSE(b.is_heap());
         EXPECT_EQ(b.size(), 1u);
@@ -584,7 +584,7 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
     }
 
     // Aliasing on inline -> heap spill!
-    base::SmallVec<base::String, 2> svec;
+    loia::SmallVec<loia::String, 2> svec;
     svec.emplace_back("inline-string-0-that-exceeds-23-bytes");
     svec.emplace_back("s1");
     svec.push_back(svec[0]); // spills from inline to heap while referencing svec[0]
@@ -597,39 +597,39 @@ TEST(SmallVecTest, RelocAndSelfRefAndAliasingAndSwap) {
     EXPECT_EQ(svec[3], svec[0]);
 
     // Over-aligned SmallVec.
-    base::SmallVec<Aligned64, 2> aligned;
+    loia::SmallVec<Aligned64, 2> aligned;
     aligned.emplace_back(1);
     aligned.emplace_back(2);
-    EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+    EXPECT_EQ(reinterpret_cast<loia::uptr>(aligned.data()) % 64u, 0u);
     aligned.emplace_back(3);
     EXPECT_TRUE(aligned.is_heap());
-    EXPECT_EQ(reinterpret_cast<base::uptr>(aligned.data()) % 64u, 0u);
+    EXPECT_EQ(reinterpret_cast<loia::uptr>(aligned.data()) % 64u, 0u);
     EXPECT_EQ(aligned[2].data[0], 3u);
 
     // Move-only SmallVec.
-    base::SmallVec<base::Box<int>, 2> boxes;
-    boxes.push_back(base::make_box<int>(10));
-    boxes.push_back(base::make_box<int>(20));
-    boxes.push_back(base::make_box<int>(30));
+    loia::SmallVec<loia::Box<int>, 2> boxes;
+    boxes.push_back(loia::make_box<int>(10));
+    boxes.push_back(loia::make_box<int>(20));
+    boxes.push_back(loia::make_box<int>(30));
     EXPECT_EQ(*boxes[2], 30);
 }
 
 TEST(VecTest, RetainAndEraseIf) {
     // Empty and no-match fast path.
-    base::Vec<int> v;
+    loia::Vec<int> v;
     EXPECT_EQ(v.erase_if([](int x) { return x > 0; }), 0u);
     v.retain([](int x) { return x > 0; });
     EXPECT_TRUE(v.empty());
 
-    v = base::Vec<int>::of(1, 2, 3, 4, 5, 6, 7, 8);
+    v = loia::Vec<int>::of(1, 2, 3, 4, 5, 6, 7, 8);
     EXPECT_EQ(v.erase_if([](int x) { return x > 100; }), 0u);
     EXPECT_EQ(v.size(), 8u);
 
     EXPECT_EQ(v.erase_if([](int x) { return (x & 1) == 0; }), 4u);
-    EXPECT_EQ(v, base::Vec<int>::of(1, 3, 5, 7));
+    EXPECT_EQ(v, loia::Vec<int>::of(1, 3, 5, 7));
 
     v.retain([](int x) { return x >= 3 && x <= 5; });
-    EXPECT_EQ(v, base::Vec<int>::of(3, 5));
+    EXPECT_EQ(v, loia::Vec<int>::of(3, 5));
 
     v.retain([](int) { return false; });
     EXPECT_TRUE(v.empty());
@@ -637,7 +637,7 @@ TEST(VecTest, RetainAndEraseIf) {
     // Non-trivially-copyable RelocSentinel uses C++23 lifetime-preserving move-assignment (zero copies).
     RelocSentinel::reset();
     {
-        base::Vec<RelocSentinel> rv;
+        loia::Vec<RelocSentinel> rv;
         for (int i = 0; i < 10; ++i) rv.emplace_back(i);
         EXPECT_EQ(rv.erase_if([](const RelocSentinel &r) { return r.value % 3 == 0; }), 4u); // 0, 3, 6, 9
         EXPECT_EQ(RelocSentinel::copies, 0);
@@ -656,14 +656,14 @@ TEST(VecTest, RetainAndEraseIf) {
     EXPECT_EQ(RelocSentinel::dtors, 10);
 
     // Move-only Box<int> works cleanly for both erase_if and retain.
-    base::Vec<base::Box<int>> boxes;
-    for (int i = 0; i < 6; ++i) boxes.push_back(base::make_box<int>(i));
-    EXPECT_EQ(boxes.erase_if([](const base::Box<int> &b) { return *b < 2 || *b == 4; }), 3u);
+    loia::Vec<loia::Box<int>> boxes;
+    for (int i = 0; i < 6; ++i) boxes.push_back(loia::make_box<int>(i));
+    EXPECT_EQ(boxes.erase_if([](const loia::Box<int> &b) { return *b < 2 || *b == 4; }), 3u);
     ASSERT_EQ(boxes.size(), 3u);
     EXPECT_EQ(*boxes[0], 2);
     EXPECT_EQ(*boxes[1], 3);
     EXPECT_EQ(*boxes[2], 5);
-    boxes.retain([](const base::Box<int> &b) { return *b != 3; });
+    boxes.retain([](const loia::Box<int> &b) { return *b != 3; });
     ASSERT_EQ(boxes.size(), 2u);
     EXPECT_EQ(*boxes[0], 2);
     EXPECT_EQ(*boxes[1], 5);
@@ -681,9 +681,9 @@ TEST(VecTest, RetainAndEraseIf) {
         ~MoveOnlyConstMember() noexcept {}
     };
 
-    static_assert(!base::is_trivially_copyable_v<MoveOnlyConstMember>);
-    static_assert(!base::is_move_assignable_v<MoveOnlyConstMember>);
-    base::Vec<MoveOnlyConstMember> moc;
+    static_assert(!loia::is_trivially_copyable_v<MoveOnlyConstMember>);
+    static_assert(!loia::is_move_assignable_v<MoveOnlyConstMember>);
+    loia::Vec<MoveOnlyConstMember> moc;
     for (int i = 0; i < 5; ++i) moc.emplace_back(i);
     EXPECT_EQ(moc.erase_if([](const MoveOnlyConstMember &m) { return (m.x & 1) == 0; }), 3u);
     ASSERT_EQ(moc.size(), 2u);
@@ -693,13 +693,13 @@ TEST(VecTest, RetainAndEraseIf) {
     // Non-trivially-relocatable SelfRef uses move-assign + destroy tail and preserves self pointers.
     SelfRef::reset();
     {
-        base::Vec<SelfRef> sr;
+        loia::Vec<SelfRef> sr;
         for (int i = 0; i < 8; ++i) sr.emplace_back(i);
         const int moves_before = SelfRef::moves;
         EXPECT_EQ(sr.erase_if([](const SelfRef &s) { return s.value % 2 == 1; }), 4u);
         EXPECT_GT(SelfRef::moves, moves_before);
         ASSERT_EQ(sr.size(), 4u);
-        for (base::usize i = 0; i < sr.size(); ++i) {
+        for (loia::usize i = 0; i < sr.size(); ++i) {
             EXPECT_TRUE(sr[i].valid());
             EXPECT_EQ(sr[i].value, static_cast<int>(i * 2));
         }
@@ -714,17 +714,17 @@ TEST(VecTest, RetainAndEraseIf) {
 
 TEST(SmallVecTest, RetainAndEraseIf) {
     // Inline storage.
-    base::SmallVec<int, 4> sv = base::SmallVec<int, 4>::of(10, 20, 30, 40);
+    loia::SmallVec<int, 4> sv = loia::SmallVec<int, 4>::of(10, 20, 30, 40);
     ASSERT_FALSE(sv.is_heap());
     EXPECT_EQ(sv.erase_if([](int x) { return x == 20 || x == 40; }), 2u);
-    EXPECT_EQ(sv, (base::SmallVec<int, 4>::of(10, 30)));
+    EXPECT_EQ(sv, (loia::SmallVec<int, 4>::of(10, 30)));
     sv.retain([](int x) { return x == 30; });
-    EXPECT_EQ(sv, (base::SmallVec<int, 4>::of(30)));
+    EXPECT_EQ(sv, (loia::SmallVec<int, 4>::of(30)));
 
     // Heap storage with non-trivially-copyable RelocSentinel (zero copies, exact dtors).
     RelocSentinel::reset();
     {
-        base::SmallVec<RelocSentinel, 2> rsv;
+        loia::SmallVec<RelocSentinel, 2> rsv;
         for (int i = 0; i < 8; ++i) rsv.emplace_back(i);
         ASSERT_TRUE(rsv.is_heap());
         EXPECT_EQ(rsv.erase_if([](const RelocSentinel &r) { return r.value % 2 == 0; }), 4u);
@@ -744,20 +744,20 @@ TEST(SmallVecTest, RetainAndEraseIf) {
     EXPECT_EQ(RelocSentinel::dtors, 8);
 
     // Move-only Box<int> across heap storage.
-    base::SmallVec<base::Box<int>, 2> sboxes;
-    for (int i = 0; i < 5; ++i) sboxes.push_back(base::make_box<int>(i));
-    EXPECT_EQ(sboxes.erase_if([](const base::Box<int> &b) { return *b % 2 == 0; }), 3u);
+    loia::SmallVec<loia::Box<int>, 2> sboxes;
+    for (int i = 0; i < 5; ++i) sboxes.push_back(loia::make_box<int>(i));
+    EXPECT_EQ(sboxes.erase_if([](const loia::Box<int> &b) { return *b % 2 == 0; }), 3u);
     ASSERT_EQ(sboxes.size(), 2u);
     EXPECT_EQ(*sboxes[0], 1);
     EXPECT_EQ(*sboxes[1], 3);
-    sboxes.retain([](const base::Box<int> &b) { return *b == 3; });
+    sboxes.retain([](const loia::Box<int> &b) { return *b == 3; });
     ASSERT_EQ(sboxes.size(), 1u);
     EXPECT_EQ(*sboxes[0], 3);
 
     // Non-trivially-relocatable SelfRef (inline and heap).
     SelfRef::reset();
     {
-        base::SmallVec<SelfRef, 3> sr;
+        loia::SmallVec<SelfRef, 3> sr;
         for (int i = 0; i < 6; ++i) sr.emplace_back(i);
         ASSERT_TRUE(sr.is_heap());
         EXPECT_EQ(sr.erase_if([](const SelfRef &s) { return s.value < 2 || s.value == 4; }), 3u);
@@ -770,21 +770,21 @@ TEST(SmallVecTest, RetainAndEraseIf) {
 }
 
 TEST(StringTest, SsoBoundariesAndNullTermination) {
-    base::String empty;
+    loia::String empty;
     EXPECT_TRUE(empty.empty());
     EXPECT_EQ(empty.size(), 0u);
     EXPECT_EQ(empty.length(), 0u);
     EXPECT_EQ(empty.capacity(), 23u);
     EXPECT_EQ(empty.c_str()[0], '\0');
 
-    const base::usize lens[] = {0, 1, 2, 15, 22, 23, 24, 25, 31, 32, 33, 64, 1000};
-    for (base::usize len : lens) {
+    const loia::usize lens[] = {0, 1, 2, 15, 22, 23, 24, 25, 31, 32, 33, 64, 1000};
+    for (loia::usize len : lens) {
         std::string expected(len, 'a');
-        for (base::usize i = 0; i < len; ++i) {
+        for (loia::usize i = 0; i < len; ++i) {
             expected[i] = static_cast<char>('a' + (i % 26));
         }
 
-        base::String s(expected.data(), expected.size());
+        loia::String s(expected.data(), expected.size());
         EXPECT_EQ(s.size(), len);
         EXPECT_EQ(s.c_str()[len], '\0');
         EXPECT_EQ(s, expected);
@@ -795,7 +795,7 @@ TEST(StringTest, SsoBoundariesAndNullTermination) {
         }
 
         // Incremental push_back crossing SSO boundary at 23 -> 24.
-        base::String inc;
+        loia::String inc;
         for (char c : expected) {
             inc.push_back(c);
         }
@@ -804,9 +804,9 @@ TEST(StringTest, SsoBoundariesAndNullTermination) {
         EXPECT_EQ(inc, s);
 
         // Copy & move preserve exact contents.
-        base::String cp = s;
+        loia::String cp = s;
         EXPECT_EQ(cp, s);
-        base::String mv = base::move(cp);
+        loia::String mv = loia::move(cp);
         EXPECT_TRUE(cp.empty());
         EXPECT_EQ(cp.c_str()[0], '\0');
         EXPECT_EQ(mv, s);
@@ -814,21 +814,21 @@ TEST(StringTest, SsoBoundariesAndNullTermination) {
     }
 
     // Shrink back from heap to SSO, plus String::repeated for 0, SSO, and heap counts.
-    EXPECT_EQ(base::String::repeated('x', 0), "");
-    EXPECT_EQ(base::String::repeated('x', 0).capacity(), 23u);
-    base::String s = base::String::repeated('x', 100);
+    EXPECT_EQ(loia::String::repeated('x', 0), "");
+    EXPECT_EQ(loia::String::repeated('x', 0).capacity(), 23u);
+    loia::String s = loia::String::repeated('x', 100);
     EXPECT_GE(s.capacity(), 100u);
     s.resize(23);
     s.shrink_to_fit();
     EXPECT_EQ(s.size(), 23u);
     EXPECT_EQ(s.capacity(), 23u);
     EXPECT_EQ(s.c_str()[23], '\0');
-    EXPECT_EQ(s, base::String::repeated('x', 23));
+    EXPECT_EQ(s, loia::String::repeated('x', 23));
 }
 
 TEST(StringTest, AliasingAppendAssignAndOperators) {
     // Self-append inside SSO.
-    base::String s = "abc";
+    loia::String s = "abc";
     s.append(s);
     EXPECT_EQ(s, "abcabc");
     EXPECT_EQ(s.capacity(), 23u);
@@ -854,9 +854,9 @@ TEST(StringTest, AliasingAppendAssignAndOperators) {
     EXPECT_EQ(s, "234567");
 
     // Concatenation operators.
-    base::String a = "hello";
-    base::StrView sep = ", ";
-    base::String b = "world";
+    loia::String a = "hello";
+    loia::StrView sep = ", ";
+    loia::String b = "world";
     EXPECT_EQ(a + sep + b + '!', "hello, world!");
     EXPECT_EQ('[' + a + ']', "[hello]");
     EXPECT_EQ(sep + b, ", world");
@@ -867,49 +867,49 @@ TEST(StringTest, AliasingAppendAssignAndOperators) {
     // Heterogeneous comparisons with StrView, const char*, std::string_view.
     EXPECT_EQ(a, "hello");
     EXPECT_EQ("hello", a);
-    EXPECT_EQ(a, base::StrView("hello"));
-    EXPECT_EQ(base::StrView("hello"), a);
+    EXPECT_EQ(a, loia::StrView("hello"));
+    EXPECT_EQ(loia::StrView("hello"), a);
     EXPECT_EQ(a, std::string_view("hello"));
     EXPECT_NE(a, "world");
     EXPECT_LT(a, "world");
     EXPECT_GT("world", a);
-    EXPECT_LE(a, base::StrView("hello"));
-    EXPECT_GE(base::StrView("hello"), a);
+    EXPECT_LE(a, loia::StrView("hello"));
+    EXPECT_GE(loia::StrView("hello"), a);
 }
 
 TEST(StringTest, SearchSubstrHashAndResize) {
-    base::String s = "engrave::base::String";
+    loia::String s = "engrave::loia::String";
     EXPECT_TRUE(s.starts_with("engrave"));
     EXPECT_TRUE(s.starts_with('e'));
     EXPECT_TRUE(s.ends_with("String"));
     EXPECT_TRUE(s.ends_with('g'));
-    EXPECT_TRUE(s.contains("base"));
+    EXPECT_TRUE(s.contains("loia"));
     EXPECT_TRUE(s.contains(':'));
-    static_assert(base::SameAs<decltype(s.find("base")), base::Optional<base::usize>>);
-    static_assert(base::SameAs<decltype(s.rfind(':')), base::Optional<base::usize>>);
-    EXPECT_EQ(s.find("base"), 9u);
-    EXPECT_EQ(s.find("missing"), base::nullopt);
+    static_assert(loia::SameAs<decltype(s.find("loia")), loia::Optional<loia::usize>>);
+    static_assert(loia::SameAs<decltype(s.rfind(':')), loia::Optional<loia::usize>>);
+    EXPECT_EQ(s.find("loia"), 9u);
+    EXPECT_EQ(s.find("missing"), loia::nullopt);
     EXPECT_EQ(s.rfind(':'), 14u);
     EXPECT_EQ(s.rfind(':', 10), 8u);
     EXPECT_EQ(s.rfind("::", 7), 7u);
-    EXPECT_EQ(s.rfind("::", 6), base::nullopt);
+    EXPECT_EQ(s.rfind("::", 6), loia::nullopt);
     EXPECT_EQ(s.find_first_of(":S"), 7u);
     EXPECT_EQ(s.find_last_of(":S"), 15u);
     EXPECT_EQ(s.find_last_of(":S", 14), 14u);
     EXPECT_EQ(s.find_first_not_of("engrav"), 7u);
     EXPECT_EQ(s.find_last_not_of("gni"), 17u);
-    EXPECT_EQ(s.substr(9, 4), "base");
-    EXPECT_EQ(s.substr(9), "base::String");
-    EXPECT_EQ(s.substr(9, 999), "base::String");
+    EXPECT_EQ(s.substr(9, 4), "loia");
+    EXPECT_EQ(s.substr(9), "loia::String");
+    EXPECT_EQ(s.substr(9, 999), "loia::String");
     EXPECT_EQ(s.substr(s.size()), "");
     EXPECT_EQ(s.hash(), s.view().hash());
-    EXPECT_EQ(base::String("foobar").hash(), 0x85944171f73967e8ULL);
+    EXPECT_EQ(loia::String("foobar").hash(), 0x85944171f73967e8ULL);
 
     // Implicit operator StrView and span() accessors.
-    base::StrView implicit_sv = s;
-    EXPECT_EQ(implicit_sv, "engrave::base::String");
+    loia::StrView implicit_sv = s;
+    EXPECT_EQ(implicit_sv, "engrave::loia::String");
     EXPECT_EQ(s.span().size(), s.size());
-    const base::String &cs = s;
+    const loia::String &cs = s;
     EXPECT_EQ(cs.span().size(), s.size());
 
     s.pop_back();
@@ -924,15 +924,15 @@ TEST(StringTest, SearchSubstrHashAndResize) {
     EXPECT_EQ(s, "test");
     EXPECT_EQ(s.c_str()[4], '\0');
 
-    base::String zero = base::String::repeated('\0', 5);
+    loia::String zero = loia::String::repeated('\0', 5);
     EXPECT_EQ(zero.size(), 5u);
     zero[2] = 'z';
     EXPECT_EQ(zero.find('z'), 2u);
     EXPECT_EQ(zero.get(2), 'z');
-    EXPECT_EQ(zero.get(5), base::nullopt);
+    EXPECT_EQ(zero.get(5), loia::nullopt);
 
     // append_repeated & assign_repeated across SSO and heap boundaries.
-    base::String rep = "hi";
+    loia::String rep = "hi";
     rep.append_repeated('!', 0);
     EXPECT_EQ(rep, "hi");
     rep.append_repeated('!', 3);
@@ -954,7 +954,7 @@ TEST(StringTest, SearchSubstrHashAndResize) {
 
 TEST(StringTest, NulInclusiveSelfAliasing) {
     // 23-byte SSO: assign(data, size + 1) must grow to heap without corrupting tag byte.
-    base::String sso = "01234567890123456789012";
+    loia::String sso = "01234567890123456789012";
     ASSERT_EQ(sso.size(), 23u);
     ASSERT_EQ(sso.capacity(), 23u);
     sso.assign(sso.data(), sso.size() + 1);
@@ -965,7 +965,7 @@ TEST(StringTest, NulInclusiveSelfAliasing) {
     EXPECT_EQ(sso.c_str()[24], '\0');
 
     // 23-byte SSO: append(data, size + 1) must preserve NUL and overlap safely.
-    base::String sso2 = "01234567890123456789012";
+    loia::String sso2 = "01234567890123456789012";
     ASSERT_EQ(sso2.size(), 23u);
     ASSERT_EQ(sso2.capacity(), 23u);
     sso2.append(sso2.data(), sso2.size() + 1);
@@ -976,27 +976,27 @@ TEST(StringTest, NulInclusiveSelfAliasing) {
     EXPECT_EQ(sso2.c_str()[47], '\0');
 
     // Full heap string (size == capacity): assign and append including trailing NUL.
-    base::String heap = base::String::repeated('a', 32);
+    loia::String heap = loia::String::repeated('a', 32);
     ASSERT_EQ(heap.size(), 32u);
     ASSERT_EQ(heap.capacity(), 32u);
     heap.assign(heap.data(), heap.size() + 1);
     EXPECT_EQ(heap.size(), 33u);
-    EXPECT_EQ(heap.view().substr(0, 32), base::String::repeated('a', 32));
+    EXPECT_EQ(heap.view().substr(0, 32), loia::String::repeated('a', 32));
     EXPECT_EQ(heap[32], '\0');
     EXPECT_EQ(heap.c_str()[33], '\0');
 
-    base::String heap2 = base::String::repeated('b', 32);
+    loia::String heap2 = loia::String::repeated('b', 32);
     ASSERT_EQ(heap2.size(), 32u);
     ASSERT_EQ(heap2.capacity(), 32u);
     heap2.append(heap2.data(), heap2.size() + 1);
     EXPECT_EQ(heap2.size(), 65u);
-    EXPECT_EQ(heap2.view().substr(0, 32), base::String::repeated('b', 32));
-    EXPECT_EQ(heap2.view().substr(32, 32), base::String::repeated('b', 32));
+    EXPECT_EQ(heap2.view().substr(0, 32), loia::String::repeated('b', 32));
+    EXPECT_EQ(heap2.view().substr(32, 32), loia::String::repeated('b', 32));
     EXPECT_EQ(heap2[64], '\0');
     EXPECT_EQ(heap2.c_str()[65], '\0');
 
     // Pointer right at the NUL terminator byte (empty, SSO, heap).
-    base::String empty;
+    loia::String empty;
     empty.append(empty.c_str(), 1);
     EXPECT_EQ(empty.size(), 1u);
     EXPECT_EQ(empty[0], '\0');
@@ -1004,7 +1004,7 @@ TEST(StringTest, NulInclusiveSelfAliasing) {
     EXPECT_EQ(empty.size(), 1u);
     EXPECT_EQ(empty[0], '\0');
 
-    base::String sso3 = "01234567890123456789012";
+    loia::String sso3 = "01234567890123456789012";
     sso3.assign(sso3.data() + 1, 23);
     EXPECT_EQ(sso3.size(), 23u);
     EXPECT_EQ(sso3.view().substr(0, 22), "1234567890123456789012");
@@ -1014,7 +1014,7 @@ TEST(StringTest, NulInclusiveSelfAliasing) {
 
 TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
     // Trivial type cycle.
-    base::SmallVec<int, 4> sv;
+    loia::SmallVec<int, 4> sv;
     for (int i = 0; i < 10; ++i) sv.push_back(i);
     ASSERT_TRUE(sv.is_heap());
     sv.erase(sv.begin() + 3, sv.end());
@@ -1030,7 +1030,7 @@ TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
     EXPECT_EQ(sv[4], 40);
 
     // Non-trivial String + SelfRef cycle, including move-assign heap <- inline -> re-emplace.
-    base::SmallVec<base::String, 2> svec;
+    loia::SmallVec<loia::String, 2> svec;
     svec.emplace_back("long-heap-string-exceeding-23-bytes-0");
     svec.emplace_back("long-heap-string-exceeding-23-bytes-1");
     svec.emplace_back("long-heap-string-exceeding-23-bytes-2");
@@ -1045,9 +1045,9 @@ TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
     svec.emplace_back("spilled-again");
     EXPECT_TRUE(svec.is_heap());
 
-    base::SmallVec<base::String, 2> inline_src;
+    loia::SmallVec<loia::String, 2> inline_src;
     inline_src.emplace_back("inline-only");
-    svec = base::move(inline_src);
+    svec = loia::move(inline_src);
     ASSERT_FALSE(svec.is_heap());
     EXPECT_EQ(svec.size(), 1u);
     svec.emplace_back("second-inline");
@@ -1056,7 +1056,7 @@ TEST(SmallVecTest, HeapToInlineToReEmplaceCycle) {
 
     SelfRef::reset();
     {
-        base::SmallVec<SelfRef, 2> sr;
+        loia::SmallVec<SelfRef, 2> sr;
         sr.emplace_back(1);
         sr.emplace_back(2);
         sr.emplace_back(3);
@@ -1080,16 +1080,16 @@ struct SelfContainNode {
     static inline int live = 0;
 
     int id = 0;
-    base::SmallVec<base::Box<SelfContainNode>, 2> kids;
+    loia::SmallVec<loia::Box<SelfContainNode>, 2> kids;
 
     explicit SelfContainNode(int i) noexcept : id(i) { ++live; }
 
-    SelfContainNode(SelfContainNode &&o) noexcept : id(o.id), kids(base::move(o.kids)) { ++live; }
+    SelfContainNode(SelfContainNode &&o) noexcept : id(o.id), kids(loia::move(o.kids)) { ++live; }
 
     SelfContainNode &operator=(SelfContainNode &&o) noexcept {
         if (this != &o) {
             id = o.id;
-            kids = base::move(o.kids);
+            kids = loia::move(o.kids);
         }
         return *this;
     }
@@ -1100,11 +1100,11 @@ struct SelfContainNode {
 struct NonRelocNode;
 
 struct NonRelocEdge {
-    base::Box<NonRelocNode> child;
+    loia::Box<NonRelocNode> child;
     int tag = 0;
     int *self = nullptr;
 
-    NonRelocEdge(base::Box<NonRelocNode> c, int t) noexcept;
+    NonRelocEdge(loia::Box<NonRelocNode> c, int t) noexcept;
     NonRelocEdge(NonRelocEdge &&o) noexcept;
     NonRelocEdge &operator=(NonRelocEdge &&o) noexcept;
     ~NonRelocEdge() noexcept;
@@ -1113,15 +1113,15 @@ struct NonRelocEdge {
 };
 
 struct NonRelocNode {
-    base::SmallVec<NonRelocEdge, 2> edges;
+    loia::SmallVec<NonRelocEdge, 2> edges;
 };
 
-NonRelocEdge::NonRelocEdge(base::Box<NonRelocNode> c, int t) noexcept : child(base::move(c)), tag(t), self(&tag) {}
+NonRelocEdge::NonRelocEdge(loia::Box<NonRelocNode> c, int t) noexcept : child(loia::move(c)), tag(t), self(&tag) {}
 
-NonRelocEdge::NonRelocEdge(NonRelocEdge &&o) noexcept : child(base::move(o.child)), tag(o.tag), self(&tag) { o.tag = -1; }
+NonRelocEdge::NonRelocEdge(NonRelocEdge &&o) noexcept : child(loia::move(o.child)), tag(o.tag), self(&tag) { o.tag = -1; }
 
 NonRelocEdge &NonRelocEdge::operator=(NonRelocEdge &&o) noexcept {
-    child = base::move(o.child);
+    child = loia::move(o.child);
     tag = o.tag;
     self = &tag;
     o.tag = -1;
@@ -1130,19 +1130,19 @@ NonRelocEdge &NonRelocEdge::operator=(NonRelocEdge &&o) noexcept {
 
 NonRelocEdge::~NonRelocEdge() noexcept { EXPECT_EQ(self, &tag); }
 
-static_assert(!base::TriviallyRelocatable<NonRelocEdge>);
+static_assert(!loia::TriviallyRelocatable<NonRelocEdge>);
 
 TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
     auto make_tree = [](int root_id, int root_kids, int child0_kids) {
         SelfContainNode root(root_id);
         for (int i = 0; i < root_kids; ++i) {
-            auto child = base::make_box<SelfContainNode>(root_id * 10 + i + 1);
+            auto child = loia::make_box<SelfContainNode>(root_id * 10 + i + 1);
             if (i == 0) {
                 for (int j = 0; j < child0_kids; ++j) {
-                    child->kids.push_back(base::make_box<SelfContainNode>(100 + j));
+                    child->kids.push_back(loia::make_box<SelfContainNode>(100 + j));
                 }
             }
-            root.kids.push_back(base::move(child));
+            root.kids.push_back(loia::move(child));
         }
         return root;
     };
@@ -1155,7 +1155,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
         ASSERT_TRUE(root.kids[0]->kids.is_heap());
         ASSERT_EQ(SelfContainNode::live, 7);
 
-        root = base::move(*root.kids[0]);
+        root = loia::move(*root.kids[0]);
         EXPECT_EQ(root.id, 11);
         EXPECT_TRUE(root.kids.is_heap());
         ASSERT_EQ(root.kids.size(), 3u);
@@ -1173,7 +1173,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
         ASSERT_FALSE(root.kids[0]->kids.is_heap());
         ASSERT_EQ(SelfContainNode::live, 6);
 
-        root = base::move(*root.kids[0]);
+        root = loia::move(*root.kids[0]);
         EXPECT_EQ(root.id, 21);
         EXPECT_FALSE(root.kids.is_heap());
         ASSERT_EQ(root.kids.size(), 2u);
@@ -1190,7 +1190,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
         ASSERT_TRUE(root.kids[0]->kids.is_heap());
         ASSERT_EQ(SelfContainNode::live, 6);
 
-        root = base::move(*root.kids[0]);
+        root = loia::move(*root.kids[0]);
         EXPECT_EQ(root.id, 31);
         EXPECT_TRUE(root.kids.is_heap());
         ASSERT_EQ(root.kids.size(), 3u);
@@ -1207,7 +1207,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
         ASSERT_FALSE(root.kids[0]->kids.is_heap());
         ASSERT_EQ(SelfContainNode::live, 5);
 
-        root = base::move(*root.kids[0]);
+        root = loia::move(*root.kids[0]);
         EXPECT_EQ(root.id, 41);
         EXPECT_FALSE(root.kids.is_heap());
         ASSERT_EQ(root.kids.size(), 2u);
@@ -1221,7 +1221,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
     {
         SelfContainNode root_h = make_tree(5, 3, 0);
         ASSERT_TRUE(root_h.kids.is_heap());
-        root_h = base::move(*root_h.kids[0]);
+        root_h = loia::move(*root_h.kids[0]);
         EXPECT_EQ(root_h.id, 51);
         EXPECT_FALSE(root_h.kids.is_heap());
         EXPECT_TRUE(root_h.kids.empty());
@@ -1229,7 +1229,7 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
 
         SelfContainNode root_i = make_tree(6, 1, 0);
         ASSERT_FALSE(root_i.kids.is_heap());
-        root_i = base::move(*root_i.kids[0]);
+        root_i = loia::move(*root_i.kids[0]);
         EXPECT_EQ(root_i.id, 61);
         EXPECT_FALSE(root_i.kids.is_heap());
         EXPECT_TRUE(root_i.kids.empty());
@@ -1242,15 +1242,15 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
     {
         NonRelocNode root;
         for (int i = 0; i < 3; ++i) {
-            auto c = base::make_box<NonRelocNode>();
+            auto c = loia::make_box<NonRelocNode>();
             if (i == 0) {
-                c->edges.emplace_back(base::make_box<NonRelocNode>(), 77);
+                c->edges.emplace_back(loia::make_box<NonRelocNode>(), 77);
             }
-            root.edges.emplace_back(base::move(c), i);
+            root.edges.emplace_back(loia::move(c), i);
         }
         ASSERT_TRUE(root.edges.is_heap());
         ASSERT_FALSE(root.edges[0].child->edges.is_heap());
-        root.edges = base::move(root.edges[0].child->edges);
+        root.edges = loia::move(root.edges[0].child->edges);
         EXPECT_FALSE(root.edges.is_heap());
         ASSERT_EQ(root.edges.size(), 1u);
         EXPECT_EQ(root.edges[0].tag, 77);
@@ -1260,13 +1260,13 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
     // Inline <- Inline with non-trivially-relocatable edges.
     {
         NonRelocNode root;
-        auto c = base::make_box<NonRelocNode>();
-        c->edges.emplace_back(base::make_box<NonRelocNode>(), 88);
-        c->edges.emplace_back(base::make_box<NonRelocNode>(), 99);
-        root.edges.emplace_back(base::move(c), 1);
+        auto c = loia::make_box<NonRelocNode>();
+        c->edges.emplace_back(loia::make_box<NonRelocNode>(), 88);
+        c->edges.emplace_back(loia::make_box<NonRelocNode>(), 99);
+        root.edges.emplace_back(loia::move(c), 1);
         ASSERT_FALSE(root.edges.is_heap());
         ASSERT_FALSE(root.edges[0].child->edges.is_heap());
-        root.edges = base::move(root.edges[0].child->edges);
+        root.edges = loia::move(root.edges[0].child->edges);
         EXPECT_FALSE(root.edges.is_heap());
         ASSERT_EQ(root.edges.size(), 2u);
         EXPECT_EQ(root.edges[0].tag, 88);
@@ -1277,36 +1277,36 @@ TEST(SmallVecTest, SelfContainmentMoveAssignAllStorageCombinations) {
 }
 
 TEST(ContainersSwapTest, QualifiedAndAdlSwapUseSpecializedOverloads) {
-    // Vec: qualified base::swap exchanges backing pointers with 0 element moves.
-    base::Vec<int> v1 = base::Vec<int>::of(1, 2, 3);
-    base::Vec<int> v2 = base::Vec<int>::of(4, 5);
+    // Vec: qualified loia::swap exchanges backing pointers with 0 element moves.
+    loia::Vec<int> v1 = loia::Vec<int>::of(1, 2, 3);
+    loia::Vec<int> v2 = loia::Vec<int>::of(4, 5);
     const int *p1 = v1.data();
     const int *p2 = v2.data();
-    base::swap(v1, v2);
+    loia::swap(v1, v2);
     EXPECT_EQ(v1.data(), p2);
     EXPECT_EQ(v2.data(), p1);
 
-    // String: qualified base::swap exchanges heap pointers directly.
-    base::String s1("long-heap-string-alpha-exceeding-23-bytes");
-    base::String s2("long-heap-string-beta-exceeding-23-bytes");
+    // String: qualified loia::swap exchanges heap pointers directly.
+    loia::String s1("long-heap-string-alpha-exceeding-23-bytes");
+    loia::String s2("long-heap-string-beta-exceeding-23-bytes");
     const char *sp1 = s1.data();
     const char *sp2 = s2.data();
-    base::swap(s1, s2);
+    loia::swap(s1, s2);
     EXPECT_EQ(s1.data(), sp2);
     EXPECT_EQ(s2.data(), sp1);
 
-    // SmallVec: qualified base::swap on heap buffers exchanges pointers with 0 element moves.
+    // SmallVec: qualified loia::swap on heap buffers exchanges pointers with 0 element moves.
     RelocSentinel::reset();
     {
-        base::SmallVec<RelocSentinel, 2> sv1;
-        base::SmallVec<RelocSentinel, 2> sv2;
+        loia::SmallVec<RelocSentinel, 2> sv1;
+        loia::SmallVec<RelocSentinel, 2> sv2;
         for (int i = 0; i < 4; ++i) sv1.emplace_back(i);
         for (int i = 10; i < 15; ++i) sv2.emplace_back(i);
         ASSERT_TRUE(sv1.is_heap());
         ASSERT_TRUE(sv2.is_heap());
         const RelocSentinel *svp1 = sv1.data();
         const RelocSentinel *svp2 = sv2.data();
-        base::swap(sv1, sv2);
+        loia::swap(sv1, sv2);
         EXPECT_EQ(sv1.data(), svp2);
         EXPECT_EQ(sv2.data(), svp1);
         EXPECT_EQ(RelocSentinel::moves, 0);
@@ -1419,36 +1419,36 @@ struct ThrowMove {
     [[nodiscard]] bool valid() const noexcept { return self == &value; }
 };
 
-static_assert(noexcept(base::declval<base::Vec<int> &>().try_reserve(10)));
-static_assert(noexcept(base::declval<base::Vec<SelfRef> &>().try_reserve(10)));
-static_assert(!noexcept(base::declval<base::Vec<ThrowMove> &>().try_reserve(10)));
-static_assert(!noexcept(base::declval<base::Vec<ThrowMove> &>().try_reserve_exact(10)));
-static_assert(noexcept(base::declval<base::SmallVec<int, 4> &>().try_reserve(10)));
-static_assert(noexcept(base::declval<base::SmallVec<SelfRef, 4> &>().try_reserve(10)));
-static_assert(!noexcept(base::declval<base::SmallVec<ThrowMove, 4> &>().try_reserve(10)));
-static_assert(!noexcept(base::declval<base::SmallVec<ThrowMove, 4> &>().try_reserve_exact(10)));
+static_assert(noexcept(loia::declval<loia::Vec<int> &>().try_reserve(10)));
+static_assert(noexcept(loia::declval<loia::Vec<SelfRef> &>().try_reserve(10)));
+static_assert(!noexcept(loia::declval<loia::Vec<ThrowMove> &>().try_reserve(10)));
+static_assert(!noexcept(loia::declval<loia::Vec<ThrowMove> &>().try_reserve_exact(10)));
+static_assert(noexcept(loia::declval<loia::SmallVec<int, 4> &>().try_reserve(10)));
+static_assert(noexcept(loia::declval<loia::SmallVec<SelfRef, 4> &>().try_reserve(10)));
+static_assert(!noexcept(loia::declval<loia::SmallVec<ThrowMove, 4> &>().try_reserve(10)));
+static_assert(!noexcept(loia::declval<loia::SmallVec<ThrowMove, 4> &>().try_reserve_exact(10)));
 
 TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
     // 1. Default ctor (usize) throwing mid-way.
     ThrowCopyNothrowMove::reset(-1, 3);
-    EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(8)), ThrowErr);
+    EXPECT_THROW((loia::Vec<ThrowCopyNothrowMove>(8)), ThrowErr);
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     // 2. filled(count, val) throwing mid-way.
     ThrowCopyNothrowMove::reset(2, -1);
     {
         ThrowCopyNothrowMove proto(42);
-        EXPECT_THROW((base::ignore = base::Vec<ThrowCopyNothrowMove>::filled(6, proto)), ThrowErr);
+        EXPECT_THROW((loia::ignore = loia::Vec<ThrowCopyNothrowMove>::filled(6, proto)), ThrowErr);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     // 3. Copy ctor throwing mid-way.
     ThrowCopyNothrowMove::reset();
     {
-        base::Vec<ThrowCopyNothrowMove> src;
+        loia::Vec<ThrowCopyNothrowMove> src;
         for (int i = 0; i < 6; ++i) src.emplace_back(i);
         ThrowCopyNothrowMove::copy_countdown = 3;
-        EXPECT_THROW((base::Vec<ThrowCopyNothrowMove>(src)), ThrowErr);
+        EXPECT_THROW((loia::Vec<ThrowCopyNothrowMove>(src)), ThrowErr);
         EXPECT_EQ(ThrowCopyNothrowMove::live, 6);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
@@ -1456,32 +1456,32 @@ TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
     // 4. Middle insert with throwing copy ctor (both in-place and realloc) leaves vector intact (no dead hole!).
     ThrowCopyNothrowMove::reset();
     {
-        base::Vec<ThrowCopyNothrowMove> v;
+        loia::Vec<ThrowCopyNothrowMove> v;
         v.reserve_exact(8);
         for (int i = 0; i < 4; ++i) v.emplace_back(i * 10);
         ThrowCopyNothrowMove val(99);
         ThrowCopyNothrowMove::copy_countdown = 0;
         EXPECT_THROW(v.insert(v.begin() + 1, val), ThrowErr);
         EXPECT_EQ(v.size(), 4u);
-        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<base::usize>(i)].value, i * 10);
+        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<loia::usize>(i)].value, i * 10);
         EXPECT_EQ(ThrowCopyNothrowMove::live, 5);
 
         v.shrink_to_fit();
         ThrowCopyNothrowMove::copy_countdown = 0;
         EXPECT_THROW(v.insert(v.begin() + 2, val), ThrowErr);
         EXPECT_EQ(v.size(), 4u);
-        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<base::usize>(i)].value, i * 10);
+        for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<loia::usize>(i)].value, i * 10);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     // 5. Throwing move ctor during growth & middle insert (both in-place and realloc).
     ThrowMove::reset();
     {
-        base::Vec<ThrowMove> v;
+        loia::Vec<ThrowMove> v;
         v.reserve_exact(4);
         for (int i = 0; i < 4; ++i) v.emplace_back(i + 1);
         ThrowMove::move_countdown = 2;
-        EXPECT_THROW(base::ignore = v.try_reserve(16), ThrowErr);
+        EXPECT_THROW(loia::ignore = v.try_reserve(16), ThrowErr);
         EXPECT_EQ(v.size(), 4u);
         for (const auto &item : v) EXPECT_TRUE(item.valid());
         EXPECT_EQ(ThrowMove::live, 4);
@@ -1507,28 +1507,28 @@ TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
 TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     // 1. Default ctor throwing (both inline and heap).
     ThrowCopyNothrowMove::reset(-1, 2);
-    EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 4>(3)), ThrowErr);
+    EXPECT_THROW((loia::SmallVec<ThrowCopyNothrowMove, 4>(3)), ThrowErr);
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     ThrowCopyNothrowMove::reset(-1, 4);
-    EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 4>(8)), ThrowErr);
+    EXPECT_THROW((loia::SmallVec<ThrowCopyNothrowMove, 4>(8)), ThrowErr);
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     // 2. filled(count, val) throwing (heap).
     ThrowCopyNothrowMove::reset(3, -1);
     {
         ThrowCopyNothrowMove proto(7);
-        EXPECT_THROW((base::ignore = base::SmallVec<ThrowCopyNothrowMove, 2>::filled(6, proto)), ThrowErr);
+        EXPECT_THROW((loia::ignore = loia::SmallVec<ThrowCopyNothrowMove, 2>::filled(6, proto)), ThrowErr);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
     // 3. Copy ctor throwing (heap).
     ThrowCopyNothrowMove::reset();
     {
-        base::SmallVec<ThrowCopyNothrowMove, 2> src;
+        loia::SmallVec<ThrowCopyNothrowMove, 2> src;
         for (int i = 0; i < 5; ++i) src.emplace_back(i);
         ThrowCopyNothrowMove::copy_countdown = 3;
-        EXPECT_THROW((base::SmallVec<ThrowCopyNothrowMove, 2>(src)), ThrowErr);
+        EXPECT_THROW((loia::SmallVec<ThrowCopyNothrowMove, 2>(src)), ThrowErr);
         EXPECT_EQ(ThrowCopyNothrowMove::live, 5);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
@@ -1536,7 +1536,7 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     // 4. Middle insert with throwing copy ctor (inline in-place and spill).
     ThrowCopyNothrowMove::reset();
     {
-        base::SmallVec<ThrowCopyNothrowMove, 4> sv;
+        loia::SmallVec<ThrowCopyNothrowMove, 4> sv;
         sv.emplace_back(1);
         sv.emplace_back(2);
         sv.emplace_back(3);
@@ -1559,7 +1559,7 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     // 5. Throwing move ctor during inline->heap growth, heap->heap growth, middle insert, and shrink_to_fit.
     ThrowMove::reset();
     {
-        base::SmallVec<ThrowMove, 3> sv;
+        loia::SmallVec<ThrowMove, 3> sv;
         sv.emplace_back(10);
         sv.emplace_back(20);
         sv.emplace_back(30);
@@ -1567,7 +1567,7 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
 
         // Inline -> heap throw.
         ThrowMove::move_countdown = 1;
-        EXPECT_THROW(base::ignore = sv.try_reserve(10), ThrowErr);
+        EXPECT_THROW(loia::ignore = sv.try_reserve(10), ThrowErr);
         EXPECT_FALSE(sv.is_heap());
         EXPECT_EQ(sv.size(), 3u);
         for (const auto &item : sv) EXPECT_TRUE(item.valid());
@@ -1602,25 +1602,25 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
 
         // Throw on heap <- inline move-assign restores heap storage without leak or UAF.
         ThrowMove::move_countdown = -1;
-        base::SmallVec<ThrowMove, 3> inline_src;
+        loia::SmallVec<ThrowMove, 3> inline_src;
         inline_src.emplace_back(100);
         inline_src.emplace_back(200);
         ASSERT_FALSE(inline_src.is_heap());
         ThrowMove::move_countdown = 1;
-        EXPECT_THROW(sv = base::move(inline_src), ThrowErr);
+        EXPECT_THROW(sv = loia::move(inline_src), ThrowErr);
         EXPECT_TRUE(sv.is_heap());
         EXPECT_EQ(sv.size(), 3u);
         for (const auto &item : sv) EXPECT_TRUE(item.valid());
 
         // Throw on heap <-> inline swap restores heap pointer and leaves both vectors valid.
         ThrowMove::move_countdown = -1;
-        base::SmallVec<ThrowMove, 3> inline_b;
+        loia::SmallVec<ThrowMove, 3> inline_b;
         inline_b.emplace_back(300);
         inline_b.emplace_back(400);
         ASSERT_TRUE(sv.is_heap());
         ASSERT_FALSE(inline_b.is_heap());
         ThrowMove::move_countdown = 1;
-        EXPECT_THROW(base::swap(sv, inline_b), ThrowErr);
+        EXPECT_THROW(loia::swap(sv, inline_b), ThrowErr);
         EXPECT_TRUE(sv.is_heap());
         EXPECT_EQ(sv.size(), 3u);
         for (const auto &item : sv) EXPECT_TRUE(item.valid());
@@ -1632,17 +1632,17 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
 
     // 6. Throwing predicate mid-erase_if on Vec & SmallVec (trivially copyable, Box<int>, move-assignable, placement-move).
     {
-        base::Vec<int> iv = base::Vec<int>::of(0, 1, 2, 3, 4, 5);
-        EXPECT_THROW(base::ignore = iv.erase_if([](int x) {
+        loia::Vec<int> iv = loia::Vec<int>::of(0, 1, 2, 3, 4, 5);
+        EXPECT_THROW(loia::ignore = iv.erase_if([](int x) {
             if (x == 4) throw ThrowErr{};
             return x == 1 || x == 3;
         }),
                      ThrowErr);
-        EXPECT_EQ(iv, base::Vec<int>::of(0, 2, 4, 5));
+        EXPECT_EQ(iv, loia::Vec<int>::of(0, 2, 4, 5));
 
-        base::Vec<base::Box<int>> bv;
-        for (int i = 0; i < 6; ++i) bv.push_back(base::make_box<int>(i));
-        EXPECT_THROW(base::ignore = bv.erase_if([](const base::Box<int> &b) {
+        loia::Vec<loia::Box<int>> bv;
+        for (int i = 0; i < 6; ++i) bv.push_back(loia::make_box<int>(i));
+        EXPECT_THROW(loia::ignore = bv.erase_if([](const loia::Box<int> &b) {
             if (*b == 4) throw ThrowErr{};
             return *b == 1 || *b == 3;
         }),
@@ -1654,6 +1654,7 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         EXPECT_EQ(*bv[3], 5);
 
         int const_elem_live = 0;
+
         struct ConstElem {
             int *live;
             const int x;
@@ -1668,9 +1669,9 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         };
 
         {
-            base::Vec<ConstElem> cv;
+            loia::Vec<ConstElem> cv;
             for (int i = 0; i < 6; ++i) cv.emplace_back(&const_elem_live, i);
-            EXPECT_THROW(base::ignore = cv.erase_if([](const ConstElem &e) {
+            EXPECT_THROW(loia::ignore = cv.erase_if([](const ConstElem &e) {
                 if (e.x == 4) throw ThrowErr{};
                 return e.x == 1 || e.x == 3;
             }),
@@ -1686,9 +1687,9 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
 
     RelocSentinel::reset();
     {
-        base::Vec<RelocSentinel> v;
+        loia::Vec<RelocSentinel> v;
         for (int i = 0; i < 6; ++i) v.emplace_back(i);
-        EXPECT_THROW(base::ignore = v.erase_if([](const RelocSentinel &r) {
+        EXPECT_THROW(loia::ignore = v.erase_if([](const RelocSentinel &r) {
             if (r.value == 4) throw ThrowErr{};
             return r.value == 1 || r.value == 3;
         }),
@@ -1703,9 +1704,9 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
 
     RelocSentinel::reset();
     {
-        base::SmallVec<RelocSentinel, 4> sv;
+        loia::SmallVec<RelocSentinel, 4> sv;
         for (int i = 0; i < 6; ++i) sv.emplace_back(i);
-        EXPECT_THROW(base::ignore = sv.erase_if([](const RelocSentinel &r) {
+        EXPECT_THROW(loia::ignore = sv.erase_if([](const RelocSentinel &r) {
             if (r.value == 4) throw ThrowErr{};
             return r.value == 1 || r.value == 3;
         }),

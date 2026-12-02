@@ -1,11 +1,11 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/span.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/span.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 class StrView {
 public:
@@ -183,8 +183,8 @@ public:
     }
 
     constexpr void swap(StrView &other) noexcept {
-        base::swap(data_, other.data_);
-        base::swap(size_, other.size_);
+        loia::swap(data_, other.data_);
+        loia::swap(size_, other.size_);
     }
 
     [[nodiscard]] constexpr int compare(StrView other) const noexcept {
@@ -405,4 +405,4 @@ constexpr void swap(StrView &lhs, StrView &rhs) noexcept { lhs.swap(rhs); }
 
 [[nodiscard]] constexpr u64 fnv1a_64(StrView s) noexcept { return s.hash(); }
 
-} // namespace base
+} // namespace loia

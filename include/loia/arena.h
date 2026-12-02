@@ -1,22 +1,22 @@
 #pragma once
 
-#include "base/alloc.h"
-#include "base/span.h"
-#include "base/str_view.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/alloc.h"
+#include "loia/span.h"
+#include "loia/str_view.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-extern "C" void __asan_poison_memory_region(void const volatile *addr, base::usize size);
-extern "C" void __asan_unpoison_memory_region(void const volatile *addr, base::usize size);
+extern "C" void __asan_poison_memory_region(void const volatile *addr, loia::usize size);
+extern "C" void __asan_unpoison_memory_region(void const volatile *addr, loia::usize size);
 #endif
 #elif defined(__SANITIZE_ADDRESS__)
-extern "C" void __asan_poison_memory_region(void const volatile *addr, base::usize size);
-extern "C" void __asan_unpoison_memory_region(void const volatile *addr, base::usize size);
+extern "C" void __asan_poison_memory_region(void const volatile *addr, loia::usize size);
+extern "C" void __asan_unpoison_memory_region(void const volatile *addr, loia::usize size);
 #endif
 
-namespace base {
+namespace loia {
 
 namespace detail {
 
@@ -101,24 +101,24 @@ public:
     Arena &operator=(const Arena &) = delete;
 
     Arena(Arena &&other) noexcept
-        : head_(base::exchange(other.head_, nullptr)), free_blocks_(base::exchange(other.free_blocks_, nullptr)),
-          dtor_head_(base::exchange(other.dtor_head_, nullptr)), bytes_used_(base::exchange(other.bytes_used_, 0)),
-          bytes_reserved_(base::exchange(other.bytes_reserved_, 0)), initial_block_bytes_(other.initial_block_bytes_),
-          max_block_bytes_(other.max_block_bytes_), next_block_bytes_(base::exchange(other.next_block_bytes_, other.initial_block_bytes_)) {
+        : head_(loia::exchange(other.head_, nullptr)), free_blocks_(loia::exchange(other.free_blocks_, nullptr)),
+          dtor_head_(loia::exchange(other.dtor_head_, nullptr)), bytes_used_(loia::exchange(other.bytes_used_, 0)),
+          bytes_reserved_(loia::exchange(other.bytes_reserved_, 0)), initial_block_bytes_(other.initial_block_bytes_),
+          max_block_bytes_(other.max_block_bytes_), next_block_bytes_(loia::exchange(other.next_block_bytes_, other.initial_block_bytes_)) {
         ++other.reset_gen_;
     }
 
     Arena &operator=(Arena &&other) noexcept {
-        if (this != base::addressof(other)) {
+        if (this != loia::addressof(other)) {
             release();
-            head_ = base::exchange(other.head_, nullptr);
-            free_blocks_ = base::exchange(other.free_blocks_, nullptr);
-            dtor_head_ = base::exchange(other.dtor_head_, nullptr);
-            bytes_used_ = base::exchange(other.bytes_used_, 0);
-            bytes_reserved_ = base::exchange(other.bytes_reserved_, 0);
+            head_ = loia::exchange(other.head_, nullptr);
+            free_blocks_ = loia::exchange(other.free_blocks_, nullptr);
+            dtor_head_ = loia::exchange(other.dtor_head_, nullptr);
+            bytes_used_ = loia::exchange(other.bytes_used_, 0);
+            bytes_reserved_ = loia::exchange(other.bytes_reserved_, 0);
             initial_block_bytes_ = other.initial_block_bytes_;
             max_block_bytes_ = other.max_block_bytes_;
-            next_block_bytes_ = base::exchange(other.next_block_bytes_, other.initial_block_bytes_);
+            next_block_bytes_ = loia::exchange(other.next_block_bytes_, other.initial_block_bytes_);
             ++other.reset_gen_;
         }
         return *this;
@@ -127,14 +127,14 @@ public:
     ~Arena() noexcept { release(); }
 
     void swap(Arena &other) noexcept {
-        base::swap(head_, other.head_);
-        base::swap(free_blocks_, other.free_blocks_);
-        base::swap(dtor_head_, other.dtor_head_);
-        base::swap(bytes_used_, other.bytes_used_);
-        base::swap(bytes_reserved_, other.bytes_reserved_);
-        base::swap(initial_block_bytes_, other.initial_block_bytes_);
-        base::swap(max_block_bytes_, other.max_block_bytes_);
-        base::swap(next_block_bytes_, other.next_block_bytes_);
+        loia::swap(head_, other.head_);
+        loia::swap(free_blocks_, other.free_blocks_);
+        loia::swap(dtor_head_, other.dtor_head_);
+        loia::swap(bytes_used_, other.bytes_used_);
+        loia::swap(bytes_reserved_, other.bytes_reserved_);
+        loia::swap(initial_block_bytes_, other.initial_block_bytes_);
+        loia::swap(max_block_bytes_, other.max_block_bytes_);
+        loia::swap(next_block_bytes_, other.next_block_bytes_);
         ++reset_gen_;
         ++other.reset_gen_;
     }
@@ -165,14 +165,14 @@ public:
         detail::debug_assert(is_power_of_two(align));
         if (bytes == 0) return nullptr;
         void *ptr = try_alloc(bytes, align);
-        if (ptr == nullptr) base::oom_abort();
+        if (ptr == nullptr) loia::oom_abort();
         return ptr;
     }
 
     [[nodiscard]] void *try_alloc_zeroed(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         void *ptr = try_alloc(bytes, align);
         if (ptr != nullptr) {
-            base::mem_set(ptr, 0, bytes);
+            loia::mem_set(ptr, 0, bytes);
         }
         return ptr;
     }
@@ -180,7 +180,7 @@ public:
     [[nodiscard]] void *alloc_zeroed(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         void *ptr = alloc(bytes, align);
         if (ptr != nullptr) {
-            base::mem_set(ptr, 0, bytes);
+            loia::mem_set(ptr, 0, bytes);
         }
         return ptr;
     }
@@ -191,7 +191,7 @@ public:
         if constexpr (is_trivially_destructible_v<T>) {
             void *mem = try_alloc(sizeof(T), alignof(T));
             if (mem == nullptr) return nullptr;
-            return base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
+            return loia::construct_at(static_cast<T *>(mem), loia::forward<Args>(args)...);
         } else {
             const Mark before = mark();
             void *node_mem = try_alloc(sizeof(DtorNode), alignof(DtorNode));
@@ -201,10 +201,10 @@ public:
                 rewind(before);
                 return nullptr;
             }
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
-            T *obj = base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
+            auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
+            T *obj = loia::construct_at(static_cast<T *>(mem), loia::forward<Args>(args)...);
             DtorNode *node =
-                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
+                loia::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
             dtor_head_ = node;
             unwind.dismiss();
             return obj;
@@ -216,15 +216,15 @@ public:
     [[nodiscard]] T *make(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) [[clang::lifetimebound]] {
         if constexpr (is_trivially_destructible_v<T>) {
             void *mem = alloc(sizeof(T), alignof(T));
-            return base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
+            return loia::construct_at(static_cast<T *>(mem), loia::forward<Args>(args)...);
         } else {
             const Mark before = mark();
             void *node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             void *mem = alloc(sizeof(T), alignof(T));
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
-            T *obj = base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
+            auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
+            T *obj = loia::construct_at(static_cast<T *>(mem), loia::forward<Args>(args)...);
             DtorNode *node =
-                base::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
+                loia::construct_at(static_cast<DtorNode *>(node_mem), DtorNode{dtor_head_, &destroy_one<T>, static_cast<void *>(obj), 1});
             dtor_head_ = node;
             unwind.dismiss();
             return obj;
@@ -235,7 +235,7 @@ public:
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_default_constructible_v<T>)
     [[nodiscard]] Span<T> alloc_array(usize count) noexcept(is_nothrow_default_constructible_v<T>) [[clang::lifetimebound]] {
         if (count == 0) return Span<T>{};
-        if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
+        if (count > (~usize(0)) / sizeof(T)) loia::oom_abort();
 
         if constexpr (is_trivially_destructible_v<T>) {
             if constexpr (is_arithmetic_v<T> || is_enum_v<T> || is_pointer_v<T> || is_null_pointer_v<T>) {
@@ -245,16 +245,16 @@ public:
                 void *mem = alloc(count * sizeof(T), alignof(T));
                 T *arr = static_cast<T *>(mem);
                 for (usize i = 0; i < count; ++i) {
-                    base::construct_at(arr + i);
+                    loia::construct_at(arr + i);
                 }
                 return Span<T>(arr, count);
             } else {
                 const Mark before = mark();
                 void *mem = alloc(count * sizeof(T), alignof(T));
-                auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+                auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
                 T *arr = static_cast<T *>(mem);
                 for (usize i = 0; i < count; ++i) {
-                    base::construct_at(arr + i);
+                    loia::construct_at(arr + i);
                 }
                 unwind.dismiss();
                 return Span<T>(arr, count);
@@ -264,18 +264,18 @@ public:
             void *first_node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+            auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
             DtorNode *run_node = nullptr;
             for (usize i = 0; i < count; ++i) {
                 DtorNode *const head_before = dtor_head_;
                 const u64 epoch_before = mark_epoch_;
-                base::construct_at(arr + i);
+                loia::construct_at(arr + i);
                 if (run_node != nullptr && dtor_head_ == head_before && mark_epoch_ == epoch_before) {
                     ++run_node->count;
                 } else {
                     void *node_mem =
-                        (first_node_mem != nullptr) ? base::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
-                    run_node = base::construct_at(static_cast<DtorNode *>(node_mem),
+                        (first_node_mem != nullptr) ? loia::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
+                    run_node = loia::construct_at(static_cast<DtorNode *>(node_mem),
                                                   DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr + i), 1});
                     dtor_head_ = run_node;
                 }
@@ -290,7 +290,7 @@ public:
                  is_trivially_destructible_v<T>)
     [[nodiscard]] Span<T> alloc_array_uninit(usize count) noexcept [[clang::lifetimebound]] {
         if (count == 0) return Span<T>{};
-        if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
+        if (count > (~usize(0)) / sizeof(T)) loia::oom_abort();
         void *mem = alloc(count * sizeof(T), alignof(T));
         return Span<T>(static_cast<T *>(mem), count);
     }
@@ -300,27 +300,27 @@ public:
     [[nodiscard]] Span<T> copy_slice(Span<const T> src) noexcept(is_nothrow_copy_constructible_v<T>) [[clang::lifetimebound]] {
         const usize count = src.size();
         if (count == 0) return Span<T>{};
-        if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
+        if (count > (~usize(0)) / sizeof(T)) loia::oom_abort();
 
         if constexpr (is_trivially_copyable_v<T>) {
             void *mem = alloc(count * sizeof(T), alignof(T));
-            base::mem_copy(mem, src.data(), count * sizeof(T));
+            loia::mem_copy(mem, src.data(), count * sizeof(T));
             return Span<T>(static_cast<T *>(mem), count);
         } else if constexpr (is_trivially_destructible_v<T>) {
             if constexpr (is_nothrow_copy_constructible_v<T>) {
                 void *mem = alloc(count * sizeof(T), alignof(T));
                 T *arr = static_cast<T *>(mem);
                 for (usize i = 0; i < count; ++i) {
-                    base::construct_at(arr + i, src[i]);
+                    loia::construct_at(arr + i, src[i]);
                 }
                 return Span<T>(arr, count);
             } else {
                 const Mark before = mark();
                 void *mem = alloc(count * sizeof(T), alignof(T));
-                auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+                auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
                 T *arr = static_cast<T *>(mem);
                 for (usize i = 0; i < count; ++i) {
-                    base::construct_at(arr + i, src[i]);
+                    loia::construct_at(arr + i, src[i]);
                 }
                 unwind.dismiss();
                 return Span<T>(arr, count);
@@ -330,18 +330,18 @@ public:
             void *first_node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+            auto unwind = loia::make_defer([this, before]() noexcept { rewind(before); });
             DtorNode *run_node = nullptr;
             for (usize i = 0; i < count; ++i) {
                 DtorNode *const head_before = dtor_head_;
                 const u64 epoch_before = mark_epoch_;
-                base::construct_at(arr + i, src[i]);
+                loia::construct_at(arr + i, src[i]);
                 if (run_node != nullptr && dtor_head_ == head_before && mark_epoch_ == epoch_before) {
                     ++run_node->count;
                 } else {
                     void *node_mem =
-                        (first_node_mem != nullptr) ? base::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
-                    run_node = base::construct_at(static_cast<DtorNode *>(node_mem),
+                        (first_node_mem != nullptr) ? loia::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
+                    run_node = loia::construct_at(static_cast<DtorNode *>(node_mem),
                                                   DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr + i), 1});
                     dtor_head_ = run_node;
                 }
@@ -359,10 +359,10 @@ public:
 
     [[nodiscard]] const char *copy_cstr(StrView s) noexcept [[clang::lifetimebound]] {
         const usize n = s.size();
-        if (n == (~usize(0))) base::oom_abort();
+        if (n == (~usize(0))) loia::oom_abort();
         auto *dst = static_cast<char *>(alloc(n + 1, alignof(char)));
         if (n != 0) {
-            base::mem_copy(dst, s.data(), n);
+            loia::mem_copy(dst, s.data(), n);
         }
         dst[n] = '\0';
         return dst;
@@ -416,14 +416,14 @@ private:
 
     template <class T>
     static void destroy_one(void *p, usize) noexcept {
-        base::destroy_at(static_cast<T *>(p));
+        loia::destroy_at(static_cast<T *>(p));
     }
 
     template <class T>
     static void destroy_array(void *p, usize count) noexcept {
         T *arr = static_cast<T *>(p);
         for (usize i = count; i > 0; --i) {
-            base::destroy_at(arr + (i - 1));
+            loia::destroy_at(arr + (i - 1));
         }
     }
 
@@ -477,7 +477,7 @@ private:
         detail::arena_unpoison(block_payload(blk), blk->capacity);
         bytes_reserved_ -= blk->capacity;
         const usize alloc_size = blk->alloc_bytes;
-        base::free_bytes(blk, alloc_size, k_block_align);
+        loia::free_bytes(blk, alloc_size, k_block_align);
     }
 
     [[nodiscard]] void *try_bump(Block &blk, usize bytes, usize align) noexcept {
@@ -517,10 +517,10 @@ private:
         if (cap > (~usize(0)) - k_header_size) return nullptr;
         const usize total_bytes = k_header_size + cap;
 
-        void *raw = base::alloc_bytes(total_bytes, k_block_align);
+        void *raw = loia::alloc_bytes(total_bytes, k_block_align);
         if (raw == nullptr) return nullptr;
 
-        Block *blk = base::construct_at(static_cast<Block *>(raw));
+        Block *blk = loia::construct_at(static_cast<Block *>(raw));
         blk->prev = nullptr;
         blk->capacity = cap;
         blk->offset = 0;
@@ -573,4 +573,4 @@ private:
     Arena::Mark saved_;
 };
 
-} // namespace base
+} // namespace loia

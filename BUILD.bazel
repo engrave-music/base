@@ -35,9 +35,9 @@ TEST_COPTS = [
 cc_library(
     name = "allocator_hdr",
     hdrs = [
-        "include/base/alloc.h",
-        "include/base/traits.h",
-        "include/base/types.h",
+        "include/loia/alloc.h",
+        "include/loia/traits.h",
+        "include/loia/types.h",
     ],
     includes = ["include"],
 )
@@ -55,7 +55,7 @@ label_flag(
 )
 
 cc_library(
-    name = "base",
+    name = "loia",
     srcs = [
         "src/charconv.cpp",
         "src/charconv_internal.h",
@@ -68,30 +68,30 @@ cc_library(
         "src/zmij_internal.h",
     ],
     hdrs = [
-        "include/base/algo.h",
-        "include/base/arena.h",
-        "include/base/array.h",
-        "include/base/base.h",
-        "include/base/box.h",
-        "include/base/charconv.h",
-        "include/base/expected.h",
-        "include/base/fmt.h",
-        "include/base/fn.h",
-        "include/base/json.h",
-        "include/base/json_reflect.h",
-        "include/base/offset_allocator.h",
-        "include/base/optional.h",
-        "include/base/reflect.h",
-        "include/base/small_vec.h",
-        "include/base/span.h",
-        "include/base/str_view.h",
-        "include/base/string.h",
-        "include/base/sync.h",
-        "include/base/thread.h",
-        "include/base/time.h",
-        "include/base/unique_fn.h",
-        "include/base/utility.h",
-        "include/base/vec.h",
+        "include/loia/algo.h",
+        "include/loia/arena.h",
+        "include/loia/array.h",
+        "include/loia/loia.h",
+        "include/loia/box.h",
+        "include/loia/charconv.h",
+        "include/loia/expected.h",
+        "include/loia/fmt.h",
+        "include/loia/fn.h",
+        "include/loia/json.h",
+        "include/loia/json_reflect.h",
+        "include/loia/offset_allocator.h",
+        "include/loia/optional.h",
+        "include/loia/reflect.h",
+        "include/loia/small_vec.h",
+        "include/loia/span.h",
+        "include/loia/str_view.h",
+        "include/loia/string.h",
+        "include/loia/sync.h",
+        "include/loia/thread.h",
+        "include/loia/time.h",
+        "include/loia/unique_fn.h",
+        "include/loia/utility.h",
+        "include/loia/vec.h",
     ],
     copts = LIB_COPTS,
     includes = ["include"],
@@ -106,7 +106,7 @@ cc_library(
 )
 
 cc_test(
-    name = "base_test",
+    name = "loia_test",
     size = "small",
     srcs = [
         "tests/alloc_reloc_box_test.cpp",
@@ -128,7 +128,7 @@ cc_test(
     ],
     copts = TEST_COPTS,
     deps = [
-        ":base",
+        ":loia",
         "@gtest",
     ],
 )
@@ -138,5 +138,5 @@ cc_test(
     size = "small",
     srcs = ["tests/noexcept_zero_std_test.cpp"],
     copts = TEST_COPTS + ["-fno-exceptions"],
-    deps = [":base"],
+    deps = [":loia"],
 )

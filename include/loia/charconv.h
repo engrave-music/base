@@ -1,13 +1,13 @@
 #pragma once
 
-#include "base/expected.h"
-#include "base/fmt.h"
-#include "base/optional.h"
-#include "base/span.h"
-#include "base/str_view.h"
-#include "base/traits.h"
+#include "loia/expected.h"
+#include "loia/fmt.h"
+#include "loia/optional.h"
+#include "loia/span.h"
+#include "loia/str_view.h"
+#include "loia/traits.h"
 
-namespace base {
+namespace loia {
 
 inline constexpr usize kMaxIntChars = 21;
 inline constexpr usize kMaxBinChars = 65;
@@ -247,4 +247,4 @@ inline void append_chars(StrBuf &out, T value, FloatFormat fmt, int precision) {
     }
 }
 
-} // namespace base
+} // namespace loia

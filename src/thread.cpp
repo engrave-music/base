@@ -1,4 +1,4 @@
-#include "base/thread.h"
+#include "loia/thread.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace base {
+namespace loia {
 
 #if defined(_WIN32)
 
@@ -174,4 +174,4 @@ void yield() noexcept { sched_yield(); }
 
 #endif
 
-} // namespace base
+} // namespace loia

@@ -1,11 +1,11 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/span.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/span.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 template <class T, usize N>
 struct Array {
@@ -181,4 +181,4 @@ struct IsTriviallyRelocatable<Array<T, N>> : bool_constant<is_trivially_relocata
 template <class T>
 struct IsTriviallyRelocatable<Array<T, 0>> : true_type {};
 
-} // namespace base
+} // namespace loia

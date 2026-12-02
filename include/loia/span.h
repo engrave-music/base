@@ -1,10 +1,10 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 inline constexpr usize dynamic_extent = static_cast<usize>(-1);
 
@@ -23,17 +23,17 @@ template <class T, usize E>
 inline constexpr bool is_span_v<Span<T, E>> = true;
 
 template <class T>
-inline constexpr bool is_span_base_array_v = false;
+inline constexpr bool is_span_loia_array_v = false;
 
 template <class T, usize N>
-inline constexpr bool is_span_base_array_v<Array<T, N>> = true;
+inline constexpr bool is_span_loia_array_v<Array<T, N>> = true;
 
 template <class From, class To>
 concept SpanQualificationConvertible = is_convertible_v<From (*)[], To (*)[]>;
 
 template <class R, class T>
 concept ContiguousRangeFor =
-    !is_span_v<remove_cvref_t<R>> && !is_span_base_array_v<remove_cvref_t<R>> && !is_array_v<remove_cvref_t<R>> && requires(R &&r) {
+    !is_span_v<remove_cvref_t<R>> && !is_span_loia_array_v<remove_cvref_t<R>> && !is_array_v<remove_cvref_t<R>> && requires(R &&r) {
         { r.data() };
         requires is_pointer_v<decltype(r.data())>;
         requires SpanQualificationConvertible<remove_pointer_t<decltype(r.data())>, T>;
@@ -256,9 +256,9 @@ public:
     }
 
     constexpr void swap(Span &other) noexcept {
-        base::swap(storage_.data_, other.storage_.data_);
+        loia::swap(storage_.data_, other.storage_.data_);
         if constexpr (Extent == dynamic_extent) {
-            base::swap(storage_.size_, other.storage_.size_);
+            loia::swap(storage_.size_, other.storage_.size_);
         }
     }
 
@@ -307,4 +307,4 @@ template <class T, usize E>
     return Span<u8, ByteExtent>(reinterpret_cast<u8 *>(s.data()), s.size_bytes());
 }
 
-} // namespace base
+} // namespace loia

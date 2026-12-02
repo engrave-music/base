@@ -1,4 +1,4 @@
-#include "base/json.h"
+#include "loia/json.h"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -12,16 +12,16 @@
 #include <arm_neon.h>
 #endif
 
-#include "base/algo.h"
-#include "base/alloc.h"
-#include "base/vec.h"
 #include "charconv_internal.h"
+#include "loia/algo.h"
+#include "loia/alloc.h"
+#include "loia/vec.h"
 
-namespace base {
+namespace loia {
 
 namespace {
 
-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "base::json SWAR requires little-endian byte order");
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "loia::json SWAR requires little-endian byte order");
 
 using detail::charconv::eisel_lemire_f64;
 using detail::charconv::kDigits100;
@@ -285,21 +285,21 @@ void dedup_hash_impl(Pair<String, Json> *data, usize &size) {
             const Idx idx = table[slot];
             if (idx == kEmpty) {
                 if (write != read) {
-                    data[write] = base::move(data[read]);
+                    data[write] = loia::move(data[read]);
                 }
                 table[slot] = static_cast<Idx>(write);
                 ++write;
                 break;
             }
             if (data[idx].first.view() == k) {
-                data[idx].second = base::move(data[read].second);
+                data[idx].second = loia::move(data[read].second);
                 break;
             }
             slot = (slot + 1) & mask;
         }
     }
     if (write < size) {
-        base::destroy_n(data + write, size - write);
+        loia::destroy_n(data + write, size - write);
         size = write;
     }
 }
@@ -312,28 +312,28 @@ void sort_keys_indexed_impl(Pair<String, Json> *&data, usize &size, usize &cap_a
     for (usize i = 0; i < size; ++i) {
         order.push_back(static_cast<Idx>(i));
     }
-    base::sort(order.begin(), order.end(), [data](Idx a, Idx b) noexcept {
+    loia::sort(order.begin(), order.end(), [data](Idx a, Idx b) noexcept {
         const int cmp = data[a].first.view().compare(data[b].first.view());
         return cmp != 0 ? (cmp < 0) : (a < b);
     });
 
     const usize cur_cap = cap_and_flags & cap_mask;
-    void *mem = base::alloc_bytes(cur_cap * sizeof(Entry), alignof(Entry));
-    if (!mem) base::oom_abort();
+    void *mem = loia::alloc_bytes(cur_cap * sizeof(Entry), alignof(Entry));
+    if (!mem) loia::oom_abort();
     Entry *new_data = static_cast<Entry *>(mem);
 
     usize out_i = 0;
     for (usize i = 0; i < size; ++i) {
         const usize src_i = static_cast<usize>(order[i]);
         if (i + 1 < size && data[src_i].first.view() == data[order[i + 1]].first.view()) {
-            base::destroy_at(data + src_i);
+            loia::destroy_at(data + src_i);
         } else {
-            base::construct_at(new_data + out_i, base::move(data[src_i]));
-            base::destroy_at(data + src_i);
+            loia::construct_at(new_data + out_i, loia::move(data[src_i]));
+            loia::destroy_at(data + src_i);
             ++out_i;
         }
     }
-    base::free_bytes(data, cur_cap * sizeof(Entry), alignof(Entry));
+    loia::free_bytes(data, cur_cap * sizeof(Entry), alignof(Entry));
     data = new_data;
     size = out_i;
     cap_and_flags = cur_cap | sorted_flag;
@@ -358,12 +358,12 @@ bool objects_equal(const JsonObject &oa, const JsonObject &ob, bool order_sensit
 
     if (n > 32 && n < 0x7FFFFFFFu) {
         const usize table_size = next_pow2(n) << 1;
-        if (u32 *table = base::alloc_array<u32>(table_size)) {
-            auto free_guard = base::make_defer([table, table_size]() noexcept { base::free_array(table, table_size); });
+        if (u32 *table = loia::alloc_array<u32>(table_size)) {
+            auto free_guard = loia::make_defer([table, table_size]() noexcept { loia::free_array(table, table_size); });
             constexpr u32 kEmpty = 0xFFFFFFFFu;
             constexpr u32 kMatchedBit = 0x80000000u;
             const usize mask = table_size - 1;
-            base::mem_set(table, 0xFF, table_size * sizeof(u32));
+            loia::mem_set(table, 0xFF, table_size * sizeof(u32));
 
             bool ob_has_dup = false;
             for (usize i = 0; i < n; ++i) {
@@ -600,7 +600,7 @@ void JsonDecodeError::prepend_field(StrView name) {
     next.append(name);
     if (needs_dot) next.push_back('.');
     next.append(path.view());
-    path = base::move(next);
+    path = loia::move(next);
 }
 
 void JsonDecodeError::prepend_index(usize index) {
@@ -641,9 +641,9 @@ Json::Json(const Json &other) : kind_(other.kind_) {
         case JsonKind::Int: storage_.i = other.storage_.i; break;
         case JsonKind::Uint: storage_.u = other.storage_.u; break;
         case JsonKind::Double: storage_.d = other.storage_.d; break;
-        case JsonKind::String: base::construct_at(&storage_.s, other.storage_.s); break;
-        case JsonKind::Array: base::construct_at(&storage_.arr, other.storage_.arr); break;
-        case JsonKind::Object: base::construct_at(&storage_.obj, other.storage_.obj); break;
+        case JsonKind::String: loia::construct_at(&storage_.s, other.storage_.s); break;
+        case JsonKind::Array: loia::construct_at(&storage_.arr, other.storage_.arr); break;
+        case JsonKind::Object: loia::construct_at(&storage_.obj, other.storage_.obj); break;
     }
 }
 
@@ -656,28 +656,28 @@ void Json::move_init_from(Json &&other) noexcept {
         case JsonKind::Uint: storage_.u = other.storage_.u; break;
         case JsonKind::Double: storage_.d = other.storage_.d; break;
         case JsonKind::String:
-            base::construct_at(&storage_.s, base::move(other.storage_.s));
-            base::destroy_at(&other.storage_.s);
+            loia::construct_at(&storage_.s, loia::move(other.storage_.s));
+            loia::destroy_at(&other.storage_.s);
             break;
         case JsonKind::Array:
-            base::construct_at(&storage_.arr, base::move(other.storage_.arr));
-            base::destroy_at(&other.storage_.arr);
+            loia::construct_at(&storage_.arr, loia::move(other.storage_.arr));
+            loia::destroy_at(&other.storage_.arr);
             break;
         case JsonKind::Object:
-            base::construct_at(&storage_.obj, base::move(other.storage_.obj));
-            base::destroy_at(&other.storage_.obj);
+            loia::construct_at(&storage_.obj, loia::move(other.storage_.obj));
+            loia::destroy_at(&other.storage_.obj);
             break;
     }
     other.kind_ = JsonKind::Null;
 }
 
-Json::Json(Json &&other) noexcept { move_init_from(base::move(other)); }
+Json::Json(Json &&other) noexcept { move_init_from(loia::move(other)); }
 
 void Json::destroy() noexcept {
     switch (kind_) {
-        case JsonKind::String: base::destroy_at(&storage_.s); break;
-        case JsonKind::Array: base::destroy_at(&storage_.arr); break;
-        case JsonKind::Object: base::destroy_at(&storage_.obj); break;
+        case JsonKind::String: loia::destroy_at(&storage_.s); break;
+        case JsonKind::Array: loia::destroy_at(&storage_.arr); break;
+        case JsonKind::Object: loia::destroy_at(&storage_.obj); break;
         case JsonKind::Null:
         case JsonKind::Bool:
         case JsonKind::Int:
@@ -689,9 +689,9 @@ void Json::destroy() noexcept {
 
 void Json::swap(Json &other) noexcept {
     if (this == &other) return;
-    Json tmp(base::move(*this));
-    move_init_from(base::move(other));
-    other.move_init_from(base::move(tmp));
+    Json tmp(loia::move(*this));
+    move_init_from(loia::move(other));
+    other.move_init_from(loia::move(tmp));
 }
 
 Json *Json::find(StrView key) noexcept {
@@ -737,16 +737,16 @@ bool Json::empty() const noexcept {
 JsonArray::JsonArray(const JsonArray &other) {
     const usize n = other.size_;
     if (n == 0) return;
-    void *mem = base::alloc_bytes(n * sizeof(Json), alignof(Json));
-    if (!mem) base::oom_abort();
+    void *mem = loia::alloc_bytes(n * sizeof(Json), alignof(Json));
+    if (!mem) loia::oom_abort();
     Json *dst = static_cast<Json *>(mem);
     usize constructed = 0;
-    auto guard = base::make_defer([dst, n, &constructed]() noexcept {
-        base::destroy_n(dst, constructed);
-        base::free_bytes(dst, n * sizeof(Json), alignof(Json));
+    auto guard = loia::make_defer([dst, n, &constructed]() noexcept {
+        loia::destroy_n(dst, constructed);
+        loia::free_bytes(dst, n * sizeof(Json), alignof(Json));
     });
     for (; constructed < n; ++constructed) {
-        base::construct_at(dst + constructed, other.data_[constructed]);
+        loia::construct_at(dst + constructed, other.data_[constructed]);
     }
     guard.dismiss();
     data_ = dst;
@@ -755,13 +755,13 @@ JsonArray::JsonArray(const JsonArray &other) {
 }
 
 void JsonArray::destroy_nonempty() noexcept {
-    base::destroy_n(data_, size_);
-    base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+    loia::destroy_n(data_, size_);
+    loia::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
 }
 
 void JsonArray::clear() noexcept {
     if (size_ > 0) {
-        base::destroy_n(data_, size_);
+        loia::destroy_n(data_, size_);
         size_ = 0;
     }
 }
@@ -781,16 +781,16 @@ usize JsonArray::grow_capacity(usize min_cap) const noexcept {
 }
 
 void JsonArray::reallocate_to(usize new_cap) {
-    if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
-    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
-    if (!mem) base::oom_abort();
+    if (new_cap == 0 || new_cap > max_size()) loia::oom_abort();
+    void *mem = loia::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
+    if (!mem) loia::oom_abort();
     Json *new_data = static_cast<Json *>(mem);
     for (usize i = 0; i < size_; ++i) {
-        base::construct_at(new_data + i, base::move(data_[i]));
-        base::destroy_at(data_ + i);
+        loia::construct_at(new_data + i, loia::move(data_[i]));
+        loia::destroy_at(data_ + i);
     }
     if (data_) {
-        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+        loia::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
     }
     data_ = new_data;
     cap_ = new_cap;
@@ -801,14 +801,14 @@ void JsonArray::reserve(usize n) {
     reallocate_to(grow_capacity(n));
 }
 
-void JsonArray::push_back(const Json &value) { base::ignore = emplace_back(value); }
+void JsonArray::push_back(const Json &value) { loia::ignore = emplace_back(value); }
 
-void JsonArray::push_back(Json &&value) { base::ignore = emplace_back(base::move(value)); }
+void JsonArray::push_back(Json &&value) { loia::ignore = emplace_back(loia::move(value)); }
 
 void JsonArray::pop_back() noexcept {
     detail::debug_assert(size_ > 0);
     --size_;
-    base::destroy_at(data_ + size_);
+    loia::destroy_at(data_ + size_);
 }
 
 bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept {
@@ -824,16 +824,16 @@ bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept {
 JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_flags_ & kSortedFlag) {
     const usize n = other.size_;
     if (n == 0) return;
-    void *mem = base::alloc_bytes(n * sizeof(value_type), alignof(value_type));
-    if (!mem) base::oom_abort();
+    void *mem = loia::alloc_bytes(n * sizeof(value_type), alignof(value_type));
+    if (!mem) loia::oom_abort();
     value_type *dst = static_cast<value_type *>(mem);
     usize constructed = 0;
-    auto guard = base::make_defer([dst, n, &constructed]() noexcept {
-        base::destroy_n(dst, constructed);
-        base::free_bytes(dst, n * sizeof(value_type), alignof(value_type));
+    auto guard = loia::make_defer([dst, n, &constructed]() noexcept {
+        loia::destroy_n(dst, constructed);
+        loia::free_bytes(dst, n * sizeof(value_type), alignof(value_type));
     });
     for (; constructed < n; ++constructed) {
-        base::construct_at(dst + constructed, other.data_[constructed]);
+        loia::construct_at(dst + constructed, other.data_[constructed]);
     }
     guard.dismiss();
     data_ = dst;
@@ -842,13 +842,13 @@ JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_f
 }
 
 void JsonObject::destroy_nonempty() noexcept {
-    base::destroy_n(data_, size_);
-    base::free_bytes(data_, capacity() * sizeof(value_type), alignof(value_type));
+    loia::destroy_n(data_, size_);
+    loia::free_bytes(data_, capacity() * sizeof(value_type), alignof(value_type));
 }
 
 void JsonObject::clear() noexcept {
     if (size_ > 0) {
-        base::destroy_n(data_, size_);
+        loia::destroy_n(data_, size_);
         size_ = 0;
     }
 }
@@ -869,17 +869,17 @@ usize JsonObject::grow_capacity(usize min_cap) const noexcept {
 }
 
 void JsonObject::reallocate_to(usize new_cap) {
-    if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
+    if (new_cap == 0 || new_cap > max_size()) loia::oom_abort();
     const usize cur_cap = capacity();
-    void *mem = base::alloc_bytes(new_cap * sizeof(value_type), alignof(value_type));
-    if (!mem) base::oom_abort();
+    void *mem = loia::alloc_bytes(new_cap * sizeof(value_type), alignof(value_type));
+    if (!mem) loia::oom_abort();
     value_type *new_data = static_cast<value_type *>(mem);
     for (usize i = 0; i < size_; ++i) {
-        base::construct_at(new_data + i, base::move(data_[i]));
-        base::destroy_at(data_ + i);
+        loia::construct_at(new_data + i, loia::move(data_[i]));
+        loia::destroy_at(data_ + i);
     }
     if (data_) {
-        base::free_bytes(data_, cur_cap * sizeof(value_type), alignof(value_type));
+        loia::free_bytes(data_, cur_cap * sizeof(value_type), alignof(value_type));
     }
     data_ = new_data;
     cap_and_flags_ = (cap_and_flags_ & kSortedFlag) | new_cap;
@@ -895,10 +895,10 @@ JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value)
         reallocate_to(grow_capacity(size_ + 1));
     }
     for (usize i = size_; i > idx; --i) {
-        base::construct_at(data_ + i, base::move(data_[i - 1]));
-        base::destroy_at(data_ + i - 1);
+        loia::construct_at(data_ + i, loia::move(data_[i - 1]));
+        loia::destroy_at(data_ + i - 1);
     }
-    value_type *slot = base::construct_at(data_ + idx, value_type{base::move(key), base::move(value)});
+    value_type *slot = loia::construct_at(data_ + idx, value_type{loia::move(key), loia::move(value)});
     ++size_;
     return slot;
 }
@@ -906,7 +906,7 @@ JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value)
 JsonObject::iterator JsonObject::find(StrView key) noexcept {
     if (is_sorted()) {
         iterator it =
-            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+            loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
         if (it != end() && it->first.view() == key) return it;
         return end();
     }
@@ -919,7 +919,7 @@ JsonObject::iterator JsonObject::find(StrView key) noexcept {
 JsonObject::const_iterator JsonObject::find(StrView key) const noexcept {
     if (is_sorted()) {
         const_iterator it =
-            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+            loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
         if (it != end() && it->first.view() == key) return it;
         return end();
     }
@@ -932,50 +932,50 @@ JsonObject::const_iterator JsonObject::find(StrView key) const noexcept {
 Json &JsonObject::operator[](StrView key) {
     if (is_sorted()) {
         iterator it =
-            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+            loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
         if (it != end() && it->first.view() == key) return it->second;
         const usize idx = static_cast<usize>(it - data_);
         // Copy key before possible reallocation (key may alias a string inside *this).
         String owned_key(key);
-        return insert_at(idx, base::move(owned_key), Json{})->second;
+        return insert_at(idx, loia::move(owned_key), Json{})->second;
     }
     for (usize i = 0; i < size_; ++i) {
         if (data_[i].first.view() == key) return data_[i].second;
     }
     String owned_key(key);
-    return insert_at(size_, base::move(owned_key), Json{})->second;
+    return insert_at(size_, loia::move(owned_key), Json{})->second;
 }
 
 Json &JsonObject::insert_or_assign(StrView key, Json value) {
     if (is_sorted()) {
         iterator it =
-            base::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
+            loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
         if (it != end() && it->first.view() == key) {
-            it->second = base::move(value);
+            it->second = loia::move(value);
             return it->second;
         }
         const usize idx = static_cast<usize>(it - data_);
         String owned_key(key);
-        return insert_at(idx, base::move(owned_key), base::move(value))->second;
+        return insert_at(idx, loia::move(owned_key), loia::move(value))->second;
     }
     for (usize i = 0; i < size_; ++i) {
         if (data_[i].first.view() == key) {
-            data_[i].second = base::move(value);
+            data_[i].second = loia::move(value);
             return data_[i].second;
         }
     }
     String owned_key(key);
-    return insert_at(size_, base::move(owned_key), base::move(value))->second;
+    return insert_at(size_, loia::move(owned_key), loia::move(value))->second;
 }
 
 bool JsonObject::erase(StrView key) noexcept {
     iterator it = find(key);
     if (it == end()) return false;
     const usize idx = static_cast<usize>(it - data_);
-    base::destroy_at(data_ + idx);
+    loia::destroy_at(data_ + idx);
     for (usize i = idx + 1; i < size_; ++i) {
-        base::construct_at(data_ + i - 1, base::move(data_[i]));
-        base::destroy_at(data_ + i);
+        loia::construct_at(data_ + i - 1, loia::move(data_[i]));
+        loia::destroy_at(data_ + i);
     }
     --size_;
     return true;
@@ -985,7 +985,7 @@ void JsonObject::push_back(String key, Json value) {
     if (size_ == capacity()) {
         reallocate_to(grow_capacity(size_ + 1));
     }
-    base::construct_at(data_ + size_, value_type{base::move(key), base::move(value)});
+    loia::construct_at(data_ + size_, value_type{loia::move(key), loia::move(value)});
     ++size_;
     cap_and_flags_ &= kCapMask;
 }
@@ -1004,16 +1004,16 @@ void JsonObject::deduplicate() {
                 }
             }
             if (existing < write) {
-                data_[existing].second = base::move(data_[read].second);
+                data_[existing].second = loia::move(data_[read].second);
             } else {
                 if (write != read) {
-                    data_[write] = base::move(data_[read]);
+                    data_[write] = loia::move(data_[read]);
                 }
                 ++write;
             }
         }
         if (write < size_) {
-            base::destroy_n(data_ + write, size_ - write);
+            loia::destroy_n(data_ + write, size_ - write);
             size_ = write;
         }
         return;
@@ -1044,7 +1044,7 @@ void JsonObject::sort_keys() {
     }
 
     if (size_ <= 16) {
-        base::insertion_sort(data_, data_ + size_,
+        loia::insertion_sort(data_, data_ + size_,
                              [](const value_type &a, const value_type &b) noexcept { return a.first.view() < b.first.view(); });
         usize write = 0;
         for (usize read = 0; read < size_; ++read) {
@@ -1052,12 +1052,12 @@ void JsonObject::sort_keys() {
                 continue;
             }
             if (write != read) {
-                data_[write] = base::move(data_[read]);
+                data_[write] = loia::move(data_[read]);
             }
             ++write;
         }
         if (write < size_) {
-            base::destroy_n(data_ + write, size_ - write);
+            loia::destroy_n(data_ + write, size_ - write);
             size_ = write;
         }
         cap_and_flags_ |= kSortedFlag;
@@ -1112,7 +1112,7 @@ bool json_equal(const Json &a, const Json &b, bool order_sensitive_objects) noex
         case JsonKind::Object: return objects_equal(a.storage_.obj, b.storage_.obj, order_sensitive_objects);
         case JsonKind::Int:
         case JsonKind::Uint:
-        case JsonKind::Double: base::unreachable();
+        case JsonKind::Double: loia::unreachable();
     }
     return false;
 }
@@ -3486,11 +3486,11 @@ bool JsonReader::read_dom(Json &out) {
         String s;
         if (end - cur >= 17 && try_parse_sso_string_interior(cur, s)) [[likely]] {
             pos_ = static_cast<usize>(cur - p);
-            out = Json(base::move(s));
+            out = Json(loia::move(s));
             return true;
         }
         if (!read_string(s)) return false;
-        out = Json(base::move(s));
+        out = Json(loia::move(s));
         return true;
     }
     if (c == '-' || is_digit(c)) {
@@ -3557,7 +3557,7 @@ bool JsonReader::read_dom(Json &out) {
         if (*cur == ']') {
             pos_ = static_cast<usize>(cur - p) + 1;
             if (depth_ > 0) --depth_;
-            out = Json(base::move(arr));
+            out = Json(loia::move(arr));
             return true;
         }
         if (*cur == ',') [[unlikely]] {
@@ -3572,9 +3572,9 @@ bool JsonReader::read_dom(Json &out) {
                     const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
                     if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
                         if (dn.kind == FastDomNumber::Kind::Int) {
-                            base::ignore = arr.emplace_back(static_cast<i64>(dn.val.i));
+                            loia::ignore = arr.emplace_back(static_cast<i64>(dn.val.i));
                         } else {
-                            base::ignore = arr.emplace_back(static_cast<f64>(dn.val.d));
+                            loia::ignore = arr.emplace_back(static_cast<f64>(dn.val.d));
                         }
                         goto dom_arr_sep;
                     }
@@ -3583,26 +3583,26 @@ bool JsonReader::read_dom(Json &out) {
                 if (end - cur >= 17) [[likely]] {
                     String s;
                     if (try_parse_sso_string_interior(cur, s)) [[likely]] {
-                        base::ignore = arr.emplace_back(base::move(s));
+                        loia::ignore = arr.emplace_back(loia::move(s));
                         goto dom_arr_sep;
                     }
                 }
             } else if (ch == 't') {
                 if (end - cur >= 4 && __builtin_memcmp(cur, "true", 4) == 0) [[likely]] {
                     cur += 4;
-                    base::ignore = arr.emplace_back(true);
+                    loia::ignore = arr.emplace_back(true);
                     goto dom_arr_sep;
                 }
             } else if (ch == 'f') {
                 if (end - cur >= 5 && __builtin_memcmp(cur, "false", 5) == 0) [[likely]] {
                     cur += 5;
-                    base::ignore = arr.emplace_back(false);
+                    loia::ignore = arr.emplace_back(false);
                     goto dom_arr_sep;
                 }
             } else if (ch == 'n') {
                 if (end - cur >= 4 && __builtin_memcmp(cur, "null", 4) == 0) [[likely]] {
                     cur += 4;
-                    base::ignore = arr.emplace_back(nullptr);
+                    loia::ignore = arr.emplace_back(nullptr);
                     goto dom_arr_sep;
                 }
             }
@@ -3628,7 +3628,7 @@ bool JsonReader::read_dom(Json &out) {
             fail_here(sep.err_code, sep.err_msg);
             return false;
         }
-        out = Json(base::move(arr));
+        out = Json(loia::move(arr));
         return true;
     }
     if (c == '{') {
@@ -3649,7 +3649,7 @@ bool JsonReader::read_dom(Json &out) {
             pos_ = static_cast<usize>(cur - p) + 1;
             if (depth_ > 0) --depth_;
             if (opts_.sort_keys) obj.sort_keys();
-            out = Json(base::move(obj));
+            out = Json(loia::move(obj));
             return true;
         }
         String key;
@@ -3695,9 +3695,9 @@ bool JsonReader::read_dom(Json &out) {
                     const FastDomNumber dn = try_parse_dom_number_interior(cur, end);
                     if (dn.kind != FastDomNumber::Kind::None) [[likely]] {
                         if (dn.kind == FastDomNumber::Kind::Int) {
-                            obj.push_back(base::move(key), Json(dn.val.i));
+                            obj.push_back(loia::move(key), Json(dn.val.i));
                         } else {
-                            obj.push_back(base::move(key), Json(dn.val.d));
+                            obj.push_back(loia::move(key), Json(dn.val.d));
                         }
                         goto dom_obj_sep;
                     }
@@ -3706,26 +3706,26 @@ bool JsonReader::read_dom(Json &out) {
                 if (end - cur >= 17) [[likely]] {
                     String s;
                     if (try_parse_sso_string_interior(cur, s)) [[likely]] {
-                        obj.push_back(base::move(key), Json(base::move(s)));
+                        obj.push_back(loia::move(key), Json(loia::move(s)));
                         goto dom_obj_sep;
                     }
                 }
             } else if (ch == 't') {
                 if (end - cur >= 4 && __builtin_memcmp(cur, "true", 4) == 0) [[likely]] {
                     cur += 4;
-                    obj.push_back(base::move(key), Json(true));
+                    obj.push_back(loia::move(key), Json(true));
                     goto dom_obj_sep;
                 }
             } else if (ch == 'f') {
                 if (end - cur >= 5 && __builtin_memcmp(cur, "false", 5) == 0) [[likely]] {
                     cur += 5;
-                    obj.push_back(base::move(key), Json(false));
+                    obj.push_back(loia::move(key), Json(false));
                     goto dom_obj_sep;
                 }
             } else if (ch == 'n') {
                 if (end - cur >= 4 && __builtin_memcmp(cur, "null", 4) == 0) [[likely]] {
                     cur += 4;
-                    obj.push_back(base::move(key), Json(nullptr));
+                    obj.push_back(loia::move(key), Json(nullptr));
                     goto dom_obj_sep;
                 }
             }
@@ -3733,7 +3733,7 @@ bool JsonReader::read_dom(Json &out) {
                 pos_ = static_cast<usize>(cur - p);
                 Json val;
                 if (!read_dom(val)) return false;
-                obj.push_back(base::move(key), base::move(val));
+                obj.push_back(loia::move(key), loia::move(val));
                 cur = p + pos_;
             }
         dom_obj_sep:
@@ -3757,7 +3757,7 @@ bool JsonReader::read_dom(Json &out) {
         } else {
             obj.deduplicate();
         }
-        out = Json(base::move(obj));
+        out = Json(loia::move(obj));
         return true;
     }
     if (c == '+' || c == '.' || c == 'N' || c == 'I') {
@@ -3803,7 +3803,7 @@ struct JsonFastAccess {
 
         explicit SuspendSession(JsonWriter &writer) noexcept : w(writer) {
             detach(w);
-            saved_depth = base::exchange(w.fast_depth_, 0);
+            saved_depth = loia::exchange(w.fast_depth_, 0);
         }
 
         ~SuspendSession() noexcept {
@@ -3843,7 +3843,7 @@ struct JsonFastAccess {
     static inline void put_repeat(JsonWriter &w, usize count, char ch) {
         if (count == 0) return;
         ensure_space(w, count);
-        base::mem_set(w.cur_.pos, static_cast<unsigned char>(ch), count);
+        loia::mem_set(w.cur_.pos, static_cast<unsigned char>(ch), count);
         w.cur_.pos += count;
     }
 
@@ -3905,7 +3905,7 @@ struct JsonFastAccess {
         char *dst = w.cur_.pos;
         dst[0] = ch;
         dst[1] = '\n';
-        base::mem_set(dst + 2, ' ', spaces);
+        loia::mem_set(dst + 2, ' ', spaces);
         w.cur_.pos = dst + 2 + spaces;
     }
 
@@ -3923,7 +3923,7 @@ struct JsonFastAccess {
         ensure_space(w, 2 + spaces);
         char *dst = w.cur_.pos;
         dst[0] = '\n';
-        base::mem_set(dst + 1, ' ', spaces);
+        loia::mem_set(dst + 1, ' ', spaces);
         dst[1 + spaces] = ch;
         w.cur_.pos = dst + 2 + spaces;
     }
@@ -4645,7 +4645,7 @@ struct JsonFastAccess {
         for (usize i = 0; i < sz; ++i) {
             order.push_back(i);
         }
-        base::sort(order.begin(), order.end(), [entries](usize a, usize b) noexcept {
+        loia::sort(order.begin(), order.end(), [entries](usize a, usize b) noexcept {
             const int cmp = entries[a].first.view().compare(entries[b].first.view());
             return cmp != 0 ? (cmp < 0) : (a < b);
         });
@@ -5419,7 +5419,7 @@ inline bool decode_dom_opt(JsonRef ref, Optional<T> &opt, bool reject_null, Json
     }
     T v{};
     if (!read_elem(v)) return false;
-    opt.emplace(base::move(v));
+    opt.emplace(loia::move(v));
     return true;
 }
 
@@ -5455,7 +5455,7 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
         case JsonFieldKind::U64: return decode_dom_int(ref, *reinterpret_cast<u64 *>(member), err);
         case JsonFieldKind::F32: return decode_dom_f32(ref, *reinterpret_cast<f32 *>(member), err);
         case JsonFieldKind::F64: return decode_dom_f64(ref, *reinterpret_cast<f64 *>(member), err);
-        case JsonFieldKind::BaseString: return decode_dom_string(ref, *reinterpret_cast<String *>(member), err);
+        case JsonFieldKind::LoiaString: return decode_dom_string(ref, *reinterpret_cast<String *>(member), err);
         case JsonFieldKind::OptBool:
             return decode_dom_opt(ref, *reinterpret_cast<Optional<bool> *>(member), reject_null, JsonErrorCode::ExpectedBool,
                                   "expected boolean", err, [&](bool &v) { return decode_dom_bool(ref, v, err); });
@@ -5477,7 +5477,7 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
         case JsonFieldKind::OptF64:
             return decode_dom_opt(ref, *reinterpret_cast<Optional<f64> *>(member), reject_null, JsonErrorCode::ExpectedNumber,
                                   "expected number", err, [&](f64 &v) { return decode_dom_f64(ref, v, err); });
-        case JsonFieldKind::OptBaseString:
+        case JsonFieldKind::OptLoiaString:
             return decode_dom_opt(ref, *reinterpret_cast<Optional<String> *>(member), reject_null, JsonErrorCode::ExpectedString,
                                   "expected string", err, [&](String &v) { return decode_dom_string(ref, v, err); });
         case JsonFieldKind::VecI32:
@@ -5489,7 +5489,7 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
         case JsonFieldKind::VecF64:
             return decode_dom_vec(ref, *reinterpret_cast<Vec<f64> *>(member), err,
                                   [&](JsonRef er, f64 &v) { return decode_dom_f64(er, v, err); });
-        case JsonFieldKind::VecBaseString:
+        case JsonFieldKind::VecLoiaString:
             return decode_dom_vec(ref, *reinterpret_cast<Vec<String> *>(member), err,
                                   [&](JsonRef er, String &v) { return decode_dom_string(er, v, err); });
         case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_dom_impl(ref, *f.sub.ptr, member, err);
@@ -5534,7 +5534,7 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
             }
             return true;
         }
-        case JsonFieldKind::Custom: base::unreachable();
+        case JsonFieldKind::Custom: loia::unreachable();
     }
     return false;
 }
@@ -5718,7 +5718,7 @@ bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonField
                     err.code = JsonErrorCode::ExpectedNumber;
                     err.detail.assign("expected number");
                     return false;
-                case JsonFieldKind::OptBaseString:
+                case JsonFieldKind::OptLoiaString:
                     err.code = JsonErrorCode::ExpectedString;
                     err.detail.assign("expected string");
                     return false;
@@ -5726,7 +5726,7 @@ bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonField
                     err.code = JsonErrorCode::ExpectedObject;
                     err.detail.assign("expected JSON object");
                     return false;
-                default: base::unreachable();
+                default: loia::unreachable();
             }
         }
         if (!r.read_null()) return false;
@@ -5738,9 +5738,9 @@ bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonField
             case JsonFieldKind::OptU64: reinterpret_cast<Optional<u64> *>(member)->reset(); return true;
             case JsonFieldKind::OptF32: reinterpret_cast<Optional<f32> *>(member)->reset(); return true;
             case JsonFieldKind::OptF64: reinterpret_cast<Optional<f64> *>(member)->reset(); return true;
-            case JsonFieldKind::OptBaseString: reinterpret_cast<Optional<String> *>(member)->reset(); return true;
+            case JsonFieldKind::OptLoiaString: reinterpret_cast<Optional<String> *>(member)->reset(); return true;
             case JsonFieldKind::OptNestedObject: f.mutate_fn(member, true); return true;
-            default: base::unreachable();
+            default: loia::unreachable();
         }
     }
     switch (f.kind) {
@@ -5786,7 +5786,7 @@ bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonField
             reinterpret_cast<Optional<f64> *>(member)->emplace(v);
             return true;
         }
-        case JsonFieldKind::OptBaseString: {
+        case JsonFieldKind::OptLoiaString: {
             auto &opt = *reinterpret_cast<Optional<String> *>(member);
             String &s = opt.emplace();
             if (!r.read_string(s)) {
@@ -5803,7 +5803,7 @@ bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonField
             }
             return true;
         }
-        default: base::unreachable();
+        default: loia::unreachable();
     }
 }
 
@@ -5817,7 +5817,7 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
         case JsonFieldKind::U64: return decode_text_u64(r, *reinterpret_cast<u64 *>(member));
         case JsonFieldKind::F32: return decode_text_f32(r, *reinterpret_cast<f32 *>(member), err);
         case JsonFieldKind::F64: return decode_text_f64(r, *reinterpret_cast<f64 *>(member), err);
-        case JsonFieldKind::BaseString: return r.read_string(*reinterpret_cast<String *>(member));
+        case JsonFieldKind::LoiaString: return r.read_string(*reinterpret_cast<String *>(member));
         case JsonFieldKind::OptBool:
         case JsonFieldKind::OptI32:
         case JsonFieldKind::OptI64:
@@ -5825,7 +5825,7 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
         case JsonFieldKind::OptU64:
         case JsonFieldKind::OptF32:
         case JsonFieldKind::OptF64:
-        case JsonFieldKind::OptBaseString:
+        case JsonFieldKind::OptLoiaString:
         case JsonFieldKind::OptNestedObject: return decode_direct_text_opt_field(r, f, member, err);
         case JsonFieldKind::VecI32:
             return decode_vec_text_fast(
@@ -5863,14 +5863,14 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
                     return false;
                 },
                 [&](f64 &v) { return decode_text_f64(r, v, err); });
-        case JsonFieldKind::VecBaseString:
+        case JsonFieldKind::VecLoiaString:
             return decode_vec_text_fast(
                 r, *reinterpret_cast<Vec<String> *>(member), err,
                 [](const char *&cur, const char *end, Vec<String> &vec) -> bool {
                     if (end - cur >= 17 && *cur == '"') [[likely]] {
                         String s;
                         if (try_parse_sso_string_interior(cur, s)) [[likely]] {
-                            vec.push_back(base::move(s));
+                            vec.push_back(loia::move(s));
                             return true;
                         }
                     }
@@ -5886,7 +5886,7 @@ bool JsonFastAccess::decode_direct_text_field_impl(JsonReader &r, const JsonFiel
             if (ok) r.pos_ = static_cast<usize>(cur - p);
             return ok;
         }
-        case JsonFieldKind::Custom: base::unreachable();
+        case JsonFieldKind::Custom: loia::unreachable();
     }
     return false;
 }
@@ -6040,7 +6040,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
             skip_ws_ptr(cur, end);
             unsigned char *const member = static_cast<unsigned char *>(obj) + f.offset;
             switch (f.kind) {
-                case JsonFieldKind::BaseString: {
+                case JsonFieldKind::LoiaString: {
                     String &s = *reinterpret_cast<String *>(member);
                     if (end - cur >= 17 && *cur == '"' && detail::StringBufAccess::is_short(s) && try_parse_sso_string_interior(cur, s))
                         [[likely]] {
@@ -6093,7 +6093,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
                     }
                     break;
                 }
-                case JsonFieldKind::OptBaseString: {
+                case JsonFieldKind::OptLoiaString: {
                     if (end - cur >= 17 && *cur == '"' &&
                         try_parse_opt_sso_string_interior(cur, *reinterpret_cast<Optional<String> *>(member))) [[likely]] {
                         continue;
@@ -6541,7 +6541,7 @@ void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &des
                 emit_key(f);
                 emit_f64(*reinterpret_cast<const f64 *>(member));
                 return;
-            case JsonFieldKind::BaseString:
+            case JsonFieldKind::LoiaString:
                 emit_key(f);
                 emit_str(reinterpret_cast<const String *>(member)->view());
                 return;
@@ -6558,7 +6558,7 @@ void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &des
                 emit_opt(f, *reinterpret_cast<const Optional<f32> *>(member), [&](f32 v) { emit_f64(static_cast<f64>(v)); });
                 return;
             case JsonFieldKind::OptF64: emit_opt(f, *reinterpret_cast<const Optional<f64> *>(member), emit_f64); return;
-            case JsonFieldKind::OptBaseString:
+            case JsonFieldKind::OptLoiaString:
                 emit_opt(f, *reinterpret_cast<const Optional<String> *>(member), [&](const String &s) { emit_str(s.view()); });
                 return;
             case JsonFieldKind::NestedObject:
@@ -6610,7 +6610,7 @@ void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &des
                 return;
             case JsonFieldKind::VecI64: emit_vec(f, *reinterpret_cast<const Vec<i64> *>(member), emit_i64); return;
             case JsonFieldKind::VecF64: emit_vec(f, *reinterpret_cast<const Vec<f64> *>(member), emit_f64); return;
-            case JsonFieldKind::VecBaseString:
+            case JsonFieldKind::VecLoiaString:
                 emit_vec(f, *reinterpret_cast<const Vec<String> *>(member), [&](const String &s) { emit_str(s.view()); });
                 return;
             case JsonFieldKind::Custom: {
@@ -6624,7 +6624,7 @@ void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &des
                 if constexpr (Compact) {
                     w.stack_.push_back(0x03u);
                     w.after_key_ = true;
-                    auto stack_guard = base::make_defer([&]() noexcept {
+                    auto stack_guard = loia::make_defer([&]() noexcept {
                         w.after_key_ = false;
                         w.stack_.pop_back();
                     });
@@ -6643,7 +6643,7 @@ void JsonFastAccess::encode_object_impl(JsonWriter &w, const JsonObjectDesc &des
         SmallVec<usize, 32> order;
         order.reserve(n);
         for (usize i = 0; i < n; ++i) order.push_back(i);
-        base::sort(order.begin(), order.end(), [&](usize a, usize b) noexcept {
+        loia::sort(order.begin(), order.end(), [&](usize a, usize b) noexcept {
             const int cmp = fields[a].name.compare(fields[b].name);
             return cmp != 0 ? (cmp < 0) : (a < b);
         });
@@ -6892,4 +6892,4 @@ bool decode_tagged_dom(JsonRef ref, StrView tag_key, Span<const StrView> tags, O
 
 } // namespace detail
 
-} // namespace base
+} // namespace loia

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "base/types.h"
+#include "loia/types.h"
 
-namespace base {
+namespace loia {
 
 namespace detail {
 
@@ -326,7 +326,7 @@ using underlying_type_t = typename detail::underlying_type_impl<T>::type;
 
 template <class T>
 add_rvalue_reference_t<T> declval() noexcept {
-    static_assert(detail::always_false_v<T>, "base::declval must not be evaluated");
+    static_assert(detail::always_false_v<T>, "loia::declval must not be evaluated");
 }
 
 // Constructibility, assignability, destructibility, triviality, nothrow traits.
@@ -694,4 +694,4 @@ struct IsTriviallyRelocatable : bool_constant<detail::eval_trivially_relocatable
 template <class T, usize N>
 struct IsTriviallyRelocatable<T[N]> : bool_constant<is_trivially_relocatable_v<T>> {};
 
-} // namespace base
+} // namespace loia

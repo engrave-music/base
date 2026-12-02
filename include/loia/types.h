@@ -1,6 +1,6 @@
 #pragma once
 
-namespace base {
+namespace loia {
 
 namespace types {
 
@@ -27,6 +27,6 @@ using size_t = usize;
 using ptrdiff_t = isize;
 using nullptr_t = decltype(nullptr);
 
-static_assert(sizeof(f32) == 4 && sizeof(f64) == 8, "base::f32/f64 require IEEE 32/64-bit floats");
+static_assert(sizeof(f32) == 4 && sizeof(f64) == 8, "loia::f32/f64 require IEEE 32/64-bit floats");
 
-} // namespace base
+} // namespace loia

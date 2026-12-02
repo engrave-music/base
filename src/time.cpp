@@ -1,4 +1,4 @@
-#include "base/time.h"
+#include "loia/time.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,7 +12,7 @@
 #include <time.h>
 #endif
 
-namespace base {
+namespace loia {
 
 #if defined(_WIN32)
 
@@ -83,4 +83,4 @@ SystemTime SystemClock::now() noexcept {
 
 #endif
 
-} // namespace base
+} // namespace loia

@@ -1,13 +1,13 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/span.h"
-#include "base/str_view.h"
-#include "base/string.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/span.h"
+#include "loia/str_view.h"
+#include "loia/string.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 namespace detail {
 struct StrBufAccess;
@@ -18,7 +18,7 @@ struct StrBuf {
 
     explicit StrBuf(usize cap) { buf_.reserve(cap); }
 
-    explicit StrBuf(String &&initial) noexcept : buf_(base::move(initial)) {}
+    explicit StrBuf(String &&initial) noexcept : buf_(loia::move(initial)) {}
 
     void append(StrView sv) { buf_.append(sv); }
 
@@ -34,7 +34,7 @@ struct StrBuf {
 
     [[nodiscard]] const String &str() const noexcept [[clang::lifetimebound]] { return buf_; }
 
-    [[nodiscard]] String take() noexcept { return base::move(buf_); }
+    [[nodiscard]] String take() noexcept { return loia::move(buf_); }
 
     void clear() noexcept { buf_.clear(); }
 
@@ -199,7 +199,7 @@ consteval FormatArg::Kind classify_format_arg() noexcept {
     } else if constexpr (SameAs<U, const void *> || SameAs<U, void *>) {
         return FormatArg::Kind::Ptr;
     } else {
-        static_assert(always_false_v<U>, "Type is not formattable; specialize base::Formatter<T>");
+        static_assert(always_false_v<U>, "Type is not formattable; specialize loia::Formatter<T>");
         return FormatArg::Kind::Custom;
     }
 }
@@ -465,7 +465,7 @@ template <class T>
     using U = remove_cv_t<T>;
     if constexpr (HasCustomFormatter<U>) {
         return FormatArg::from_custom({
-            static_cast<const void *>(base::addressof(val)),
+            static_cast<const void *>(loia::addressof(val)),
             [](StrBuf &out, const void *ptr, const FormatSpec &spec) { Formatter<U>::format(out, *static_cast<const U *>(ptr), spec); },
         });
     } else if constexpr (SameAs<U, bool>) {
@@ -497,7 +497,7 @@ template <class T>
     } else if constexpr (SameAs<U, const void *> || SameAs<U, void *>) {
         return FormatArg::from_ptr(val);
     } else {
-        static_assert(always_false_v<U>, "Type is not formattable; specialize base::Formatter<T>");
+        static_assert(always_false_v<U>, "Type is not formattable; specialize loia::Formatter<T>");
         return FormatArg{};
     }
 }
@@ -572,4 +572,4 @@ template <class... Args>
     return buf.take();
 }
 
-} // namespace base
+} // namespace loia

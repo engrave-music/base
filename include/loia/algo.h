@@ -1,11 +1,11 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/span.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/optional.h"
+#include "loia/span.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 struct Less {
     using is_transparent = void;
@@ -75,12 +75,12 @@ template <class It, class Pred>
 
 template <class T, usize E, class U>
 [[nodiscard]] constexpr T *find(Span<T, E> s, const U &val) {
-    return base::find(s.begin(), s.end(), val);
+    return loia::find(s.begin(), s.end(), val);
 }
 
 template <class T, usize E, class Pred>
 [[nodiscard]] constexpr T *find_if(Span<T, E> s, Pred pred) {
-    return base::find_if(s.begin(), s.end(), base::move(pred));
+    return loia::find_if(s.begin(), s.end(), loia::move(pred));
 }
 
 template <class T, usize E, class U>
@@ -101,7 +101,7 @@ template <class T, usize E, class Pred>
 
 template <class T, usize E, class U>
 [[nodiscard]] constexpr bool contains(Span<T, E> s, const U &val) {
-    return base::find(s.begin(), s.end(), val) != s.end();
+    return loia::find(s.begin(), s.end(), val) != s.end();
 }
 
 template <class It, class Pred>
@@ -155,7 +155,7 @@ template <class It, class T, class Comp>
 
 template <class It, class T>
 [[nodiscard]] constexpr It lower_bound(It first, It last, const T &val) {
-    return base::lower_bound(first, last, val, Less{});
+    return loia::lower_bound(first, last, val, Less{});
 }
 
 template <class It, class T, class Comp>
@@ -176,7 +176,7 @@ template <class It, class T, class Comp>
 
 template <class It, class T>
 [[nodiscard]] constexpr It upper_bound(It first, It last, const T &val) {
-    return base::upper_bound(first, last, val, Less{});
+    return loia::upper_bound(first, last, val, Less{});
 }
 
 template <class It1, class It2, class Pred>
@@ -238,7 +238,7 @@ constexpr void reverse(It first, It last) {
 
 template <class T, usize E>
 constexpr void reverse(Span<T, E> s) {
-    base::reverse(s.begin(), s.end());
+    loia::reverse(s.begin(), s.end());
 }
 
 template <class It1, class It2, class Comp>
@@ -252,7 +252,7 @@ template <class It1, class It2, class Comp>
 
 template <class It1, class It2>
 [[nodiscard]] constexpr bool lexicographical_compare(It1 first1, It1 last1, It2 first2, It2 last2) {
-    return base::lexicographical_compare(first1, last1, first2, last2, Less{});
+    return loia::lexicographical_compare(first1, last1, first2, last2, Less{});
 }
 
 namespace detail {
@@ -261,13 +261,13 @@ template <class It, class Comp>
 constexpr void insertion_sort_impl(It first, It last, Comp &comp) {
     if (first == last) return;
     for (It i = first + 1; i != last; ++i) {
-        auto key = base::move(*i);
+        auto key = loia::move(*i);
         It j = i;
         while (j != first && comp(key, *(j - 1))) {
-            *j = base::move(*(j - 1));
+            *j = loia::move(*(j - 1));
             --j;
         }
-        *j = base::move(key);
+        *j = loia::move(key);
     }
 }
 
@@ -280,7 +280,7 @@ constexpr void insertion_sort(It first, It last, Comp comp) {
 
 template <class It>
 constexpr void insertion_sort(It first, It last) {
-    base::insertion_sort(first, last, Less{});
+    loia::insertion_sort(first, last, Less{});
 }
 
 namespace detail {
@@ -366,9 +366,9 @@ template <class It>
 constexpr It rotate_range(It first, It middle, It last) {
     if (first == middle) return last;
     if (middle == last) return first;
-    base::reverse(first, middle);
-    base::reverse(middle, last);
-    base::reverse(first, last);
+    loia::reverse(first, middle);
+    loia::reverse(middle, last);
+    loia::reverse(first, last);
     return first + (last - middle);
 }
 
@@ -388,10 +388,10 @@ constexpr void inplace_merge_impl(It first, It mid, It last, Comp &comp) {
     It second_cut = mid;
     if (len1 > len2) {
         first_cut = first + len1 / 2;
-        second_cut = base::lower_bound(mid, last, *first_cut, pred);
+        second_cut = loia::lower_bound(mid, last, *first_cut, pred);
     } else {
         second_cut = mid + len2 / 2;
-        first_cut = base::upper_bound(first, mid, *second_cut, pred);
+        first_cut = loia::upper_bound(first, mid, *second_cut, pred);
     }
     It new_mid = rotate_range(first_cut, mid, second_cut);
     inplace_merge_impl(first, first_cut, new_mid, comp);
@@ -422,13 +422,13 @@ constexpr void merge_pass(SrcIt src, DstIt dst, isize n, isize width, Comp &comp
         isize out = left;
         while (i < mid && j < right) {
             if (comp(*(src + j), *(src + i))) {
-                *(dst + out++) = base::move(*(src + j++));
+                *(dst + out++) = loia::move(*(src + j++));
             } else {
-                *(dst + out++) = base::move(*(src + i++));
+                *(dst + out++) = loia::move(*(src + i++));
             }
         }
-        while (i < mid) *(dst + out++) = base::move(*(src + i++));
-        while (j < right) *(dst + out++) = base::move(*(src + j++));
+        while (i < mid) *(dst + out++) = loia::move(*(src + i++));
+        while (j < right) *(dst + out++) = loia::move(*(src + j++));
     }
 }
 
@@ -452,17 +452,17 @@ constexpr void sort(It first, It last, Comp comp) {
 
 template <class It>
 constexpr void sort(It first, It last) {
-    base::sort(first, last, Less{});
+    loia::sort(first, last, Less{});
 }
 
 template <class T, usize E, class Comp>
 constexpr void sort(Span<T, E> s, Comp comp) {
-    base::sort(s.begin(), s.end(), base::move(comp));
+    loia::sort(s.begin(), s.end(), loia::move(comp));
 }
 
 template <class T, usize E>
 constexpr void sort(Span<T, E> s) {
-    base::sort(s.begin(), s.end(), Less{});
+    loia::sort(s.begin(), s.end(), Less{});
 }
 
 template <class It, class ScratchIt, class Comp>
@@ -489,7 +489,7 @@ constexpr void stable_sort(It first, It last, ScratchIt scratch, Comp comp) {
     }
     if (in_scratch) {
         for (isize i = 0; i < n; ++i) {
-            *(first + i) = base::move(*(scratch + i));
+            *(first + i) = loia::move(*(scratch + i));
         }
     }
 }
@@ -497,7 +497,7 @@ constexpr void stable_sort(It first, It last, ScratchIt scratch, Comp comp) {
 template <class It, class ScratchIt>
     requires(!is_invocable_v<ScratchIt &, decltype(*declval<It &>()), decltype(*declval<It &>())>)
 constexpr void stable_sort(It first, It last, ScratchIt scratch) {
-    base::stable_sort(first, last, scratch, Less{});
+    loia::stable_sort(first, last, scratch, Less{});
 }
 
 template <class It, class Comp>
@@ -510,17 +510,17 @@ constexpr void stable_sort(It first, It last, Comp comp) {
 
 template <class It>
 constexpr void stable_sort(It first, It last) {
-    base::stable_sort(first, last, Less{});
+    loia::stable_sort(first, last, Less{});
 }
 
 template <class T, usize E, class Comp>
 constexpr void stable_sort(Span<T, E> s, Comp comp) {
-    base::stable_sort(s.begin(), s.end(), base::move(comp));
+    loia::stable_sort(s.begin(), s.end(), loia::move(comp));
 }
 
 template <class T, usize E>
 constexpr void stable_sort(Span<T, E> s) {
-    base::stable_sort(s.begin(), s.end(), Less{});
+    loia::stable_sort(s.begin(), s.end(), Less{});
 }
 
 namespace detail {
@@ -635,7 +635,7 @@ template <class It, class Eq>
         if (!pred(*write, *first)) {
             ++write;
             if (write != first) {
-                *write = base::move(*first);
+                *write = loia::move(*first);
             }
         }
     }
@@ -644,7 +644,7 @@ template <class It, class Eq>
 
 template <class It>
 [[nodiscard]] constexpr It unique(It first, It last) {
-    return base::unique(first, last, [](const auto &a, const auto &b) { return a == b; });
+    return loia::unique(first, last, [](const auto &a, const auto &b) { return a == b; });
 }
 
-} // namespace base
+} // namespace loia

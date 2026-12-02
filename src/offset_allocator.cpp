@@ -1,9 +1,9 @@
-#include "base/offset_allocator.h"
+#include "loia/offset_allocator.h"
 
-#include "base/alloc.h"
-#include "base/utility.h"
+#include "loia/alloc.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 namespace {
 
@@ -101,15 +101,15 @@ OffsetAllocator::OffsetAllocator(u32 size, u32 max_allocs) noexcept {
         return;
     }
 
-    nodes_ = base::alloc_array<Node>(max_allocs);
+    nodes_ = loia::alloc_array<Node>(max_allocs);
     if (nodes_ == nullptr) {
-        base::oom_abort();
+        loia::oom_abort();
     }
-    free_nodes_ = base::alloc_array<u32>(max_allocs);
+    free_nodes_ = loia::alloc_array<u32>(max_allocs);
     if (free_nodes_ == nullptr) {
-        base::free_array(nodes_, max_allocs);
+        loia::free_array(nodes_, max_allocs);
         nodes_ = nullptr;
-        base::oom_abort();
+        loia::oom_abort();
     }
 
     size_ = size;
@@ -118,30 +118,30 @@ OffsetAllocator::OffsetAllocator(u32 size, u32 max_allocs) noexcept {
 }
 
 OffsetAllocator::OffsetAllocator(OffsetAllocator &&other) noexcept
-    : size_(base::exchange(other.size_, 0u)), max_allocs_(base::exchange(other.max_allocs_, 0u)),
-      free_storage_(base::exchange(other.free_storage_, 0u)), used_bins_top_(base::exchange(other.used_bins_top_, 0u)),
-      free_count_(base::exchange(other.free_count_, 0u)), nodes_(base::exchange(other.nodes_, nullptr)),
-      free_nodes_(base::exchange(other.free_nodes_, nullptr)) {
-    base::mem_copy(used_bins_, other.used_bins_, sizeof(used_bins_));
-    base::mem_copy(bin_indices_, other.bin_indices_, sizeof(bin_indices_));
-    base::mem_set(other.used_bins_, 0, sizeof(other.used_bins_));
-    base::mem_set(other.bin_indices_, 0, sizeof(other.bin_indices_));
+    : size_(loia::exchange(other.size_, 0u)), max_allocs_(loia::exchange(other.max_allocs_, 0u)),
+      free_storage_(loia::exchange(other.free_storage_, 0u)), used_bins_top_(loia::exchange(other.used_bins_top_, 0u)),
+      free_count_(loia::exchange(other.free_count_, 0u)), nodes_(loia::exchange(other.nodes_, nullptr)),
+      free_nodes_(loia::exchange(other.free_nodes_, nullptr)) {
+    loia::mem_copy(used_bins_, other.used_bins_, sizeof(used_bins_));
+    loia::mem_copy(bin_indices_, other.bin_indices_, sizeof(bin_indices_));
+    loia::mem_set(other.used_bins_, 0, sizeof(other.used_bins_));
+    loia::mem_set(other.bin_indices_, 0, sizeof(other.bin_indices_));
 }
 
 OffsetAllocator &OffsetAllocator::operator=(OffsetAllocator &&other) noexcept {
-    if (this != base::addressof(other)) {
+    if (this != loia::addressof(other)) {
         release_storage();
-        size_ = base::exchange(other.size_, 0u);
-        max_allocs_ = base::exchange(other.max_allocs_, 0u);
-        free_storage_ = base::exchange(other.free_storage_, 0u);
-        used_bins_top_ = base::exchange(other.used_bins_top_, 0u);
-        free_count_ = base::exchange(other.free_count_, 0u);
-        nodes_ = base::exchange(other.nodes_, nullptr);
-        free_nodes_ = base::exchange(other.free_nodes_, nullptr);
-        base::mem_copy(used_bins_, other.used_bins_, sizeof(used_bins_));
-        base::mem_copy(bin_indices_, other.bin_indices_, sizeof(bin_indices_));
-        base::mem_set(other.used_bins_, 0, sizeof(other.used_bins_));
-        base::mem_set(other.bin_indices_, 0, sizeof(other.bin_indices_));
+        size_ = loia::exchange(other.size_, 0u);
+        max_allocs_ = loia::exchange(other.max_allocs_, 0u);
+        free_storage_ = loia::exchange(other.free_storage_, 0u);
+        used_bins_top_ = loia::exchange(other.used_bins_top_, 0u);
+        free_count_ = loia::exchange(other.free_count_, 0u);
+        nodes_ = loia::exchange(other.nodes_, nullptr);
+        free_nodes_ = loia::exchange(other.free_nodes_, nullptr);
+        loia::mem_copy(used_bins_, other.used_bins_, sizeof(used_bins_));
+        loia::mem_copy(bin_indices_, other.bin_indices_, sizeof(bin_indices_));
+        loia::mem_set(other.used_bins_, 0, sizeof(other.used_bins_));
+        loia::mem_set(other.bin_indices_, 0, sizeof(other.bin_indices_));
     }
     return *this;
 }
@@ -150,11 +150,11 @@ OffsetAllocator::~OffsetAllocator() noexcept { release_storage(); }
 
 void OffsetAllocator::release_storage() noexcept {
     if (nodes_ != nullptr) {
-        base::free_array(nodes_, max_allocs_);
+        loia::free_array(nodes_, max_allocs_);
         nodes_ = nullptr;
     }
     if (free_nodes_ != nullptr) {
-        base::free_array(free_nodes_, max_allocs_);
+        loia::free_array(free_nodes_, max_allocs_);
         free_nodes_ = nullptr;
     }
     size_ = 0u;
@@ -167,7 +167,7 @@ void OffsetAllocator::release_storage() noexcept {
 void OffsetAllocator::reset() noexcept {
     free_storage_ = 0u;
     used_bins_top_ = 0u;
-    base::mem_set(used_bins_, 0, sizeof(used_bins_));
+    loia::mem_set(used_bins_, 0, sizeof(used_bins_));
     for (u32 i = 0; i < k_num_leaf_bins; ++i) {
         bin_indices_[i] = k_unused;
     }
@@ -421,4 +421,4 @@ void OffsetAllocator::remove_node_from_bin(u32 node_index) noexcept {
     free_nodes_[free_count_++] = node_index;
 }
 
-} // namespace base
+} // namespace loia

@@ -1,9 +1,9 @@
 #pragma once
 
-#include "base/optional.h"
-#include "base/traits.h"
+#include "loia/optional.h"
+#include "loia/traits.h"
 
-namespace base {
+namespace loia {
 
 struct OffsetAllocator;
 
@@ -67,12 +67,12 @@ public:
 
     [[nodiscard]] constexpr OffsetAlloc *operator->() noexcept {
         detail::debug_assert(has_value());
-        return base::addressof(val_);
+        return loia::addressof(val_);
     }
 
     [[nodiscard]] constexpr const OffsetAlloc *operator->() const noexcept {
         detail::debug_assert(has_value());
-        return base::addressof(val_);
+        return loia::addressof(val_);
     }
 
     [[nodiscard]] constexpr OffsetAlloc &operator*() & noexcept {
@@ -87,12 +87,12 @@ public:
 
     [[nodiscard]] constexpr OffsetAlloc &&operator*() && noexcept {
         detail::debug_assert(has_value());
-        return base::move(val_);
+        return loia::move(val_);
     }
 
     [[nodiscard]] constexpr const OffsetAlloc &&operator*() const && noexcept {
         detail::debug_assert(has_value());
-        return base::move(val_);
+        return loia::move(val_);
     }
 
     [[nodiscard]] constexpr OffsetAlloc &value() & noexcept {
@@ -107,25 +107,25 @@ public:
 
     [[nodiscard]] constexpr OffsetAlloc &&value() && noexcept {
         if (!has_value()) __builtin_trap();
-        return base::move(val_);
+        return loia::move(val_);
     }
 
     [[nodiscard]] constexpr const OffsetAlloc &&value() const && noexcept {
         if (!has_value()) __builtin_trap();
-        return base::move(val_);
+        return loia::move(val_);
     }
 
     template <class U>
         requires(is_convertible_v<U &&, OffsetAlloc>)
     [[nodiscard]] constexpr OffsetAlloc value_or(U &&default_val) const
-        noexcept(noexcept(static_cast<OffsetAlloc>(base::forward<U>(default_val)))) {
-        return has_value() ? val_ : static_cast<OffsetAlloc>(base::forward<U>(default_val));
+        noexcept(noexcept(static_cast<OffsetAlloc>(loia::forward<U>(default_val)))) {
+        return has_value() ? val_ : static_cast<OffsetAlloc>(loia::forward<U>(default_val));
     }
 
     template <class F>
         requires(Invocable<F> && is_convertible_v<invoke_result_t<F>, OffsetAlloc>)
     [[nodiscard]] constexpr OffsetAlloc value_or_else(F &&f) const {
-        return has_value() ? val_ : static_cast<OffsetAlloc>(base::invoke(base::forward<F>(f)));
+        return has_value() ? val_ : static_cast<OffsetAlloc>(loia::invoke(loia::forward<F>(f)));
     }
 
     [[nodiscard]] constexpr Optional take() noexcept {
@@ -141,62 +141,62 @@ public:
 
     constexpr void reset() noexcept { val_ = OffsetAlloc{}; }
 
-    constexpr void swap(Optional &other) noexcept { base::swap(val_, other.val_); }
+    constexpr void swap(Optional &other) noexcept { loia::swap(val_, other.val_); }
 
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, OffsetAlloc &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
-        return has_value() ? base::invoke(base::forward<F>(f), val_) : Result{};
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
+        return has_value() ? loia::invoke(loia::forward<F>(f), val_) : Result{};
     }
 
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const OffsetAlloc &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
-        return has_value() ? base::invoke(base::forward<F>(f), val_) : Result{};
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
+        return has_value() ? loia::invoke(loia::forward<F>(f), val_) : Result{};
     }
 
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, OffsetAlloc &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
-        return has_value() ? base::invoke(base::forward<F>(f), base::move(val_)) : Result{};
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
+        return has_value() ? loia::invoke(loia::forward<F>(f), loia::move(val_)) : Result{};
     }
 
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const OffsetAlloc &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
-        return has_value() ? base::invoke(base::forward<F>(f), base::move(val_)) : Result{};
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
+        return has_value() ? loia::invoke(loia::forward<F>(f), loia::move(val_)) : Result{};
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), val_);
+        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), val_);
+        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(val_));
+        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(val_));
+        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
     }
 
     template <class F>
@@ -204,13 +204,13 @@ public:
     [[nodiscard]] constexpr Optional or_else(F &&f) const {
         static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
                       "Optional::or_else callback must return the same Optional type");
-        return has_value() ? *this : base::invoke(base::forward<F>(f));
+        return has_value() ? *this : loia::invoke(loia::forward<F>(f));
     }
 
 private:
     template <class F, class Arg>
     constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Arg &&arg)
-        : val_(base::invoke(base::forward<F>(f), base::forward<Arg>(arg))) {}
+        : val_(loia::invoke(loia::forward<F>(f), loia::forward<Arg>(arg))) {}
 
     OffsetAlloc val_{};
 };
@@ -292,4 +292,4 @@ private:
 template <>
 struct IsTriviallyRelocatable<OffsetAllocator> : true_type {};
 
-} // namespace base
+} // namespace loia

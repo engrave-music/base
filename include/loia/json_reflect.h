@@ -1,20 +1,20 @@
 #pragma once
 
-#include "base/array.h"
-#include "base/expected.h"
-#include "base/fmt.h"
-#include "base/json.h"
-#include "base/optional.h"
-#include "base/reflect.h"
-#include "base/small_vec.h"
-#include "base/span.h"
-#include "base/str_view.h"
-#include "base/string.h"
-#include "base/traits.h"
-#include "base/utility.h"
-#include "base/vec.h"
+#include "loia/array.h"
+#include "loia/expected.h"
+#include "loia/fmt.h"
+#include "loia/json.h"
+#include "loia/optional.h"
+#include "loia/reflect.h"
+#include "loia/small_vec.h"
+#include "loia/span.h"
+#include "loia/str_view.h"
+#include "loia/string.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
+#include "loia/vec.h"
 
-namespace base {
+namespace loia {
 
 struct JsonRaw {
     String json{};
@@ -51,12 +51,12 @@ public:
 
     [[nodiscard]] constexpr T &&value() && noexcept {
         detail::debug_assert(state_ == State::Value);
-        return base::move(*value_);
+        return loia::move(*value_);
     }
 
-    [[nodiscard]] constexpr T *try_value() noexcept { return state_ == State::Value ? base::addressof(*value_) : nullptr; }
+    [[nodiscard]] constexpr T *try_value() noexcept { return state_ == State::Value ? loia::addressof(*value_) : nullptr; }
 
-    [[nodiscard]] constexpr const T *try_value() const noexcept { return state_ == State::Value ? base::addressof(*value_) : nullptr; }
+    [[nodiscard]] constexpr const T *try_value() const noexcept { return state_ == State::Value ? loia::addressof(*value_) : nullptr; }
 
     constexpr void reset() noexcept {
         value_.reset();
@@ -71,7 +71,7 @@ public:
     template <class... Args>
         requires(is_constructible_v<T, Args...>)
     constexpr T &emplace(Args &&...args) {
-        T &ref = value_.emplace(base::forward<Args>(args)...);
+        T &ref = value_.emplace(loia::forward<Args>(args)...);
         state_ = State::Value;
         return ref;
     }
@@ -86,7 +86,7 @@ public:
 
     [[nodiscard]] static constexpr JsonNullable of(T v) {
         JsonNullable n;
-        n.value_.emplace(base::move(v));
+        n.value_.emplace(loia::move(v));
         n.state_ = State::Value;
         return n;
     }
@@ -118,7 +118,7 @@ struct JsonKvMap {
 
     [[nodiscard]] const entry_type *end() const noexcept { return entries.end(); }
 
-    void push_back(String key, V val) { entries.push_back(entry_type{base::move(key), base::move(val)}); }
+    void push_back(String key, V val) { entries.push_back(entry_type{loia::move(key), loia::move(val)}); }
 
     bool operator==(const JsonKvMap &) const = default;
 };
@@ -209,7 +209,7 @@ struct JsonCheckMod {
 
 template <class Fn>
 [[nodiscard]] constexpr JsonCheckMod<remove_cvref_t<Fn>> json_check(Fn &&fn) noexcept {
-    return JsonCheckMod<remove_cvref_t<Fn>>{base::forward<Fn>(fn)};
+    return JsonCheckMod<remove_cvref_t<Fn>>{loia::forward<Fn>(fn)};
 }
 
 template <usize N>
@@ -240,7 +240,7 @@ struct PackImpl<IndexSeq<Is...>, Ts...> : PackLeaf<Is, Ts>... {
 
     constexpr explicit PackImpl(Ts... ts) noexcept
         requires(sizeof...(Ts) > 0)
-        : PackLeaf<Is, Ts>{base::move(ts)}... {}
+        : PackLeaf<Is, Ts>{loia::move(ts)}... {}
 
     template <usize I, class U>
     static constexpr const U &get_leaf(const PackLeaf<I, U> &leaf) noexcept {
@@ -261,7 +261,7 @@ struct Pack : PackImpl<MakeIndexSeq<sizeof...(Ts)>, Ts...> {
 
     constexpr explicit Pack(Ts... ts) noexcept
         requires(sizeof...(Ts) > 0)
-        : PackImpl<MakeIndexSeq<sizeof...(Ts)>, Ts...>(base::move(ts)...) {}
+        : PackImpl<MakeIndexSeq<sizeof...(Ts)>, Ts...>(loia::move(ts)...) {}
 };
 
 inline constexpr Pack<> empty_pack{};
@@ -285,22 +285,22 @@ template <class T>
 inline constexpr bool is_json_kv_map_v = is_json_kv_map<remove_cvref_t<T>>::value;
 
 template <class T>
-struct is_base_array : false_type {};
+struct is_loia_array : false_type {};
 
 template <class T, usize N>
-struct is_base_array<Array<T, N>> : true_type {};
+struct is_loia_array<Array<T, N>> : true_type {};
 
 template <class T>
-inline constexpr bool is_base_array_v = is_base_array<remove_cvref_t<T>>::value;
+inline constexpr bool is_loia_array_v = is_loia_array<remove_cvref_t<T>>::value;
 
 template <class T>
-struct is_base_vec : false_type {};
+struct is_loia_vec : false_type {};
 
 template <class T>
-struct is_base_vec<Vec<T>> : true_type {};
+struct is_loia_vec<Vec<T>> : true_type {};
 
 template <class T>
-inline constexpr bool is_base_vec_v = is_base_vec<remove_cvref_t<T>>::value;
+inline constexpr bool is_loia_vec_v = is_loia_vec<remove_cvref_t<T>>::value;
 
 struct OptionalLayoutAccess {
     template <class U>
@@ -331,13 +331,13 @@ struct VecLayoutAccess {
 };
 
 template <class T>
-struct base_array_size : integral_constant<usize, 0> {};
+struct loia_array_size : integral_constant<usize, 0> {};
 
 template <class T, usize N>
-struct base_array_size<Array<T, N>> : integral_constant<usize, N> {};
+struct loia_array_size<Array<T, N>> : integral_constant<usize, N> {};
 
 template <class T>
-inline constexpr usize base_array_size_v = base_array_size<remove_cvref_t<T>>::value;
+inline constexpr usize loia_array_size_v = loia_array_size<remove_cvref_t<T>>::value;
 
 template <class T>
 struct is_json_range_mod : false_type {};
@@ -362,7 +362,7 @@ struct JsonFieldSpec {
 
 template <class C, class M, class... Mods>
 [[nodiscard]] constexpr JsonFieldSpec<M C::*, remove_cvref_t<Mods>...> json_field(M C::*member, Mods &&...mods) noexcept {
-    return JsonFieldSpec<M C::*, remove_cvref_t<Mods>...>{member, detail::Pack<remove_cvref_t<Mods>...>(base::forward<Mods>(mods)...)};
+    return JsonFieldSpec<M C::*, remove_cvref_t<Mods>...>{member, detail::Pack<remove_cvref_t<Mods>...>(loia::forward<Mods>(mods)...)};
 }
 
 template <class... Specs>
@@ -378,7 +378,7 @@ struct JsonFieldList {
 
 template <class... Specs>
 [[nodiscard]] constexpr JsonFieldList<remove_cvref_t<Specs>...> json_fields(Specs &&...specs) noexcept {
-    return JsonFieldList<remove_cvref_t<Specs>...>{detail::Pack<remove_cvref_t<Specs>...>(base::forward<Specs>(specs)...)};
+    return JsonFieldList<remove_cvref_t<Specs>...>{detail::Pack<remove_cvref_t<Specs>...>(loia::forward<Specs>(specs)...)};
 }
 
 namespace detail {
@@ -441,11 +441,11 @@ concept OptionalLike = !SameAs<T, Json> && !SameAs<T, JsonRef> && !is_json_nulla
 template <class T>
 concept DynamicSequenceLike =
     !SameAs<T, String> && !SameAs<T, StrView> && !SameAs<T, Json> && !SameAs<T, JsonArray> && !SameAs<T, JsonObject> &&
-    !SameAs<T, JsonRaw> && !StdStringLike<T> && !is_base_array_v<T> && !is_span_v<T> && !is_json_kv_map_v<T> && !OptionalLike<T> &&
+    !SameAs<T, JsonRaw> && !StdStringLike<T> && !is_loia_array_v<T> && !is_span_v<T> && !is_json_kv_map_v<T> && !OptionalLike<T> &&
     !is_json_nullable_v<T> && !VariantLike<T> && requires(T &seq, const T &cseq, typename T::value_type &&elem) {
         typename T::value_type;
         { seq.clear() };
-        { seq.push_back(base::move(elem)) };
+        { seq.push_back(loia::move(elem)) };
         { cseq.begin() };
         { cseq.end() };
         { cseq.size() } -> Integral;
@@ -503,7 +503,7 @@ concept HasMetaByKind = requires {
 template <class T>
 concept JsonStructLike = !HasJsonCodec<T> && !SameAs<T, bool> && !JsonInteger<T> && !FloatingPoint<T> && !SameAs<T, String> &&
                          !SameAs<T, StrView> && !StdStringLike<T> && !SameAs<T, Json> && !SameAs<T, JsonRaw> && !OptionalLike<T> &&
-                         !is_json_nullable_v<T> && !is_json_kv_map_v<T> && !is_base_array_v<T> && !is_span_v<T> &&
+                         !is_json_nullable_v<T> && !is_json_kv_map_v<T> && !is_loia_array_v<T> && !is_span_v<T> &&
                          !DynamicSequenceLike<T> && !Enum<T> && !VariantLike<T> && (reflect::ConstexprExemplar<T> || HasMetaFields<T>);
 
 // Integer range helpers without <limits>.
@@ -876,7 +876,7 @@ bool apply_single_constraint(const Field &val, const Mod &mod, usize val_offset,
         } else {
             static_assert(JsonInteger<Field> || FloatingPoint<Field>, "json_range requires a numeric field");
             if (!value_in_range(val, mod.lo, mod.hi)) {
-                const String msg = base::format("expected {}..{}", mod.lo, mod.hi);
+                const String msg = loia::format("expected {}..{}", mod.lo, mod.hi);
                 set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, msg.view());
                 return false;
             }
@@ -897,7 +897,7 @@ bool apply_single_constraint(const Field &val, const Mod &mod, usize val_offset,
                 return false;
             }
             if (*cp > mod.max_chars) {
-                const String msg = base::format("expected at most {} Unicode characters", mod.max_chars);
+                const String msg = loia::format("expected at most {} Unicode characters", mod.max_chars);
                 set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, msg.view());
                 return false;
             }
@@ -917,7 +917,7 @@ bool apply_single_constraint(const Field &val, const Mod &mod, usize val_offset,
             }
             return true;
         } else {
-            static_assert(DynamicSequenceLike<Field> || is_json_kv_map_v<Field> || is_base_array_v<Field>,
+            static_assert(DynamicSequenceLike<Field> || is_json_kv_map_v<Field> || is_loia_array_v<Field>,
                           "json_non_empty requires a string or sequence field");
             if (val.size() == 0) {
                 set_decode_error(err, JsonErrorCode::ConstraintViolated, val_offset, "sequence must not be empty");
@@ -936,7 +936,7 @@ bool apply_single_constraint(const Field &val, const Mod &mod, usize val_offset,
                 return true;
             } else {
                 static_assert(ConvertibleTo<R, StrView>, "json_check predicate must return bool or StrView-convertible type");
-                // Keep temporary return value (e.g. base::String) alive while copying into err.detail.
+                // Keep temporary return value (e.g. loia::String) alive while copying into err.detail.
                 const auto res = mod.fn(val);
                 const StrView msg(res);
                 if (!msg.empty()) {
@@ -998,14 +998,14 @@ struct KvMapLookup {
             while (next[slot] != 0) slot = (slot + 1) & mask;
             next[slot] = i + 1;
         }
-        buckets = base::move(next);
+        buckets = loia::move(next);
     }
 
     typename Seq::value_type *find(Seq &seq, StrView key) const noexcept {
         if constexpr (kIndexable) {
             if (buckets.empty()) {
                 for (usize i = 0; i < seq.size(); ++i) {
-                    if (as_str_view(seq[i].first) == key) return base::addressof(seq[i]);
+                    if (as_str_view(seq[i].first) == key) return loia::addressof(seq[i]);
                 }
                 return nullptr;
             }
@@ -1013,13 +1013,13 @@ struct KvMapLookup {
             usize slot = mix_kv_hash(key.hash()) & mask;
             while (buckets[slot] != 0) {
                 const usize idx = buckets[slot] - 1;
-                if (as_str_view(seq[idx].first) == key) return base::addressof(seq[idx]);
+                if (as_str_view(seq[idx].first) == key) return loia::addressof(seq[idx]);
                 slot = (slot + 1) & mask;
             }
             return nullptr;
         } else {
             for (auto &entry : seq) {
-                if (as_str_view(entry.first) == key) return base::addressof(entry);
+                if (as_str_view(entry.first) == key) return loia::addressof(entry);
             }
             return nullptr;
         }
@@ -1077,11 +1077,11 @@ bool decode_kv_map_text(JsonReader &r, Seq &seq, bool allow_duplicate, JsonDecod
             return false;
         }
         if (existing) {
-            existing->second = base::move(val);
+            existing->second = loia::move(val);
         } else {
             KeyT k{};
             assign_string_like(k, key.view());
-            seq.push_back(PairT{base::move(k), base::move(val)});
+            seq.push_back(PairT{loia::move(k), loia::move(val)});
             lookup.record_last(seq, key.view());
         }
     }
@@ -1117,11 +1117,11 @@ bool decode_kv_map_dom(JsonRef ref, Seq &seq, bool allow_duplicate, JsonDecodeEr
             return false;
         }
         if (existing) {
-            existing->second = base::move(val);
+            existing->second = loia::move(val);
         } else {
             KeyT key{};
             assign_string_like(key, k.view());
-            seq.push_back(PairT{base::move(key), base::move(val)});
+            seq.push_back(PairT{loia::move(key), loia::move(val)});
             lookup.record_last(seq, k.view());
         }
     }
@@ -1145,7 +1145,7 @@ Json encode_kv_map_dom(const Seq &seq) {
     for (const auto &entry : seq) {
         obj.push_back(String(as_str_view(entry.first)), encode_value_dom(entry.second));
     }
-    return Json(base::move(obj));
+    return Json(loia::move(obj));
 }
 
 template <class Field>
@@ -1169,7 +1169,7 @@ bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, J
         }
         Inner inner{};
         if (!decode_kv_map_text(r, inner, allow_duplicate, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else if constexpr (is_json_nullable_v<Field>) {
         using Inner = typename Field::value_type;
@@ -1185,7 +1185,7 @@ bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, J
         }
         Inner inner{};
         if (!decode_kv_map_text(r, inner, allow_duplicate, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else {
         static_assert(KvMapSequenceLike<Field>, "json_kv_map requires a sequence of string-keyed pairs");
@@ -1213,7 +1213,7 @@ bool decode_kv_map_field_dom(JsonRef ref, Field &out, bool allow_duplicate, Json
         }
         Inner inner{};
         if (!decode_kv_map_dom(ref, inner, allow_duplicate, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else if constexpr (is_json_nullable_v<Field>) {
         using Inner = typename Field::value_type;
@@ -1228,7 +1228,7 @@ bool decode_kv_map_field_dom(JsonRef ref, Field &out, bool allow_duplicate, Json
         }
         Inner inner{};
         if (!decode_kv_map_dom(ref, inner, allow_duplicate, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else {
         static_assert(KvMapSequenceLike<Field>, "json_kv_map requires a sequence of string-keyed pairs");
@@ -1267,12 +1267,12 @@ consteval usize find_meta_field_for_reflected_impl(IndexSeq<Ks...>) noexcept {
     constexpr usize matches =
         ((reflect::field_index_of<T>(JsonMeta<T>::fields.template get<Ks>().member) == ReflectedIdx ? usize{1} : usize{0}) + ... +
          usize{0});
-    static_assert(matches <= 1, "base::JsonMeta<T>::fields specifies duplicate modifiers for the same member");
+    static_assert(matches <= 1, "loia::JsonMeta<T>::fields specifies duplicate modifiers for the same member");
     usize found = count;
     (([&]() {
          constexpr auto mp = JsonMeta<T>::fields.template get<Ks>().member;
          constexpr usize idx = reflect::field_index_of<T>(mp);
-         static_assert(idx < reflect::field_count<T>, "base::JsonMeta<T>::fields contains a member pointer not in T");
+         static_assert(idx < reflect::field_count<T>, "loia::JsonMeta<T>::fields contains a member pointer not in T");
          if (idx == ReflectedIdx) {
              found = Ks;
          }
@@ -1332,7 +1332,7 @@ consteval StrView explicit_field_wire_name() noexcept {
     if constexpr (pack_has_mod<JsonSkipTag>(mods)) {
         return StrView{};
     } else {
-        static_assert(pack_has_key(mods), "base::JsonMeta<T>::fields entries for non-reflected types must specify base::json_key(\"...\")");
+        static_assert(pack_has_key(mods), "loia::JsonMeta<T>::fields entries for non-reflected types must specify loia::json_key(\"...\")");
         return pack_get_key(mods);
     }
 }
@@ -1431,7 +1431,7 @@ void set_reject_null_error(JsonDecodeError &err, usize offset) {
         set_decode_error(err, JsonErrorCode::ExpectedNumber, offset, "expected number");
     } else if constexpr (StringLike<U>) {
         set_decode_error(err, JsonErrorCode::ExpectedString, offset, "expected string");
-    } else if constexpr (is_base_array_v<U> || DynamicSequenceLike<U>) {
+    } else if constexpr (is_loia_array_v<U> || DynamicSequenceLike<U>) {
         set_decode_error(err, JsonErrorCode::ExpectedArray, offset, "expected array");
     } else if constexpr (is_json_kv_map_v<U> || JsonStructLike<U>) {
         set_decode_error(err, JsonErrorCode::ExpectedObject, offset, "expected JSON object");
@@ -1469,7 +1469,7 @@ bool decode_optional_non_null_text(JsonReader &r, Opt &out, JsonDecodeError &err
     } else {
         Inner inner{};
         if (!decode_value_text(r, inner, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     }
 }
@@ -1487,7 +1487,7 @@ bool decode_optional_non_null_dom(JsonRef ref, Opt &out, JsonDecodeError &err) {
     }
     Inner inner{};
     if (!decode_value_dom(ref, inner, err)) return false;
-    out.emplace(base::move(inner));
+    out.emplace(loia::move(inner));
     return true;
 }
 
@@ -1545,7 +1545,7 @@ bool struct_field_read_text(JsonReader &r, void *obj_ptr, JsonDecodeError &err) 
         if constexpr (has_constraints) {
             if (!apply_constraints(tmp, mods, val_start, err)) return false;
         }
-        field = base::move(tmp);
+        field = loia::move(tmp);
         return true;
     }
 }
@@ -1573,7 +1573,7 @@ bool struct_field_read_dom(JsonRef ref, void *obj_ptr, JsonDecodeError &err) {
     }
     if (!ok) return false;
     if (!apply_constraints(tmp, mods, 0, err)) return false;
-    field = base::move(tmp);
+    field = loia::move(tmp);
     return true;
 }
 
@@ -1660,7 +1660,7 @@ consteval bool constexpr_equal_default(const U &a, const U &b) noexcept {
         if (!a.has_value() && !b.has_value()) return true;
         if (a.has_value() != b.has_value()) return false;
         return constexpr_equal_default(*a, *b);
-    } else if constexpr (is_base_vec_v<Raw>) {
+    } else if constexpr (is_loia_vec_v<Raw>) {
         return a.empty() && b.empty();
     } else if constexpr (reflect::ConstexprExemplar<Raw>) {
         return constexpr_struct_equal_default(a, b, MakeIndexSeq<reflect::field_count<Raw>>{});
@@ -1708,7 +1708,7 @@ consteval JsonFieldKind classify_direct_field_kind() noexcept {
     } else if constexpr (SameAs<F, f64>) {
         return JsonFieldKind::F64;
     } else if constexpr (SameAs<F, String>) {
-        return JsonFieldKind::BaseString;
+        return JsonFieldKind::LoiaString;
     } else if constexpr (SameAs<F, Optional<bool>>) {
         return JsonFieldKind::OptBool;
     } else if constexpr (SameAs<F, Optional<i32>>) {
@@ -1724,7 +1724,7 @@ consteval JsonFieldKind classify_direct_field_kind() noexcept {
     } else if constexpr (SameAs<F, Optional<f64>>) {
         return JsonFieldKind::OptF64;
     } else if constexpr (SameAs<F, Optional<String>>) {
-        return JsonFieldKind::OptBaseString;
+        return JsonFieldKind::OptLoiaString;
     } else if constexpr (SameAs<F, Vec<i32>>) {
         return JsonFieldKind::VecI32;
     } else if constexpr (SameAs<F, Vec<i64>>) {
@@ -1732,7 +1732,7 @@ consteval JsonFieldKind classify_direct_field_kind() noexcept {
     } else if constexpr (SameAs<F, Vec<f64>>) {
         return JsonFieldKind::VecF64;
     } else if constexpr (SameAs<F, Vec<String>>) {
-        return JsonFieldKind::VecBaseString;
+        return JsonFieldKind::VecLoiaString;
     } else if constexpr (JsonStructLike<F>) {
         return JsonFieldKind::NestedObject;
     } else if constexpr (detail::is_optional_v<F>) {
@@ -1742,7 +1742,7 @@ consteval JsonFieldKind classify_direct_field_kind() noexcept {
         } else {
             return JsonFieldKind::Custom;
         }
-    } else if constexpr (is_base_vec_v<F>) {
+    } else if constexpr (is_loia_vec_v<F>) {
         using Elem = typename F::value_type;
         if constexpr (JsonStructLike<Elem> && sizeof(Elem) <= 0xFFFFFFFFu) {
             return JsonFieldKind::VecNestedObject;
@@ -1755,8 +1755,8 @@ consteval JsonFieldKind classify_direct_field_kind() noexcept {
 }
 
 consteval bool is_direct_scalar_or_vec_kind(JsonFieldKind k) noexcept {
-    return (k >= JsonFieldKind::Bool && k <= JsonFieldKind::OptBaseString) ||
-           (k >= JsonFieldKind::VecI32 && k <= JsonFieldKind::VecBaseString);
+    return (k >= JsonFieldKind::Bool && k <= JsonFieldKind::OptLoiaString) ||
+           (k >= JsonFieldKind::VecI32 && k <= JsonFieldKind::VecLoiaString);
 }
 
 template <class T, usize FieldIdx>
@@ -2051,7 +2051,7 @@ Json encode_struct_dom_impl(const T &obj, IndexSeq<Is...>, StrView extra_tag_key
     if constexpr (meta_order<T>() == JsonFieldOrder::Sorted) {
         out_obj.sort_keys();
     }
-    return Json(base::move(out_obj));
+    return Json(loia::move(out_obj));
 }
 
 // Variant helpers: tagged unions and untagged by_kind unions.
@@ -2096,11 +2096,11 @@ consteval void validate_tagged_variant_meta() noexcept {
     constexpr const auto &tag = JsonMeta<V>::tag;
     constexpr Optional<usize> def = tag.default_index;
     constexpr usize N = VariantTraits<V>::count;
-    static_assert(!def.has_value() || *def < N, "base::JsonMeta<Variant>::tag default_index is out of range");
+    static_assert(!def.has_value() || *def < N, "loia::JsonMeta<Variant>::tag default_index is out of range");
     static_assert(tag.tags.size() == N || (def.has_value() && *def == N - 1 && tag.tags.size() + 1 == N),
-                  "base::JsonMeta<Variant>::tag array size must equal N (or N - 1 when default_index == N - 1)");
+                  "loia::JsonMeta<Variant>::tag array size must equal N (or N - 1 when default_index == N - 1)");
     static_assert(!variant_default_alt_has_const_tag_impl<V>(MakeIndexSeq<N>{}),
-                  "base::JsonMeta<Variant>::tag default_index alternative must not declare a required const_tag on the tag key");
+                  "loia::JsonMeta<Variant>::tag default_index alternative must not declare a required const_tag on the tag key");
 }
 
 template <class V, usize I>
@@ -2380,7 +2380,7 @@ consteval JsonKindMask json_kind_mask_of() noexcept {
         } else {
             return JsonKindMask::Number;
         }
-    } else if constexpr (is_base_array_v<U> || is_span_v<U> || DynamicSequenceLike<U>) {
+    } else if constexpr (is_loia_array_v<U> || is_span_v<U> || DynamicSequenceLike<U>) {
         return JsonKindMask::Array;
     } else if constexpr (is_json_kv_map_v<U> || JsonStructLike<U>) {
         return JsonKindMask::Object;
@@ -2436,7 +2436,7 @@ template <class V>
 bool decode_by_kind_text(JsonReader &r, V &out, JsonDecodeError &err) {
     constexpr usize N = VariantTraits<V>::count;
     static_assert(verify_by_kind_disjoint<V>(),
-                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+                  "loia::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
 
     r.skip_ws();
     const usize start = r.offset();
@@ -2480,7 +2480,7 @@ template <class V>
 bool decode_by_kind_dom(JsonRef ref, V &out, JsonDecodeError &err) {
     constexpr usize N = VariantTraits<V>::count;
     static_assert(verify_by_kind_disjoint<V>(),
-                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+                  "loia::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
 
     if (ref.is_missing()) {
         set_decode_error(err, JsonErrorCode::MissingKey, 0, "missing JSON value");
@@ -2524,7 +2524,7 @@ bool decode_by_kind_dom(JsonRef ref, V &out, JsonDecodeError &err) {
 template <class V, usize... Is>
 void encode_plain_variant(JsonWriter &w, const V &var, IndexSeq<Is...>) {
     static_assert(verify_by_kind_disjoint<V>(),
-                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+                  "loia::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
     const usize idx = static_cast<usize>(var.index());
     (([&]() {
          if (idx == Is) {
@@ -2539,7 +2539,7 @@ void encode_plain_variant(JsonWriter &w, const V &var, IndexSeq<Is...>) {
 template <class V, usize... Is>
 Json encode_plain_variant_dom(const V &var, IndexSeq<Is...>) {
     static_assert(verify_by_kind_disjoint<V>(),
-                  "base::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
+                  "loia::JsonMeta<V>::by_kind requires every variant alternative to have a distinct JSON kind");
     const usize idx = static_cast<usize>(var.index());
     Json result;
     (([&]() {
@@ -2587,7 +2587,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             }
             return ok;
         } else {
-            static_assert(always_false_v<T>, "base::JsonCodec<T> must define read or read_dom to decode");
+            static_assert(always_false_v<T>, "loia::JsonCodec<T> must define read or read_dom to decode");
             return false;
         }
     } else if constexpr (SameAs<T, nullptr_t>) {
@@ -2665,10 +2665,10 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
         out.assign(tmp.data(), tmp.size());
         return true;
     } else if constexpr (SameAs<T, StrView>) {
-        static_assert(always_false_v<T>, "base::StrView is write-only in JSON reflection; decode into base::String instead");
+        static_assert(always_false_v<T>, "loia::StrView is write-only in JSON reflection; decode into loia::String instead");
         return false;
     } else if constexpr (is_span_v<T>) {
-        static_assert(always_false_v<T>, "base::Span is write-only in JSON reflection; decode into base::Vec or base::SmallVec instead");
+        static_assert(always_false_v<T>, "loia::Span is write-only in JSON reflection; decode into loia::Vec or loia::SmallVec instead");
         return false;
     } else if constexpr (SameAs<T, Json>) {
         if (!r.read_dom(out)) {
@@ -2706,7 +2706,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
         } else {
             typename T::value_type inner{};
             if (!decode_value_text(r, inner, err)) return false;
-            out.emplace(base::move(inner));
+            out.emplace(loia::move(inner));
             return true;
         }
     } else if constexpr (is_json_nullable_v<T>) {
@@ -2727,9 +2727,9 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
         return true;
     } else if constexpr (is_json_kv_map_v<T>) {
         return decode_kv_map_text(r, out.entries, false, err);
-    } else if constexpr (is_base_array_v<T>) {
+    } else if constexpr (is_loia_array_v<T>) {
         using Elem = typename T::value_type;
-        constexpr usize N = base_array_size_v<T>;
+        constexpr usize N = loia_array_size_v<T>;
         r.skip_ws();
         const usize arr_start = r.offset();
         if (!r.begin_array()) {
@@ -2750,7 +2750,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
                 return false;
             }
             if constexpr (N > 0) {
-                out[idx] = base::move(elem);
+                out[idx] = loia::move(elem);
             }
             ++idx;
         }
@@ -2802,7 +2802,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
                     err.prepend_index(idx);
                     return false;
                 }
-                out.push_back(base::move(elem));
+                out.push_back(loia::move(elem));
                 ++idx;
             }
         }
@@ -2812,7 +2812,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
         }
         return true;
     } else if constexpr (Enum<T>) {
-        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        static_assert(HasJsonEnum<T>, "enum type requires a loia::JsonEnum<E> or loia::JsonCodec<E> specialization");
         constexpr const auto &table = JsonEnum<T>::table;
         using KeyT = remove_cvref_t<decltype(table[0].first)>;
         r.skip_ws();
@@ -2832,7 +2832,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             set_decode_error(err, JsonErrorCode::ConstraintViolated, start, "unknown enum string value");
             return false;
         } else {
-            static_assert(JsonInteger<KeyT>, "base::JsonEnum<E>::table keys must be StrView or integer");
+            static_assert(JsonInteger<KeyT>, "loia::JsonEnum<E>::table keys must be StrView or integer");
             KeyT v{};
             if (!decode_value_text(r, v, err)) return false;
             for (const auto &entry : table) {
@@ -2852,10 +2852,10 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
             return decode_tagged_text(r, tag.key, Span<const StrView>(tag.tags.data(), tag.tags.size()), tag.default_index,
                                       &decode_tagged_alt_trampoline_text<T>, &out, err, allow_dup);
         } else if constexpr (HasMetaByKind<T>) {
-            static_assert(JsonMeta<T>::by_kind, "base::JsonMeta<Variant> must set tag or by_kind = true");
+            static_assert(JsonMeta<T>::by_kind, "loia::JsonMeta<Variant> must set tag or by_kind = true");
             return decode_by_kind_text(r, out, err);
         } else {
-            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            static_assert(always_false_v<T>, "variant type requires loia::JsonMeta<V>::tag or loia::JsonMeta<V>::by_kind = true");
             return false;
         }
     } else if constexpr (JsonStructLike<T>) {
@@ -2863,7 +2863,7 @@ bool decode_value_text(JsonReader &r, T &out, JsonDecodeError &err) {
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
-                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+                      "loia::JsonMeta<T>::fields or loia::JsonCodec<T>");
         return false;
     }
 }
@@ -2902,7 +2902,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
             }
             return true;
         } else {
-            static_assert(always_false_v<T>, "base::JsonCodec<T> must define read or read_dom to decode");
+            static_assert(always_false_v<T>, "loia::JsonCodec<T> must define read or read_dom to decode");
             return false;
         }
     } else if constexpr (SameAs<T, nullptr_t>) {
@@ -2966,10 +2966,10 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
         out.assign(v->data(), v->size());
         return true;
     } else if constexpr (SameAs<T, StrView>) {
-        static_assert(always_false_v<T>, "base::StrView is write-only in JSON reflection; decode into base::String instead");
+        static_assert(always_false_v<T>, "loia::StrView is write-only in JSON reflection; decode into loia::String instead");
         return false;
     } else if constexpr (is_span_v<T>) {
-        static_assert(always_false_v<T>, "base::Span is write-only in JSON reflection; decode into base::Vec or base::SmallVec instead");
+        static_assert(always_false_v<T>, "loia::Span is write-only in JSON reflection; decode into loia::Vec or loia::SmallVec instead");
         return false;
     } else if constexpr (SameAs<T, Json>) {
         if (!ref.exists()) {
@@ -2992,7 +2992,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
         }
         typename T::value_type inner{};
         if (!decode_value_dom(ref, inner, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else if constexpr (is_json_nullable_v<T>) {
         if (ref.is_missing()) {
@@ -3006,13 +3006,13 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
         using Inner = typename T::value_type;
         Inner inner{};
         if (!decode_value_dom(ref, inner, err)) return false;
-        out.emplace(base::move(inner));
+        out.emplace(loia::move(inner));
         return true;
     } else if constexpr (is_json_kv_map_v<T>) {
         return decode_kv_map_dom(ref, out.entries, false, err);
-    } else if constexpr (is_base_array_v<T>) {
+    } else if constexpr (is_loia_array_v<T>) {
         using Elem = typename T::value_type;
-        constexpr usize N = base_array_size_v<T>;
+        constexpr usize N = loia_array_size_v<T>;
         if (!ref.is_array()) {
             set_decode_error(err, JsonErrorCode::ExpectedArray, 0, "expected array");
             return false;
@@ -3029,7 +3029,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
                 return false;
             }
             if constexpr (N > 0) {
-                out[i] = base::move(elem);
+                out[i] = loia::move(elem);
             }
         }
         return true;
@@ -3047,11 +3047,11 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
                 err.prepend_index(i);
                 return false;
             }
-            out.push_back(base::move(elem));
+            out.push_back(loia::move(elem));
         }
         return true;
     } else if constexpr (Enum<T>) {
-        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        static_assert(HasJsonEnum<T>, "enum type requires a loia::JsonEnum<E> or loia::JsonCodec<E> specialization");
         constexpr const auto &table = JsonEnum<T>::table;
         using KeyT = remove_cvref_t<decltype(table[0].first)>;
         if constexpr (ConvertibleTo<KeyT, StrView>) {
@@ -3069,7 +3069,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
             set_decode_error(err, JsonErrorCode::ConstraintViolated, 0, "unknown enum string value");
             return false;
         } else {
-            static_assert(JsonInteger<KeyT>, "base::JsonEnum<E>::table keys must be StrView or integer");
+            static_assert(JsonInteger<KeyT>, "loia::JsonEnum<E>::table keys must be StrView or integer");
             KeyT v{};
             if (!decode_value_dom(ref, v, err)) return false;
             for (const auto &entry : table) {
@@ -3089,10 +3089,10 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
             return decode_tagged_dom(ref, tag.key, Span<const StrView>(tag.tags.data(), tag.tags.size()), tag.default_index,
                                      &decode_tagged_alt_trampoline_dom<T>, &out, err, allow_dup);
         } else if constexpr (HasMetaByKind<T>) {
-            static_assert(JsonMeta<T>::by_kind, "base::JsonMeta<Variant> must set tag or by_kind = true");
+            static_assert(JsonMeta<T>::by_kind, "loia::JsonMeta<Variant> must set tag or by_kind = true");
             return decode_by_kind_dom(ref, out, err);
         } else {
-            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            static_assert(always_false_v<T>, "variant type requires loia::JsonMeta<V>::tag or loia::JsonMeta<V>::by_kind = true");
             return false;
         }
     } else if constexpr (JsonStructLike<T>) {
@@ -3100,7 +3100,7 @@ bool decode_value_dom(JsonRef ref, T &out, JsonDecodeError &err) {
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
-                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+                      "loia::JsonMeta<T>::fields or loia::JsonCodec<T>");
         return false;
     }
 }
@@ -3113,7 +3113,7 @@ void encode_value(JsonWriter &w, const T &val) {
         } else if constexpr (HasJsonCodecWriteDom<T>) {
             w.write_dom(JsonCodec<T>::write_dom(val));
         } else {
-            static_assert(always_false_v<T>, "base::JsonCodec<T> must define write or write_dom to encode");
+            static_assert(always_false_v<T>, "loia::JsonCodec<T> must define write or write_dom to encode");
         }
     } else if constexpr (SameAs<T, nullptr_t>) {
         w.write_null();
@@ -3147,7 +3147,7 @@ void encode_value(JsonWriter &w, const T &val) {
         }
     } else if constexpr (is_json_kv_map_v<T>) {
         encode_kv_map(w, val.entries);
-    } else if constexpr (is_base_array_v<T> || is_span_v<T> || DynamicSequenceLike<T>) {
+    } else if constexpr (is_loia_array_v<T> || is_span_v<T> || DynamicSequenceLike<T>) {
         using Elem = remove_cvref_t<typename T::value_type>;
         w.begin_array();
         if constexpr (JsonStructLike<Elem>) {
@@ -3162,7 +3162,7 @@ void encode_value(JsonWriter &w, const T &val) {
         }
         w.end_array();
     } else if constexpr (Enum<T>) {
-        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        static_assert(HasJsonEnum<T>, "enum type requires a loia::JsonEnum<E> or loia::JsonCodec<E> specialization");
         constexpr const auto &table = JsonEnum<T>::table;
         using KeyT = remove_cvref_t<decltype(table[0].first)>;
         for (const auto &entry : table) {
@@ -3184,14 +3184,14 @@ void encode_value(JsonWriter &w, const T &val) {
         } else if constexpr (HasMetaByKind<T>) {
             encode_plain_variant(w, val, MakeIndexSeq<N>{});
         } else {
-            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            static_assert(always_false_v<T>, "variant type requires loia::JsonMeta<V>::tag or loia::JsonMeta<V>::by_kind = true");
         }
     } else if constexpr (JsonStructLike<T>) {
         encode_object(w, struct_object_desc<T, false>(), &val);
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
-                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+                      "loia::JsonMeta<T>::fields or loia::JsonCodec<T>");
     }
 }
 
@@ -3204,9 +3204,9 @@ Json encode_value_dom(const T &val) {
             JsonWriter w;
             JsonCodec<T>::write(w, val);
             auto parsed = parse_json(w.view());
-            return parsed ? base::move(*parsed) : Json(nullptr);
+            return parsed ? loia::move(*parsed) : Json(nullptr);
         } else {
-            static_assert(always_false_v<T>, "base::JsonCodec<T> must define write or write_dom to encode");
+            static_assert(always_false_v<T>, "loia::JsonCodec<T> must define write or write_dom to encode");
             return Json(nullptr);
         }
     } else if constexpr (SameAs<T, nullptr_t>) {
@@ -3229,22 +3229,22 @@ Json encode_value_dom(const T &val) {
     } else if constexpr (SameAs<T, JsonRaw>) {
         if (val.json.empty()) return Json(nullptr);
         auto parsed = parse_json(val.json.view());
-        return parsed ? base::move(*parsed) : Json(nullptr);
+        return parsed ? loia::move(*parsed) : Json(nullptr);
     } else if constexpr (OptionalLike<T>) {
         return val.has_value() ? encode_value_dom(*val) : Json(nullptr);
     } else if constexpr (is_json_nullable_v<T>) {
         return val.has_value() ? encode_value_dom(val.value()) : Json(nullptr);
     } else if constexpr (is_json_kv_map_v<T>) {
         return encode_kv_map_dom(val.entries);
-    } else if constexpr (is_base_array_v<T> || is_span_v<T> || DynamicSequenceLike<T>) {
+    } else if constexpr (is_loia_array_v<T> || is_span_v<T> || DynamicSequenceLike<T>) {
         JsonArray arr;
         arr.reserve(static_cast<usize>(val.size()));
         for (const auto &elem : val) {
             arr.push_back(encode_value_dom(elem));
         }
-        return Json(base::move(arr));
+        return Json(loia::move(arr));
     } else if constexpr (Enum<T>) {
-        static_assert(HasJsonEnum<T>, "enum type requires a base::JsonEnum<E> or base::JsonCodec<E> specialization");
+        static_assert(HasJsonEnum<T>, "enum type requires a loia::JsonEnum<E> or loia::JsonCodec<E> specialization");
         constexpr const auto &table = JsonEnum<T>::table;
         using KeyT = remove_cvref_t<decltype(table[0].first)>;
         for (const auto &entry : table) {
@@ -3265,7 +3265,7 @@ Json encode_value_dom(const T &val) {
         } else if constexpr (HasMetaByKind<T>) {
             return encode_plain_variant_dom(val, MakeIndexSeq<N>{});
         } else {
-            static_assert(always_false_v<T>, "variant type requires base::JsonMeta<V>::tag or base::JsonMeta<V>::by_kind = true");
+            static_assert(always_false_v<T>, "variant type requires loia::JsonMeta<V>::tag or loia::JsonMeta<V>::by_kind = true");
             return Json(nullptr);
         }
     } else if constexpr (JsonStructLike<T>) {
@@ -3273,7 +3273,7 @@ Json encode_value_dom(const T &val) {
     } else {
         static_assert(always_false_v<T>,
                       "unsupported type for JSON reflection: must be a constexpr-default-constructible aggregate, or specialize "
-                      "base::JsonMeta<T>::fields or base::JsonCodec<T>");
+                      "loia::JsonMeta<T>::fields or loia::JsonCodec<T>");
         return Json(nullptr);
     }
 }
@@ -3287,11 +3287,11 @@ template <class T>
     JsonDecodeError err{};
     if (!detail::decode_value_text(reader, value, err)) {
         detail::copy_reader_error(reader, err);
-        return Unexpected(base::move(err));
+        return Unexpected(loia::move(err));
     }
     if (!reader.expect_eof()) {
         detail::copy_reader_error(reader, err);
-        return Unexpected(base::move(err));
+        return Unexpected(loia::move(err));
     }
     return value;
 }
@@ -3302,7 +3302,7 @@ template <class T>
     JsonDecodeError err{};
     if (!detail::decode_value_dom(value, out, err)) {
         if (!err) detail::set_decode_error(err, JsonErrorCode::InvalidSyntax, 0, "JSON DOM decode failed");
-        return Unexpected(base::move(err));
+        return Unexpected(loia::move(err));
     }
     return out;
 }
@@ -3330,4 +3330,4 @@ template <class T>
     return detail::encode_value_dom(value);
 }
 
-} // namespace base
+} // namespace loia

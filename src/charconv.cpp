@@ -1,8 +1,8 @@
-#include "base/charconv.h"
+#include "loia/charconv.h"
 
 #include "charconv_internal.h"
 
-namespace base {
+namespace loia {
 
 namespace {
 
@@ -1462,4 +1462,4 @@ void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision
 
 } // namespace detail
 
-} // namespace base
+} // namespace loia

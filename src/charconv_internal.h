@@ -1,10 +1,10 @@
 #pragma once
 
-#include "base/charconv.h"
-#include "base/traits.h"
+#include "loia/charconv.h"
+#include "loia/traits.h"
 #include "zmij_internal.h"
 
-namespace base::detail::charconv {
+namespace loia::detail::charconv {
 
 __extension__ using u128 = unsigned __int128;
 
@@ -607,4 +607,4 @@ inline char *write_f32_to(char *p, f32 v) noexcept {
                                                     bool alternate_form) noexcept;
 void append_f64_formatted(StrBuf &out, f64 abs_val, FloatFormat fmt, int precision, bool uppercase, bool alternate_form);
 
-} // namespace base::detail::charconv
+} // namespace loia::detail::charconv

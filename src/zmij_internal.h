@@ -24,39 +24,39 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// Adaptation notes for engrave-music/base:
+// Adaptation notes for engrave-music/loia:
 // - Supports both f32 (binary32) and f64 (binary64), finite inputs only (caller handles NaN/Inf).
 // - Output format matches std::to_chars(..., std::chars_format::general):
 //   fixed notation for -4 <= sci_exp < 6, lowercase 'e', explicit '+'/'-' sign,
 //   minimum 2-digit exponent width (e.g. e+06, e-05), "-0" for -0.0.
 // - Always uses full lookup tables for peak throughput.
 
-#include "base/traits.h"
+#include "loia/traits.h"
 
-#if defined(__SSE2__) && !defined(BASE_ZMIJ_DISABLE_SIMD)
-#define BASE_ZMIJ_USE_SSE2 1
-#define BASE_ZMIJ_USE_NEON 0
+#if defined(__SSE2__) && !defined(LOIA_ZMIJ_DISABLE_SIMD)
+#define LOIA_ZMIJ_USE_SSE2 1
+#define LOIA_ZMIJ_USE_NEON 0
 #if defined(__SSE4_1__) || defined(__AVX__)
 #include <smmintrin.h>
-#define BASE_ZMIJ_SSE4_1 1
+#define LOIA_ZMIJ_SSE4_1 1
 #else
 #include <emmintrin.h>
-#define BASE_ZMIJ_SSE4_1 0
+#define LOIA_ZMIJ_SSE4_1 0
 #endif
-#elif defined(__aarch64__) && !defined(BASE_ZMIJ_DISABLE_SIMD)
+#elif defined(__aarch64__) && !defined(LOIA_ZMIJ_DISABLE_SIMD)
 #include <arm_neon.h>
-#define BASE_ZMIJ_USE_SSE2 0
-#define BASE_ZMIJ_USE_NEON 1
-#define BASE_ZMIJ_SSE4_1 0
+#define LOIA_ZMIJ_USE_SSE2 0
+#define LOIA_ZMIJ_USE_NEON 1
+#define LOIA_ZMIJ_SSE4_1 0
 #else
-#define BASE_ZMIJ_USE_SSE2 0
-#define BASE_ZMIJ_USE_NEON 0
-#define BASE_ZMIJ_SSE4_1 0
+#define LOIA_ZMIJ_USE_SSE2 0
+#define LOIA_ZMIJ_USE_NEON 0
+#define LOIA_ZMIJ_SSE4_1 0
 #endif
 
-namespace base::detail::charconv::zmij {
+namespace loia::detail::charconv::zmij {
 
-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "base::detail::charconv::zmij requires little-endian byte order");
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "loia::detail::charconv::zmij requires little-endian byte order");
 
 // Worst-case formatted output is 24 bytes ("-1.7976931348623157e+308") for f64 and 15 bytes for f32.
 // Scratch writes reach offset 23 (24 bytes) in the f64 fixed path and offset 26 (27 bytes) in the
@@ -127,13 +127,13 @@ inline U128Pair umul192_hi128(u64 x_hi, u64 x_lo, u64 y) noexcept {
 }
 
 __attribute__((always_inline)) inline u64 div10(u64 x) noexcept {
-    base::detail::debug_assert(x <= (u64{1} << 62));
+    loia::detail::debug_assert(x <= (u64{1} << 62));
     constexpr u64 kDiv10Sig64 = (u64{1} << 63) / 5ULL + 1ULL;
     return umul128_hi64(x, kDiv10Sig64);
 }
 
 constexpr i32 compute_dec_exp(i64 bin_exp, bool regular = true) noexcept {
-    base::detail::debug_assert(bin_exp >= -1334 && bin_exp <= 2620);
+    loia::detail::debug_assert(bin_exp >= -1334 && bin_exp <= 2620);
     constexpr i64 kLog10ThreeOverFourSig = 131'072;
     constexpr i64 kLog10TwoSig = 315'653;
     constexpr i32 kLog10TwoExp = 20;
@@ -141,7 +141,7 @@ constexpr i32 compute_dec_exp(i64 bin_exp, bool regular = true) noexcept {
 }
 
 __attribute__((always_inline)) constexpr i32 compute_exp_shift(i64 bin_exp, i32 dec_exp) noexcept {
-    base::detail::debug_assert(dec_exp >= -350 && dec_exp <= 350);
+    loia::detail::debug_assert(dec_exp >= -350 && dec_exp <= 350);
     constexpr i64 kLog2Pow10Sig = 217'707;
     constexpr i32 kLog2Pow10Exp = 16;
     const i64 pow10_bin_exp = (-static_cast<i64>(dec_exp) * kLog2Pow10Sig) >> kLog2Pow10Exp;
@@ -218,7 +218,7 @@ struct Pow10SignificandTable {
 
     constexpr U128Pair operator[](i32 dec_exp) const noexcept {
         const i32 i = dec_exp - kDecExpMin;
-        base::detail::debug_assert(i >= 0 && i < kNumPow10s);
+        loia::detail::debug_assert(i >= 0 && i < kNumPow10s);
         if constexpr (!kSplitTables) {
             return {data[i * 2], data[i * 2 + 1]};
         } else {
@@ -313,7 +313,7 @@ struct DecExpFormatTable {
     }
 
     constexpr const Entry &get(i32 dec_exp) const noexcept {
-        base::detail::debug_assert(dec_exp >= kMinFixedDecExp && dec_exp <= kMaxFixedDecExp);
+        loia::detail::debug_assert(dec_exp >= kMinFixedDecExp && dec_exp <= kMaxFixedDecExp);
         return data[dec_exp - kMinFixedDecExp];
     }
 };
@@ -332,7 +332,7 @@ struct alignas(64) Constants {
                (static_cast<u64>(d) << 24) | (static_cast<u64>(c) << 16) | (static_cast<u64>(b) << 8) | static_cast<u64>(a);
     }
 
-#if BASE_ZMIJ_USE_NEON
+#if LOIA_ZMIJ_USE_NEON
     u64 threshold = kThreshold64;
     u64 biased_half = kBiasedHalf;
     u64 mul_const = 0xabcc77118461cefdULL;
@@ -346,10 +346,10 @@ struct alignas(64) Constants {
     alignas(16) i16 multipliers16[8] = {
         static_cast<i16>(0xce0), static_cast<i16>(kNeg10), 0, 0, 0, 0, 0, 0,
     };
-#elif BASE_ZMIJ_USE_SSE2
+#elif LOIA_ZMIJ_USE_SSE2
     Vec128Const div100 = splat32(kDiv100Sig);
     Vec128Const div10 = splat16(static_cast<u16>((1u << 16) / 10u + 1u));
-#if BASE_ZMIJ_SSE4_1
+#if LOIA_ZMIJ_SSE4_1
     Vec128Const neg100 = splat32(kNeg100);
     Vec128Const neg10 = splat16(static_cast<u16>(kNeg10));
     Vec128Const bswap = {pack8(15, 14, 13, 12, 11, 10, 9, 8), pack8(7, 6, 5, 4, 3, 2, 1, 0)};
@@ -373,9 +373,9 @@ struct DecDigits32 {
 };
 
 struct DecDigits64 {
-#if BASE_ZMIJ_USE_SSE2
+#if LOIA_ZMIJ_USE_SSE2
     __m128i digits;
-#elif BASE_ZMIJ_USE_NEON
+#elif LOIA_ZMIJ_USE_NEON
     uint16x8_t digits;
 #else
     U128Pair digits;
@@ -388,7 +388,7 @@ struct Bcd8Result {
     i32 len;
 };
 
-#if BASE_ZMIJ_USE_SSE2
+#if LOIA_ZMIJ_USE_SSE2
 
 __attribute__((always_inline)) inline __m128i load_m128(const Vec128Const &v) noexcept {
     return _mm_load_si128(reinterpret_cast<const __m128i *>(&v));
@@ -397,7 +397,7 @@ __attribute__((always_inline)) inline __m128i load_m128(const Vec128Const &v) no
 __attribute__((always_inline)) inline __m128i to_bcd_4x4(__m128i y, const Constants &c) noexcept {
     const __m128i div100 = load_m128(c.div100);
     const __m128i div10 = load_m128(c.div10);
-#if BASE_ZMIJ_SSE4_1
+#if LOIA_ZMIJ_SSE4_1
     const __m128i neg100 = load_m128(c.neg100);
     const __m128i neg10 = load_m128(c.neg10);
     const __m128i z = _mm_add_epi64(y, _mm_mullo_epi32(neg100, _mm_srli_epi32(_mm_mulhi_epu16(y, div100), 3)));
@@ -413,7 +413,7 @@ __attribute__((always_inline)) inline __m128i to_bcd_4x4(__m128i y, const Consta
 }
 
 __attribute__((always_inline)) inline Bcd8Result to_bcd8(u64 abcdefgh, const Constants &c) noexcept {
-#if BASE_ZMIJ_SSE4_1
+#if LOIA_ZMIJ_SSE4_1
     const u64 abcd_efgh = abcdefgh + static_cast<u64>(kNeg10k) * ((abcdefgh * kDiv10kSig) >> kDiv10kExp);
     const u64 unshuffled_bcd = static_cast<u64>(_mm_cvtsi128_si64(to_bcd_4x4(_mm_set_epi64x(0, static_cast<i64>(abcd_efgh)), c)));
     const i32 len = unshuffled_bcd ? 8 - (__builtin_ctzll(unshuffled_bcd) / 8) : 0;
@@ -437,7 +437,7 @@ __attribute__((always_inline)) inline DecDigits64 to_digits64(u64 value, const C
     const __m128i x = _mm_set_epi64x(static_cast<i64>(hi8), static_cast<i64>(lo8));
     const __m128i y = _mm_add_epi64(x, _mm_mul_epu32(neg10k, _mm_srli_epi64(_mm_mul_epu32(x, div10k), kDiv10kExp)));
     const __m128i unshuffled_bcd = to_bcd_4x4(y, c);
-#if BASE_ZMIJ_SSE4_1
+#if LOIA_ZMIJ_SSE4_1
     const __m128i bcd = _mm_shuffle_epi8(unshuffled_bcd, load_m128(c.bswap));
 #else
     const __m128i bcd = _mm_shuffle_epi32(unshuffled_bcd, _MM_SHUFFLE(0, 1, 2, 3));
@@ -447,7 +447,7 @@ __attribute__((always_inline)) inline DecDigits64 to_digits64(u64 value, const C
     return {_mm_or_si128(bcd, zeros), len};
 }
 
-#elif BASE_ZMIJ_USE_NEON
+#elif LOIA_ZMIJ_USE_NEON
 
 __attribute__((always_inline)) inline uint8x16_t to_bcd_4x4_neon(int32x4_t quads, const Constants &c) noexcept {
     __asm__("" : "+w"(quads));
@@ -488,7 +488,7 @@ __attribute__((always_inline)) inline DecDigits64 to_digits64(u64 value, const C
     const uint16x8_t ascii = vaddq_u16(vreinterpretq_u16_u8(digits), vreinterpretq_u16_s8(vdupq_n_s8('0')));
     const uint16x8_t is_nz = vreinterpretq_u16_u8(vcgtq_s8(vreinterpretq_s8_u8(digits), vdupq_n_s8(0)));
     const u64 zeroes = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(is_nz, 4)), 0);
-    base::detail::debug_assert(zeroes != 0);
+    loia::detail::debug_assert(zeroes != 0);
     return {ascii, 16 - (__builtin_clzll(zeroes) >> 2)};
 }
 
@@ -535,7 +535,7 @@ __attribute__((always_inline)) inline ToDecimalResult to_decimal_f64(u64 bin_sig
     if (!regular) [[unlikely]] {
         const i32 irregular_dec_exp = compute_dec_exp(bin_exp, false);
         const i32 shift = compute_exp_shift(bin_exp, irregular_dec_exp + 1) + kExtraShift;
-        base::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
+        loia::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
         const U128Pair pow10 = c.pow10_significands[-irregular_dec_exp - 1];
         const U128Pair p = umul192_hi128(pow10.hi, pow10.lo, bin_sig << shift);
 
@@ -554,7 +554,7 @@ __attribute__((always_inline)) inline ToDecimalResult to_decimal_f64(u64 bin_sig
     }
 
     const i32 shift = static_cast<i32>(kExpShifts.data[static_cast<usize>(bin_exp + kExpOffset64)]);
-    base::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
+    loia::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
     __asm__("" : "+r"(dec_exp));
     const U128Pair pow10 = c.pow10_significands[-dec_exp - 1];
     const U128Pair p = umul192_hi128(pow10.hi, pow10.lo, bin_sig << shift);
@@ -566,7 +566,7 @@ __attribute__((always_inline)) inline ToDecimalResult to_decimal_f64(u64 bin_sig
     const bool round_down = half_ulp > fractional;
     integral += static_cast<i64>(round_up);
 
-#if BASE_ZMIJ_USE_NEON
+#if LOIA_ZMIJ_USE_NEON
     const u64 biased_half = c.biased_half;
 #else
     const u64 biased_half = kBiasedHalf;
@@ -588,7 +588,7 @@ __attribute__((always_inline)) inline ToDecimalResult to_decimal_f32(u32 bin_sig
     if (!regular) [[unlikely]] {
         const i32 irregular_dec_exp = compute_dec_exp(bin_exp, false);
         const i32 shift = compute_exp_shift(bin_exp, irregular_dec_exp + 1) + kExtraShift;
-        base::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
+        loia::detail::debug_assert(shift >= 0 && shift <= kExtraShift + 1);
         const U128Pair pow10 = c.pow10_significands[-irregular_dec_exp - 1];
         const U128Pair p = umul192_hi128(pow10.hi, pow10.lo, static_cast<u64>(bin_sig) << shift);
 
@@ -608,7 +608,7 @@ __attribute__((always_inline)) inline ToDecimalResult to_decimal_f32(u32 bin_sig
 
     constexpr i32 kFloatExtraShift = 34;
     const i32 shift = compute_exp_shift(bin_exp, dec_exp + 1) + kFloatExtraShift;
-    base::detail::debug_assert(shift >= 30 && shift <= 37);
+    loia::detail::debug_assert(shift >= 30 && shift <= 37);
     const u64 pow10_hi = c.pow10_significands[-dec_exp - 1].hi;
     const u64 p = umul128_hi64(pow10_hi + 1ULL, static_cast<u64>(bin_sig) << shift);
 
@@ -633,14 +633,14 @@ inline char *write_f64(char *buffer, f64 value) noexcept {
     const u64 bits = __builtin_bit_cast(u64, value);
     const i32 bin_exp = static_cast<i32>((bits << 1) >> (kNumSigBits64 + 1));
     const u64 bin_sig = bits & (kImplicitBit64 - 1ULL);
-    base::detail::debug_assert(bin_exp != kExpMask64);
+    loia::detail::debug_assert(bin_exp != kExpMask64);
 
     *buffer = '-';
     buffer += (bits >> 63);
 
     const Constants *c = &kConsts;
     __asm__("" : "+r"(c));
-#if BASE_ZMIJ_USE_NEON
+#if LOIA_ZMIJ_USE_NEON
     const i64 threshold = static_cast<i64>(c->threshold);
 #else
     const i64 threshold = static_cast<i64>(kThreshold64);
@@ -694,7 +694,7 @@ inline char *write_f64(char *buffer, f64 value) noexcept {
     start[1] = '.';
     buffer -= static_cast<i32>((buffer - 1) == (start + 1));
 
-    base::detail::debug_assert(dec_exp >= kMinDecExp && dec_exp <= kMaxDecExp);
+    loia::detail::debug_assert(dec_exp >= kMinDecExp && dec_exp <= kMaxDecExp);
     const u64 exp_data = kExpStrings.data[static_cast<usize>(dec_exp + ExpStringTable::kOffset)];
     const i32 len = static_cast<i32>(exp_data >> 48);
     __builtin_memcpy(buffer, &exp_data, 8);
@@ -707,7 +707,7 @@ inline char *write_f32(char *buffer, f32 value) noexcept {
     const u32 bits = __builtin_bit_cast(u32, value);
     const i32 bin_exp = static_cast<i32>((bits << 1) >> (kNumSigBits32 + 1));
     const u32 bin_sig = bits & (kImplicitBit32 - 1u);
-    base::detail::debug_assert(bin_exp != kExpMask32);
+    loia::detail::debug_assert(bin_exp != kExpMask32);
 
     *buffer = '-';
     buffer += (bits >> 31);
@@ -768,15 +768,15 @@ inline char *write_f32(char *buffer, f32 value) noexcept {
     start[1] = '.';
     buffer -= static_cast<i32>((buffer - 1) == (start + 1));
 
-    base::detail::debug_assert(dec_exp >= kMinDecExp && dec_exp <= kMaxDecExp);
+    loia::detail::debug_assert(dec_exp >= kMinDecExp && dec_exp <= kMaxDecExp);
     const u64 exp_data = kExpStrings.data[static_cast<usize>(dec_exp + ExpStringTable::kOffset)];
     const i32 len = static_cast<i32>(exp_data >> 48);
     __builtin_memcpy(buffer, &exp_data, 8);
     return buffer + len;
 }
 
-} // namespace base::detail::charconv::zmij
+} // namespace loia::detail::charconv::zmij
 
-#undef BASE_ZMIJ_SSE4_1
-#undef BASE_ZMIJ_USE_NEON
-#undef BASE_ZMIJ_USE_SSE2
+#undef LOIA_ZMIJ_SSE4_1
+#undef LOIA_ZMIJ_USE_NEON
+#undef LOIA_ZMIJ_USE_SSE2

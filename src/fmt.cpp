@@ -1,8 +1,8 @@
-#include "base/fmt.h"
+#include "loia/fmt.h"
 
 #include "charconv_internal.h"
 
-namespace base {
+namespace loia {
 
 namespace {
 
@@ -408,7 +408,7 @@ bool args_alias_string(const String &out, const void *out_obj, StrView fmt, Span
         if (arg.kind == detail::FormatArg::Kind::Str) {
             if (range_aliases_memory(arg.s.data(), arg.s.size(), lo, hi)) return true;
         } else if (arg.kind == detail::FormatArg::Kind::Custom) {
-            if (arg.custom.ptr == static_cast<const void *>(base::addressof(out)) || arg.custom.ptr == out_obj) return true;
+            if (arg.custom.ptr == static_cast<const void *>(loia::addressof(out)) || arg.custom.ptr == out_obj) return true;
         }
     }
     return false;
@@ -498,7 +498,7 @@ void vformat_to_unaliased(Sink &out, StrView fmt, Span<const detail::FormatArg> 
 namespace detail {
 
 void vformat_to(StrBuf &out, StrView fmt, Span<const FormatArg> args) {
-    if (args_alias_string(out.str(), static_cast<const void *>(base::addressof(out)), fmt, args)) {
+    if (args_alias_string(out.str(), static_cast<const void *>(loia::addressof(out)), fmt, args)) {
         StrBuf tmp;
         tmp.reserve(fmt.size() + args.size() * 8);
         vformat_to_unaliased(tmp, fmt, args);
@@ -509,14 +509,14 @@ void vformat_to(StrBuf &out, StrView fmt, Span<const FormatArg> args) {
 }
 
 void vformat_to(String &out, StrView fmt, Span<const FormatArg> args) {
-    if (args_alias_string(out, static_cast<const void *>(base::addressof(out)), fmt, args)) {
+    if (args_alias_string(out, static_cast<const void *>(loia::addressof(out)), fmt, args)) {
         StrBuf tmp;
         tmp.reserve(fmt.size() + args.size() * 8);
         vformat_to_unaliased(tmp, fmt, args);
         out.append(tmp.view());
         return;
     }
-    StrBuf buf(base::move(out));
+    StrBuf buf(loia::move(out));
     auto restore = make_defer([&]() noexcept { out = buf.take(); });
     vformat_to_unaliased(buf, fmt, args);
 }
@@ -540,4 +540,4 @@ Optional<StrView> vformat_to(Span<char> buf, StrView fmt, Span<const FormatArg> 
 
 } // namespace detail
 
-} // namespace base
+} // namespace loia

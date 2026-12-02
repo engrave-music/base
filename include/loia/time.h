@@ -1,8 +1,8 @@
 #pragma once
 
-#include "base/traits.h"
+#include "loia/traits.h"
 
-namespace base {
+namespace loia {
 
 struct Duration {
     constexpr Duration() noexcept = default;
@@ -192,4 +192,4 @@ struct SystemClock {
     [[nodiscard]] static SystemTime now() noexcept;
 };
 
-} // namespace base
+} // namespace loia

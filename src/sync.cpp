@@ -1,6 +1,6 @@
-#include "base/sync.h"
+#include "loia/sync.h"
 
-#include "base/alloc.h"
+#include "loia/alloc.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,7 +17,7 @@
 #include <pthread.h>
 #endif
 
-namespace base {
+namespace loia {
 
 #if defined(_WIN32)
 
@@ -198,14 +198,14 @@ struct StopState {
 };
 
 StopState *try_make_stop_state() noexcept {
-    void *mem = base::alloc_bytes(sizeof(StopState), alignof(StopState));
+    void *mem = loia::alloc_bytes(sizeof(StopState), alignof(StopState));
     if (!mem) return nullptr;
-    return base::construct_at(static_cast<StopState *>(mem));
+    return loia::construct_at(static_cast<StopState *>(mem));
 }
 
 StopState *make_stop_state() noexcept {
     StopState *state = try_make_stop_state();
-    if (!state) base::oom_abort();
+    if (!state) loia::oom_abort();
     return state;
 }
 
@@ -213,8 +213,8 @@ void stop_state_retain(StopState *state) noexcept { __atomic_fetch_add(&state->r
 
 void stop_state_release(StopState *state) noexcept {
     if (__atomic_fetch_sub(&state->ref_count, 1u, __ATOMIC_ACQ_REL) == 1u) {
-        base::destroy_at(state);
-        base::free_bytes(state, sizeof(StopState), alignof(StopState));
+        loia::destroy_at(state);
+        loia::free_bytes(state, sizeof(StopState), alignof(StopState));
     }
 }
 
@@ -345,4 +345,4 @@ void call_once_slow(u32 &state, void (*fn)(void *), void *ctx) {
 
 } // namespace detail
 
-} // namespace base
+} // namespace loia

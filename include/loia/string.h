@@ -1,19 +1,19 @@
 #pragma once
 
-#include "base/alloc.h"
-#include "base/str_view.h"
-#include "base/traits.h"
-#include "base/utility.h"
+#include "loia/alloc.h"
+#include "loia/str_view.h"
+#include "loia/traits.h"
+#include "loia/utility.h"
 
-namespace base {
+namespace loia {
 
 namespace detail {
 struct StringBufAccess;
 } // namespace detail
 
 struct String {
-    static_assert(sizeof(usize) == 8, "base::String 23-byte SSO requires a 64-bit platform");
-    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "base::String SSO layout requires little-endian byte order");
+    static_assert(sizeof(usize) == 8, "loia::String 23-byte SSO requires a 64-bit platform");
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "loia::String SSO layout requires little-endian byte order");
 
     using value_type = char;
     using size_type = usize;
@@ -46,7 +46,7 @@ struct String {
 
     String(const String &other) {
         if (!other.is_long()) {
-            base::mem_copy(&rep_, &other.rep_, sizeof(Rep));
+            loia::mem_copy(&rep_, &other.rep_, sizeof(Rep));
         } else {
             init_from_bytes(other.rep_.lng.ptr, other.rep_.lng.size);
         }
@@ -59,16 +59,16 @@ struct String {
     }
 
     String(String &&other) noexcept {
-        base::mem_copy(&rep_, &other.rep_, sizeof(Rep));
+        loia::mem_copy(&rep_, &other.rep_, sizeof(Rep));
         other.set_short_empty();
     }
 
     String &operator=(String &&other) noexcept {
         if (this == &other) return *this;
         if (is_long()) {
-            base::free_bytes(rep_.lng.ptr, long_cap() + 1, 1);
+            loia::free_bytes(rep_.lng.ptr, long_cap() + 1, 1);
         }
-        base::mem_copy(&rep_, &other.rep_, sizeof(Rep));
+        loia::mem_copy(&rep_, &other.rep_, sizeof(Rep));
         other.set_short_empty();
         return *this;
     }
@@ -101,14 +101,14 @@ struct String {
         String s;
         if (count == 0) return s;
         if (count <= sso_capacity) {
-            base::mem_set(s.rep_.shrt.buf, static_cast<unsigned char>(ch), count);
+            loia::mem_set(s.rep_.shrt.buf, static_cast<unsigned char>(ch), count);
             s.set_short_len(count);
         } else {
-            if (count > max_size()) base::oom_abort();
+            if (count > max_size()) loia::oom_abort();
             const usize cap = count > kMinHeapCap ? count : kMinHeapCap;
-            char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));
-            if (!p) base::oom_abort();
-            base::mem_set(p, static_cast<unsigned char>(ch), count);
+            char *p = static_cast<char *>(loia::alloc_bytes(cap + 1, 1));
+            if (!p) loia::oom_abort();
+            loia::mem_set(p, static_cast<unsigned char>(ch), count);
             p[count] = '\0';
             s.set_long(p, count, cap);
         }
@@ -203,7 +203,7 @@ struct String {
     }
 
     void reserve(usize min_cap) {
-        if (!try_reserve(min_cap)) base::oom_abort();
+        if (!try_reserve(min_cap)) loia::oom_abort();
     }
 
     void shrink_to_fit() noexcept {
@@ -212,13 +212,13 @@ struct String {
         const usize cur_cap = long_cap();
         if (cur_len <= sso_capacity) {
             char *old_ptr = rep_.lng.ptr;
-            base::mem_copy(rep_.shrt.buf, old_ptr, cur_len);
+            loia::mem_copy(rep_.shrt.buf, old_ptr, cur_len);
             set_short_len(cur_len);
-            base::free_bytes(old_ptr, cur_cap + 1, 1);
+            loia::free_bytes(old_ptr, cur_cap + 1, 1);
             return;
         }
         if (cur_len < cur_cap) {
-            void *p = base::realloc_bytes(rep_.lng.ptr, cur_cap + 1, cur_len + 1, 1);
+            void *p = loia::realloc_bytes(rep_.lng.ptr, cur_cap + 1, cur_len + 1, 1);
             if (p) {
                 set_long(static_cast<char *>(p), cur_len, cur_len);
             }
@@ -233,7 +233,7 @@ struct String {
         }
         if (n > capacity()) reserve(n);
         char *dst = data();
-        base::mem_set(dst + cur_len, static_cast<unsigned char>(ch), n - cur_len);
+        loia::mem_set(dst + cur_len, static_cast<unsigned char>(ch), n - cur_len);
         set_len(n);
     }
 
@@ -245,7 +245,7 @@ struct String {
     void push_back(char ch) {
         const usize cur_len = size();
         if (cur_len == capacity()) {
-            if (cur_len >= max_size()) base::oom_abort();
+            if (cur_len >= max_size()) loia::oom_abort();
             reserve(cur_len + 1);
         }
         char *dst = data();
@@ -262,7 +262,7 @@ struct String {
     String &append(const char *s, usize n) {
         if (n == 0) return *this;
         const usize cur_len = size();
-        if (n > max_size() - cur_len) base::oom_abort();
+        if (n > max_size() - cur_len) loia::oom_abort();
         const char *cur = data();
         const bool aliases = aliases_range(s, cur, cur + cur_len + 1);
         const usize off = aliases ? static_cast<usize>(s - cur) : 0;
@@ -270,7 +270,7 @@ struct String {
         if (new_len > capacity()) reserve(new_len);
         char *dst = data();
         const char *real_src = aliases ? (dst + off) : s;
-        base::mem_move(dst + cur_len, real_src, n);
+        loia::mem_move(dst + cur_len, real_src, n);
         set_len(new_len);
         return *this;
     }
@@ -282,10 +282,10 @@ struct String {
     String &append_repeated(char ch, usize count) {
         if (count == 0) return *this;
         const usize cur_len = size();
-        if (count > max_size() - cur_len) base::oom_abort();
+        if (count > max_size() - cur_len) loia::oom_abort();
         const usize new_len = cur_len + count;
         if (new_len > capacity()) reserve(new_len);
-        base::mem_set(data() + cur_len, static_cast<unsigned char>(ch), count);
+        loia::mem_set(data() + cur_len, static_cast<unsigned char>(ch), count);
         set_len(new_len);
         return *this;
     }
@@ -295,7 +295,7 @@ struct String {
             clear();
             return *this;
         }
-        if (n > max_size()) base::oom_abort();
+        if (n > max_size()) loia::oom_abort();
         const usize cur_len = size();
         char *cur = data();
         const bool aliases = aliases_range(s, cur, cur + cur_len + 1);
@@ -305,10 +305,10 @@ struct String {
         const char *real_src = aliases ? (dst + off) : s;
         if (aliases) {
             if (off != 0) {
-                base::mem_move(dst, real_src, n);
+                loia::mem_move(dst, real_src, n);
             }
         } else {
-            base::mem_copy(dst, real_src, n);
+            loia::mem_copy(dst, real_src, n);
         }
         set_len(n);
         return *this;
@@ -323,9 +323,9 @@ struct String {
             clear();
             return *this;
         }
-        if (count > max_size()) base::oom_abort();
+        if (count > max_size()) loia::oom_abort();
         if (count > capacity()) reserve(count);
-        base::mem_set(data(), static_cast<unsigned char>(ch), count);
+        loia::mem_set(data(), static_cast<unsigned char>(ch), count);
         set_len(count);
         return *this;
     }
@@ -401,23 +401,23 @@ struct String {
 
     void swap(String &other) noexcept {
         Rep tmp;
-        base::mem_copy(&tmp, &rep_, sizeof(Rep));
-        base::mem_copy(&rep_, &other.rep_, sizeof(Rep));
-        base::mem_copy(&other.rep_, &tmp, sizeof(Rep));
+        loia::mem_copy(&tmp, &rep_, sizeof(Rep));
+        loia::mem_copy(&rep_, &other.rep_, sizeof(Rep));
+        loia::mem_copy(&other.rep_, &tmp, sizeof(Rep));
     }
 
     friend String operator+(const String &a, const String &b) { return concat(a.view(), b.view()); }
 
     friend String operator+(String &&a, const String &b) {
         a.append(b.view());
-        return base::move(a);
+        return loia::move(a);
     }
 
     friend String operator+(const String &a, StrView b) { return concat(a.view(), b); }
 
     friend String operator+(String &&a, StrView b) {
         a.append(b);
-        return base::move(a);
+        return loia::move(a);
     }
 
     friend String operator+(StrView a, const String &b) { return concat(a, b.view()); }
@@ -426,7 +426,7 @@ struct String {
 
     friend String operator+(String &&a, const char *b) {
         a.append(StrView(b));
-        return base::move(a);
+        return loia::move(a);
     }
 
     friend String operator+(const char *a, const String &b) { return concat(StrView(a), b.view()); }
@@ -435,7 +435,7 @@ struct String {
 
     friend String operator+(String &&a, char b) {
         a.push_back(b);
-        return base::move(a);
+        return loia::move(a);
     }
 
     friend String operator+(char a, const String &b) { return concat_char_front(a, b.view()); }
@@ -533,7 +533,7 @@ private:
 
     [[nodiscard]] constexpr usize long_cap() const noexcept { return rep_.lng.cap_with_flag & ~kLongFlag; }
 
-    void destroy_long() noexcept { base::free_bytes(rep_.lng.ptr, long_cap() + 1, 1); }
+    void destroy_long() noexcept { loia::free_bytes(rep_.lng.ptr, long_cap() + 1, 1); }
 
     static constexpr usize cstr_len(const char *s) noexcept {
         if consteval {
@@ -581,7 +581,7 @@ private:
                     rep_.shrt.buf[i] = s[i];
                 }
             } else {
-                base::mem_copy(rep_.shrt.buf, s, n);
+                loia::mem_copy(rep_.shrt.buf, s, n);
             }
             set_short_len(n);
             return;
@@ -590,11 +590,11 @@ private:
     }
 
     void init_long_from_bytes(const char *s, usize n) {
-        if (n > max_size()) base::oom_abort();
+        if (n > max_size()) loia::oom_abort();
         const usize cap = n > kMinHeapCap ? n : kMinHeapCap;
-        char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));
-        if (!p) base::oom_abort();
-        base::mem_copy(p, s, n);
+        char *p = static_cast<char *>(loia::alloc_bytes(cap + 1, 1));
+        if (!p) loia::oom_abort();
+        loia::mem_copy(p, s, n);
         p[n] = '\0';
         set_long(p, n, cap);
     }
@@ -613,14 +613,14 @@ private:
     [[nodiscard]] bool reallocate_to(usize new_cap) noexcept {
         if (!is_long()) {
             const usize cur_len = short_len();
-            char *p = static_cast<char *>(base::alloc_bytes(new_cap + 1, 1));
+            char *p = static_cast<char *>(loia::alloc_bytes(new_cap + 1, 1));
             if (!p) return false;
-            base::mem_copy(p, rep_.shrt.buf, cur_len + 1);
+            loia::mem_copy(p, rep_.shrt.buf, cur_len + 1);
             set_long(p, cur_len, new_cap);
             return true;
         }
         const usize cur_cap = long_cap();
-        void *p = base::realloc_bytes(rep_.lng.ptr, cur_cap + 1, new_cap + 1, 1);
+        void *p = loia::realloc_bytes(rep_.lng.ptr, cur_cap + 1, new_cap + 1, 1);
         if (!p) return false;
         rep_.lng.ptr = static_cast<char *>(p);
         rep_.lng.cap_with_flag = new_cap | kLongFlag;
@@ -629,20 +629,20 @@ private:
 
     [[nodiscard]] static String concat(StrView a, StrView b) {
         const usize total = a.size() + b.size();
-        if (total < a.size() || total > max_size()) base::oom_abort();
+        if (total < a.size() || total > max_size()) loia::oom_abort();
         String out;
         if (total > sso_capacity) {
             const usize cap = total > kMinHeapCap ? total : kMinHeapCap;
-            char *p = static_cast<char *>(base::alloc_bytes(cap + 1, 1));
-            if (!p) base::oom_abort();
-            base::mem_copy(p, a.data(), a.size());
-            base::mem_copy(p + a.size(), b.data(), b.size());
+            char *p = static_cast<char *>(loia::alloc_bytes(cap + 1, 1));
+            if (!p) loia::oom_abort();
+            loia::mem_copy(p, a.data(), a.size());
+            loia::mem_copy(p + a.size(), b.data(), b.size());
             p[total] = '\0';
             out.set_long(p, total, cap);
             return out;
         }
-        base::mem_copy(out.rep_.shrt.buf, a.data(), a.size());
-        base::mem_copy(out.rep_.shrt.buf + a.size(), b.data(), b.size());
+        loia::mem_copy(out.rep_.shrt.buf, a.data(), a.size());
+        loia::mem_copy(out.rep_.shrt.buf + a.size(), b.data(), b.size());
         out.set_short_len(total);
         return out;
     }
@@ -682,13 +682,13 @@ struct StringBufAccess {
     static inline void grow(String &s, Cursor &c, usize need) {
         const usize cur_len = static_cast<usize>(c.pos - c.base);
         s.set_len(cur_len);
-        if (need > String::max_size() - cur_len) base::oom_abort();
+        if (need > String::max_size() - cur_len) loia::oom_abort();
         const usize min_cap = cur_len + need;
         const usize cur_cap = static_cast<usize>(c.end - c.base);
         usize new_cap = cur_cap < 128 ? 256 : (cur_cap > String::max_size() / 2 ? String::max_size() : cur_cap * 2);
         if (new_cap < min_cap) new_cap = min_cap;
         if (new_cap <= String::sso_capacity) new_cap = String::kMinHeapCap;
-        if (!s.reallocate_to(new_cap)) base::oom_abort();
+        if (!s.reallocate_to(new_cap)) loia::oom_abort();
         c.base = s.rep_.lng.ptr;
         c.pos = c.base + cur_len;
         c.end = c.base + s.long_cap();
@@ -717,9 +717,9 @@ struct StringBufAccess {
 
 inline void swap(String &lhs, String &rhs) noexcept { lhs.swap(rhs); }
 
-static_assert(sizeof(String) == 24, "base::String must be exactly 24 bytes on 64-bit platforms");
+static_assert(sizeof(String) == 24, "loia::String must be exactly 24 bytes on 64-bit platforms");
 
 template <>
 struct IsTriviallyRelocatable<String> : true_type {};
 
-} // namespace base
+} // namespace loia
