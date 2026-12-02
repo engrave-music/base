@@ -84,6 +84,8 @@ static_assert(loia::TriviallyRelocatable<loia::HashMap<loia::String, int>>);
 static_assert(loia::TriviallyRelocatable<loia::SegmentedHashMap<loia::String, int>>);
 static_assert(loia::TriviallyRelocatable<loia::BTreeMap<int, loia::String>>);
 static_assert(loia::TriviallyRelocatable<loia::FlatSet<int>>);
+static_assert(loia::TriviallyRelocatable<loia::IoError>);
+static_assert(loia::TriviallyRelocatable<loia::fs::DirEntry>);
 static_assert(loia::TriviallyRelocatable<loia::Optional<int &>>);
 static_assert(sizeof(loia::Optional<int &>) == sizeof(void *));
 static_assert(loia::TriviallyRelocatable<loia::Optional<loia::FnRef<int(int) noexcept>>>);
@@ -548,6 +550,22 @@ int main() {
         fs.insert(2);
         fs.insert(9);
         if (fs.size() != 2 || *fs.begin() != 2) return 118;
+    }
+
+    // v0.9.0 M4: path, fs, env, io, IoError under -fno-exceptions and zero std headers.
+    {
+        if (loia::io_error_code_name(loia::IoErrorCode::NotFound) != "not_found") return 119;
+        if (loia::path::filename("a/b/score.mscz") != "score.mscz") return 120;
+        if (loia::path::extension("a/b/score.mscz") != ".mscz") return 121;
+        if (loia::path::stem("a/b/score.mscz") != "score") return 122;
+        if (loia::path::lexically_normal("a/./b/../c").view() != "a/c") return 123;
+        if (loia::env::current_pid() == 0) return 124;
+        const auto exe = loia::env::exe_path();
+        if (!exe || exe->empty()) return 125;
+        const auto tmp = loia::fs::temp_directory_path();
+        if (!tmp || !loia::fs::is_directory(*tmp)) return 126;
+        if (!loia::io::write_stdout(loia::StrView{}).is_ok()) return 127;
+        if (!loia::io::flush_stderr().is_ok()) return 128;
     }
 
     return 0;

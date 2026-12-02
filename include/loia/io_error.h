@@ -1,0 +1,72 @@
+#pragma once
+
+#include "loia/expected.h"
+#include "loia/str_view.h"
+#include "loia/string.h"
+#include "loia/types.h"
+
+namespace loia {
+
+enum class IoErrorCode : u8 {
+    Ok = 0,
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    InvalidUtf8,
+    CrossDevice,
+    NoSpace,
+    TooManyOpenFiles,
+    TooManySymlinks,
+    FilenameTooLong,
+    OutOfMemory,
+    BrokenPipe,
+    Interrupted,
+    TimedOut,
+    Unsupported,
+    Io,
+    Other,
+};
+
+constexpr StrView io_error_code_name(IoErrorCode code) noexcept {
+    switch (code) {
+        case IoErrorCode::Ok: return "ok";
+        case IoErrorCode::NotFound: return "not_found";
+        case IoErrorCode::PermissionDenied: return "permission_denied";
+        case IoErrorCode::AlreadyExists: return "already_exists";
+        case IoErrorCode::NotADirectory: return "not_a_directory";
+        case IoErrorCode::IsADirectory: return "is_a_directory";
+        case IoErrorCode::DirectoryNotEmpty: return "directory_not_empty";
+        case IoErrorCode::InvalidInput: return "invalid_input";
+        case IoErrorCode::InvalidUtf8: return "invalid_utf8";
+        case IoErrorCode::CrossDevice: return "cross_device";
+        case IoErrorCode::NoSpace: return "no_space";
+        case IoErrorCode::TooManyOpenFiles: return "too_many_open_files";
+        case IoErrorCode::TooManySymlinks: return "too_many_symlinks";
+        case IoErrorCode::FilenameTooLong: return "filename_too_long";
+        case IoErrorCode::OutOfMemory: return "out_of_memory";
+        case IoErrorCode::BrokenPipe: return "broken_pipe";
+        case IoErrorCode::Interrupted: return "interrupted";
+        case IoErrorCode::TimedOut: return "timed_out";
+        case IoErrorCode::Unsupported: return "unsupported";
+        case IoErrorCode::Io: return "io_error";
+        case IoErrorCode::Other: return "other";
+    }
+    return "other";
+}
+
+struct IoError {
+    IoErrorCode code = IoErrorCode::Other;
+    i32 os_error = 0;
+    String message;
+
+    constexpr bool operator==(const IoError &) const noexcept = default;
+};
+
+template <class T>
+using IoResult = Expected<T, IoError>;
+
+} // namespace loia
