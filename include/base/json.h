@@ -912,8 +912,8 @@ struct JsonReader {
     [[nodiscard]] bool read_int(int &out) noexcept;
     [[nodiscard]] bool read_f64(f64 &out) noexcept;
     [[nodiscard]] bool read_string(String &out);
-    // Zero-copy StrView into input_ when the JSON string has no backslash escapes (leaving scratch untouched);
-    // unescapes into scratch and returns scratch.view() only when escapes are present.
+    // Zero-copy StrView into the input buffer when unescaped (leaving scratch untouched); unescapes into scratch when
+    // escapes are present. Returned view is invalidated if either the input buffer or scratch is mutated or destroyed.
     [[nodiscard]] bool read_string_view(StrView &out, String &scratch);
 
     // Pass first = true on entry. next_* returns false on closing ']'/'}' OR parse error; check has_error() after the loop.
@@ -922,12 +922,12 @@ struct JsonReader {
 
     [[nodiscard]] bool begin_object() noexcept;
     [[nodiscard]] bool next_object_key(bool &first, String &key);
-    // Zero-copy StrView into input_ when the key has no backslash escapes (leaving scratch untouched);
-    // unescapes into scratch and returns scratch.view() only when escapes are present.
+    // Zero-copy StrView into the input buffer when unescaped (leaving scratch untouched); unescapes into scratch when
+    // escapes are present. Returned view is invalidated if either the input buffer or scratch is mutated or destroyed.
     [[nodiscard]] bool next_object_key_view(bool &first, StrView &key, String &scratch);
     // Sets key_start to the byte offset of the first character inside the key's opening quote.
     [[nodiscard]] bool next_object_key_with_offset(bool &first, String &key, usize &key_start);
-    // Zero-copy view variant of next_object_key_with_offset (leaves scratch untouched unless the key has escapes).
+    // Zero-copy view variant of next_object_key_with_offset (same borrowing contract as next_object_key_view).
     [[nodiscard]] bool next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch);
 
     [[nodiscard]] bool skip_value() noexcept;
