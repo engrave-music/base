@@ -291,6 +291,32 @@ struct WinDirChild {
 };
 
 IoResult<u64> remove_all_win32_dir(const Vec<wchar_t> &dir_z) {
+    // Open the directory without FILE_SHARE_DELETE and without following reparse points
+    // so NTFS prevents another process from replacing it with a junction during descent.
+    WinHandle pinned_dir(CreateFileW(dir_z.data(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (pinned_dir.value == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (is_win32_not_found(err)) return u64{0};
+        return detail::make_win32_error(err, "remove_all open directory failed");
+    }
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(pinned_dir.value, FileBasicInfo, &basic, sizeof(basic))) {
+        return detail::make_win32_error(GetLastError(), "remove_all inspect directory failed");
+    }
+    const bool is_reparse = (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const bool is_dir = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (is_reparse || !is_dir) {
+        CloseHandle(pinned_dir.value);
+        pinned_dir.value = INVALID_HANDLE_VALUE;
+        const BOOL ok = is_dir ? RemoveDirectoryW(dir_z.data()) : DeleteFileW(dir_z.data());
+        if (ok) return u64{1};
+        const DWORD err = GetLastError();
+        if (is_win32_not_found(err)) return u64{0};
+        return detail::make_win32_error(err, "remove_all failed");
+    }
+
     const usize dir_len = dir_z.empty() ? 0 : (dir_z.size() - 1);
     Vec<wchar_t> pattern;
     pattern.reserve(dir_len + 3);
@@ -335,14 +361,14 @@ IoResult<u64> remove_all_win32_dir(const Vec<wchar_t> &dir_z) {
 
     u64 count = 0;
     for (const auto &child : children) {
-        const bool is_dir = (child.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        const bool is_reparse = (child.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        if (is_dir && !is_reparse) {
+        const bool child_is_dir = (child.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool child_is_reparse = (child.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (child_is_dir && !child_is_reparse) {
             auto sub = remove_all_win32_dir(child.path_z);
             if (!sub) return Unexpected(loia::move(sub.error()));
             count += *sub;
         } else {
-            const BOOL ok = is_dir ? RemoveDirectoryW(child.path_z.data()) : DeleteFileW(child.path_z.data());
+            const BOOL ok = child_is_dir ? RemoveDirectoryW(child.path_z.data()) : DeleteFileW(child.path_z.data());
             if (ok) {
                 ++count;
             } else {
@@ -353,6 +379,9 @@ IoResult<u64> remove_all_win32_dir(const Vec<wchar_t> &dir_z) {
             }
         }
     }
+
+    CloseHandle(pinned_dir.value);
+    pinned_dir.value = INVALID_HANDLE_VALUE;
 
     if (RemoveDirectoryW(dir_z.data())) {
         ++count;

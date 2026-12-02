@@ -205,3 +205,15 @@ Unexpected<IoError> make_errno_error(int err, StrView context) {
 #endif
 
 } // namespace loia::detail
+
+namespace loia {
+
+IoError io_error_from_os(i32 os_error, StrView context) {
+#if defined(_WIN32)
+    return detail::make_win32_error(static_cast<u32>(os_error), context).error();
+#else
+    return detail::make_errno_error(static_cast<int>(os_error), context).error();
+#endif
+}
+
+} // namespace loia

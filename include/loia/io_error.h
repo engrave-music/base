@@ -75,4 +75,8 @@ struct IoError {
 template <class T>
 using IoResult = Expected<T, IoError>;
 
+// Converts a platform OS error code (Win32 GetLastError() on Windows, POSIX errno elsewhere)
+// into a mapped IoError with human-readable message text.
+IoError io_error_from_os(i32 os_error, StrView context = {});
+
 } // namespace loia

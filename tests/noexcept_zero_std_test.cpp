@@ -555,6 +555,8 @@ int main() {
     // v0.9.0 M4: path, fs, env, io, IoError under -fno-exceptions and zero std headers.
     {
         if (loia::io_error_code_name(loia::IoErrorCode::NotFound) != "not_found") return 119;
+        const loia::IoError os_err = loia::io_error_from_os(2, "probe");
+        if (os_err.code != loia::IoErrorCode::NotFound || !os_err.message.contains("probe")) return 129;
         if (loia::path::filename("a/b/score.mscz") != "score.mscz") return 120;
         if (loia::path::extension("a/b/score.mscz") != ".mscz") return 121;
         if (loia::path::stem("a/b/score.mscz") != "score") return 122;
