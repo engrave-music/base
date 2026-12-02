@@ -2,6 +2,7 @@
 
 #include "loia/alloc.h"
 #include "loia/atomic.h"
+#include "loia/box.h"
 #include "loia/optional.h"
 #include "loia/traits.h"
 #include "loia/utility.h"
@@ -24,8 +25,9 @@ struct ArcControlBlock {
     void (*destroy_value)(ArcControlBlock *) noexcept;
     void (*deallocate_block)(ArcControlBlock *) noexcept;
 
-    constexpr ArcControlBlock(void (*destroy_fn)(ArcControlBlock *) noexcept, void (*dealloc_fn)(ArcControlBlock *) noexcept) noexcept
-        : strong_count(1), weak_count(1), destroy_value(destroy_fn), deallocate_block(dealloc_fn) {}
+    constexpr ArcControlBlock(void (*destroy_fn)(ArcControlBlock *) noexcept, void (*dealloc_fn)(ArcControlBlock *) noexcept,
+                              usize initial_strong = 1, usize initial_weak = 1) noexcept
+        : strong_count(initial_strong), weak_count(initial_weak), destroy_value(destroy_fn), deallocate_block(dealloc_fn) {}
 
     ArcControlBlock(const ArcControlBlock &) = delete;
     ArcControlBlock &operator=(const ArcControlBlock &) = delete;
@@ -83,7 +85,11 @@ struct ArcBlock : ArcControlBlock {
         constexpr ~Storage() noexcept {}
     };
 
+    struct CyclicUninitTag {};
+
     Storage storage{};
+
+    explicit ArcBlock(CyclicUninitTag) noexcept : ArcControlBlock(&ArcBlock::destroy_value_impl, &ArcBlock::deallocate_block_impl, 0, 2) {}
 
     template <class... Args>
     explicit ArcBlock(Args &&...args) noexcept(is_nothrow_constructible_v<Stored, Args...>)
@@ -102,10 +108,54 @@ struct ArcBlock : ArcControlBlock {
     }
 };
 
+template <class T>
+struct ArcBoxBlock : ArcControlBlock {
+    T *raw;
+
+    explicit ArcBoxBlock(T *ptr) noexcept
+        : ArcControlBlock(&ArcBoxBlock::destroy_value_impl, &ArcBoxBlock::deallocate_block_impl), raw(ptr) {}
+
+    static void destroy_value_impl(ArcControlBlock *base) noexcept {
+        auto *self = static_cast<ArcBoxBlock *>(base);
+        T *owned = loia::exchange(self->raw, nullptr);
+        if (owned != nullptr) {
+            // Reconstruct Box<T> so destruction and aligned deallocation follow Box's exact contract.
+            [[maybe_unused]] Box<T> drop = Box<T>::from_raw(owned);
+        }
+    }
+
+    static void deallocate_block_impl(ArcControlBlock *base) noexcept {
+        auto *self = static_cast<ArcBoxBlock *>(base);
+        loia::free_bytes(self, sizeof(ArcBoxBlock), alignof(ArcBoxBlock));
+    }
+};
+
 struct ArcAccess {
     template <class T>
     [[nodiscard]] static constexpr Arc<T> adopt_retained(T *ptr, ArcControlBlock *ctrl) noexcept {
         return Arc<T>(ptr, ctrl);
+    }
+
+    template <class T>
+    [[nodiscard]] static constexpr Weak<T> adopt_weak_retained(T *ptr, ArcControlBlock *ctrl) noexcept {
+        return Weak<T>(ptr, ctrl);
+    }
+
+    template <class T>
+    [[nodiscard]] static constexpr T *raw_ptr(const Arc<T> &arc) noexcept {
+        return arc.ptr_;
+    }
+
+    template <class T>
+    [[nodiscard]] static constexpr ArcControlBlock *raw_ctrl(const Arc<T> &arc) noexcept {
+        return arc.ctrl_;
+    }
+
+    template <class T>
+    [[nodiscard]] static constexpr Pair<T *, ArcControlBlock *> release_raw(Arc<T> &&arc) noexcept {
+        T *raw = loia::exchange(arc.ptr_, nullptr);
+        ArcControlBlock *ctrl = loia::exchange(arc.ctrl_, nullptr);
+        return {raw, ctrl};
     }
 };
 
@@ -120,6 +170,8 @@ inline constexpr bool is_convertible_arc_v<Arc<U>, T> = is_convertible_v<U *, T 
 // Non-null, thread-safe atomically reference-counted smart pointer.
 // Shallow-const pointer semantics (matching std::shared_ptr<T>): a const Arc<T>
 // cannot be reseated, while pointee constness is expressed via Arc<const T>.
+// Equality (operator== / operator!=) compares pointee pointer identity, unlike
+// loia::Box which compares pointee values deeply.
 // Moved-from instances are in a destroy-only/reassignable state (ctrl_ == nullptr).
 template <class T>
 struct Arc {
@@ -137,6 +189,16 @@ struct Arc {
     using element_type = T;
 
     Arc() = delete;
+
+    // Adopts an existing Box<U> into a separately-allocated control block;
+    // the boxed object is destroyed and freed via Box<U>::from_raw when strong_count hits 0.
+    template <class U = T>
+        requires(is_convertible_v<U *, T *>)
+    [[nodiscard]] static Arc<T> from_box(Box<U> box) noexcept;
+
+    template <class U = T>
+        requires(is_convertible_v<U *, T *>)
+    [[nodiscard]] static Optional<Arc<T>> try_from_box(Box<U> box) noexcept;
 
     Arc(const Arc &other) noexcept : ptr_(other.ptr_), ctrl_(other.ctrl_) {
         if (ctrl_ != nullptr) {
@@ -260,6 +322,7 @@ constexpr void swap(Arc<T> &lhs, Arc<T> &rhs) noexcept {
     lhs.swap(rhs);
 }
 
+// Compares pointee pointer identity (unlike loia::Box's deep value equality).
 template <class T, class U>
     requires requires(const T *a, const U *b) {
         { a == b } -> ConvertibleTo<bool>;
@@ -288,6 +351,7 @@ struct Weak {
 
     template <class U>
     friend struct Weak;
+    friend struct detail::ArcAccess;
 
     using element_type = T;
 
@@ -303,15 +367,11 @@ struct Weak {
 
     template <class U>
         requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
-    Weak(const Weak<U> &other) noexcept : ptr_(other.ptr_), ctrl_(other.ctrl_) {
-        if (ctrl_ != nullptr) {
-            ctrl_->retain_weak();
-        }
-    }
+    Weak(const Weak<U> &other) noexcept;
 
     template <class U>
         requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
-    constexpr Weak(Weak<U> &&other) noexcept : ptr_(loia::exchange(other.ptr_, nullptr)), ctrl_(loia::exchange(other.ctrl_, nullptr)) {}
+    Weak(Weak<U> &&other) noexcept;
 
     template <class U>
         requires(is_convertible_v<U *, T *>)
@@ -348,28 +408,11 @@ struct Weak {
 
     template <class U>
         requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
-    Weak &operator=(const Weak<U> &other) noexcept {
-        if (other.ctrl_ != nullptr) {
-            other.ctrl_->retain_weak();
-        }
-        detail::ArcControlBlock *old_ctrl = loia::exchange(ctrl_, other.ctrl_);
-        ptr_ = other.ptr_;
-        if (old_ctrl != nullptr) {
-            old_ctrl->release_weak();
-        }
-        return *this;
-    }
+    Weak &operator=(const Weak<U> &other) noexcept;
 
     template <class U>
         requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
-    Weak &operator=(Weak<U> &&other) noexcept {
-        detail::ArcControlBlock *old_ctrl = loia::exchange(ctrl_, loia::exchange(other.ctrl_, nullptr));
-        ptr_ = loia::exchange(other.ptr_, nullptr);
-        if (old_ctrl != nullptr) {
-            old_ctrl->release_weak();
-        }
-        return *this;
-    }
+    Weak &operator=(Weak<U> &&other) noexcept;
 
     template <class U>
         requires(is_convertible_v<U *, T *>)
@@ -407,6 +450,8 @@ struct Weak {
     }
 
 private:
+    constexpr Weak(T *ptr, detail::ArcControlBlock *ctrl) noexcept : ptr_(ptr), ctrl_(ctrl) {}
+
     T *ptr_ = nullptr;
     detail::ArcControlBlock *ctrl_ = nullptr;
 };
@@ -432,6 +477,30 @@ template <class T, class... Args>
     if (mem == nullptr) loia::oom_abort();
     auto guard = loia::make_defer([mem]() noexcept { loia::free_bytes(mem, sizeof(Block), alignof(Block)); });
     auto *block = loia::construct_at(static_cast<Block *>(mem), loia::forward<Args>(args)...);
+    guard.dismiss();
+    return detail::ArcAccess::adopt_retained<T>(loia::addressof(block->storage.value), block);
+}
+
+// Single-allocation cyclic construction (matching Rust Arc::new_cyclic): invokes
+// fn(Weak<T>) while strong_count == 0 so upgrade() safely yields nullopt until T
+// finishes constructing in-place, then publishes strong_count = 1 (Release).
+template <class T, class Fn>
+    requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_invocable_v<Fn, Weak<T>> &&
+             requires(Fn &&f, Weak<T> w) { remove_cv_t<T>(loia::invoke(loia::forward<Fn>(f), loia::move(w))); })
+[[nodiscard]] Arc<T>
+make_arc_cyclic(Fn &&fn) noexcept(noexcept(remove_cv_t<T>(loia::invoke(loia::forward<Fn>(fn), loia::declval<Weak<T>>())))) {
+    using Block = detail::ArcBlock<T>;
+    using Stored = typename Block::Stored;
+    void *mem = loia::alloc_bytes(sizeof(Block), alignof(Block));
+    if (mem == nullptr) loia::oom_abort();
+    auto *block = loia::construct_at(static_cast<Block *>(mem), typename Block::CyclicUninitTag{});
+    // Owns the implicit weak ref; if fn throws, releases it without destroying unconstructed T.
+    auto guard = loia::make_defer([block]() noexcept { block->release_weak(); });
+    Weak<T> weak = detail::ArcAccess::adopt_weak_retained<T>(loia::addressof(block->storage.value), block);
+    ::new (static_cast<void *>(loia::addressof(block->storage.value)), detail::PlacementTag{})
+        Stored(loia::invoke(loia::forward<Fn>(fn), loia::move(weak)));
+    weak.reset();
+    block->strong_count.store(1, MemoryOrder::Release);
     guard.dismiss();
     return detail::ArcAccess::adopt_retained<T>(loia::addressof(block->storage.value), block);
 }
@@ -745,6 +814,168 @@ template <class T>
     return detail::ArcAccess::adopt_retained<T>(ptr_, ctrl_);
 }
 
+// Converting Weak<U> -> Weak<T> must lock the pointee whenever U and T differ beyond
+// cv-qualifiers so virtual-base pointer adjustment never dereferences a destroyed object.
+template <class T>
+template <class U>
+    requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+inline Weak<T>::Weak(const Weak<U> &other) noexcept {
+    if constexpr (SameAs<remove_cv_t<U>, remove_cv_t<T>>) {
+        ptr_ = other.ptr_;
+        ctrl_ = other.ctrl_;
+        if (ctrl_ != nullptr) {
+            ctrl_->retain_weak();
+        }
+    } else {
+        if (auto upgraded = other.upgrade()) {
+            ptr_ = static_cast<T *>(upgraded->get());
+            ctrl_ = other.ctrl_;
+            ctrl_->retain_weak();
+        }
+    }
+}
+
+template <class T>
+template <class U>
+    requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+inline Weak<T>::Weak(Weak<U> &&other) noexcept {
+    if constexpr (SameAs<remove_cv_t<U>, remove_cv_t<T>>) {
+        ptr_ = loia::exchange(other.ptr_, nullptr);
+        ctrl_ = loia::exchange(other.ctrl_, nullptr);
+    } else {
+        if (auto upgraded = other.upgrade()) {
+            ptr_ = static_cast<T *>(upgraded->get());
+            ctrl_ = loia::exchange(other.ctrl_, nullptr);
+            other.ptr_ = nullptr;
+        } else {
+            other.reset();
+        }
+    }
+}
+
+template <class T>
+template <class U>
+    requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+inline Weak<T> &Weak<T>::operator=(const Weak<U> &other) noexcept {
+    if constexpr (SameAs<remove_cv_t<U>, remove_cv_t<T>>) {
+        if (other.ctrl_ != nullptr) {
+            other.ctrl_->retain_weak();
+        }
+        detail::ArcControlBlock *old_ctrl = loia::exchange(ctrl_, other.ctrl_);
+        ptr_ = other.ptr_;
+        if (old_ctrl != nullptr) {
+            old_ctrl->release_weak();
+        }
+    } else {
+        Weak<T> tmp(other);
+        swap(tmp);
+    }
+    return *this;
+}
+
+template <class T>
+template <class U>
+    requires(!SameAs<U, T> && is_convertible_v<U *, T *>)
+inline Weak<T> &Weak<T>::operator=(Weak<U> &&other) noexcept {
+    if constexpr (SameAs<remove_cv_t<U>, remove_cv_t<T>>) {
+        detail::ArcControlBlock *old_ctrl = loia::exchange(ctrl_, loia::exchange(other.ctrl_, nullptr));
+        ptr_ = loia::exchange(other.ptr_, nullptr);
+        if (old_ctrl != nullptr) {
+            old_ctrl->release_weak();
+        }
+    } else {
+        Weak<T> tmp(loia::move(other));
+        swap(tmp);
+    }
+    return *this;
+}
+
+template <class T>
+template <class U>
+    requires(is_convertible_v<U *, T *>)
+[[nodiscard]] inline Arc<T> Arc<T>::from_box(Box<U> box) noexcept {
+    using Block = detail::ArcBoxBlock<U>;
+    void *mem = loia::alloc_bytes(sizeof(Block), alignof(Block));
+    if (mem == nullptr) loia::oom_abort();
+    U *raw = loia::move(box).into_raw();
+    auto *block = loia::construct_at(static_cast<Block *>(mem), raw);
+    return detail::ArcAccess::adopt_retained<T>(static_cast<T *>(raw), block);
+}
+
+template <class T>
+template <class U>
+    requires(is_convertible_v<U *, T *>)
+[[nodiscard]] inline Optional<Arc<T>> Arc<T>::try_from_box(Box<U> box) noexcept {
+    using Block = detail::ArcBoxBlock<U>;
+    void *mem = loia::alloc_bytes(sizeof(Block), alignof(Block));
+    if (mem == nullptr) return nullopt;
+    U *raw = loia::move(box).into_raw();
+    auto *block = loia::construct_at(static_cast<Block *>(mem), raw);
+    return detail::ArcAccess::adopt_retained<T>(static_cast<T *>(raw), block);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { static_cast<U *>(p); })
+[[nodiscard]] Arc<U> static_arc_cast(const Arc<T> &arc) noexcept {
+    detail::ArcControlBlock *ctrl = detail::ArcAccess::raw_ctrl(arc);
+    if (ctrl != nullptr) {
+        ctrl->retain_strong();
+    }
+    return detail::ArcAccess::adopt_retained<U>(static_cast<U *>(detail::ArcAccess::raw_ptr(arc)), ctrl);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { static_cast<U *>(p); })
+[[nodiscard]] constexpr Arc<U> static_arc_cast(Arc<T> &&arc) noexcept {
+    auto [raw, ctrl] = detail::ArcAccess::release_raw(loia::move(arc));
+    return detail::ArcAccess::adopt_retained<U>(static_cast<U *>(raw), ctrl);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { static_cast<U *>(p); })
+[[nodiscard]] Optional<Arc<U>> static_arc_cast(const Optional<Arc<T>> &opt) noexcept {
+    if (!opt.has_value()) return nullopt;
+    return loia::static_arc_cast<U>(*opt);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { static_cast<U *>(p); })
+[[nodiscard]] constexpr Optional<Arc<U>> static_arc_cast(Optional<Arc<T>> &&opt) noexcept {
+    if (!opt.has_value()) return nullopt;
+    return loia::static_arc_cast<U>(loia::move(*opt));
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { const_cast<U *>(p); })
+[[nodiscard]] Arc<U> const_arc_cast(const Arc<T> &arc) noexcept {
+    detail::ArcControlBlock *ctrl = detail::ArcAccess::raw_ctrl(arc);
+    if (ctrl != nullptr) {
+        ctrl->retain_strong();
+    }
+    return detail::ArcAccess::adopt_retained<U>(const_cast<U *>(detail::ArcAccess::raw_ptr(arc)), ctrl);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { const_cast<U *>(p); })
+[[nodiscard]] constexpr Arc<U> const_arc_cast(Arc<T> &&arc) noexcept {
+    auto [raw, ctrl] = detail::ArcAccess::release_raw(loia::move(arc));
+    return detail::ArcAccess::adopt_retained<U>(const_cast<U *>(raw), ctrl);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { const_cast<U *>(p); })
+[[nodiscard]] Optional<Arc<U>> const_arc_cast(const Optional<Arc<T>> &opt) noexcept {
+    if (!opt.has_value()) return nullopt;
+    return loia::const_arc_cast<U>(*opt);
+}
+
+template <class U, class T>
+    requires(!is_reference_v<U> && !is_void_v<U> && !is_array_v<U> && requires(T *p) { const_cast<U *>(p); })
+[[nodiscard]] constexpr Optional<Arc<U>> const_arc_cast(Optional<Arc<T>> &&opt) noexcept {
+    if (!opt.has_value()) return nullopt;
+    return loia::const_arc_cast<U>(loia::move(*opt));
+}
+
 template <class T, class... Args>
     requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_constructible_v<remove_cv_t<T>, Args...>)
 [[nodiscard]] Optional<Arc<T>> try_make_arc(Args &&...args) noexcept(is_nothrow_constructible_v<remove_cv_t<T>, Args...>) {
@@ -753,6 +984,26 @@ template <class T, class... Args>
     if (mem == nullptr) return nullopt;
     auto guard = loia::make_defer([mem]() noexcept { loia::free_bytes(mem, sizeof(Block), alignof(Block)); });
     auto *block = loia::construct_at(static_cast<Block *>(mem), loia::forward<Args>(args)...);
+    guard.dismiss();
+    return detail::ArcAccess::adopt_retained<T>(loia::addressof(block->storage.value), block);
+}
+
+template <class T, class Fn>
+    requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_invocable_v<Fn, Weak<T>> &&
+             requires(Fn &&f, Weak<T> w) { remove_cv_t<T>(loia::invoke(loia::forward<Fn>(f), loia::move(w))); })
+[[nodiscard]] Optional<Arc<T>>
+try_make_arc_cyclic(Fn &&fn) noexcept(noexcept(remove_cv_t<T>(loia::invoke(loia::forward<Fn>(fn), loia::declval<Weak<T>>())))) {
+    using Block = detail::ArcBlock<T>;
+    using Stored = typename Block::Stored;
+    void *mem = loia::alloc_bytes(sizeof(Block), alignof(Block));
+    if (mem == nullptr) return nullopt;
+    auto *block = loia::construct_at(static_cast<Block *>(mem), typename Block::CyclicUninitTag{});
+    auto guard = loia::make_defer([block]() noexcept { block->release_weak(); });
+    Weak<T> weak = detail::ArcAccess::adopt_weak_retained<T>(loia::addressof(block->storage.value), block);
+    ::new (static_cast<void *>(loia::addressof(block->storage.value)), detail::PlacementTag{})
+        Stored(loia::invoke(loia::forward<Fn>(fn), loia::move(weak)));
+    weak.reset();
+    block->strong_count.store(1, MemoryOrder::Release);
     guard.dismiss();
     return detail::ArcAccess::adopt_retained<T>(loia::addressof(block->storage.value), block);
 }

@@ -272,6 +272,16 @@ union VariantUnion<true, Head> {
     [[nodiscard]] constexpr const Head &get() const & noexcept {
         return head_;
     }
+
+    template <usize I, class... Args>
+        requires(I == 0 && is_constructible_v<Head, Args...>)
+    constexpr Head &construct(Args &&...args) noexcept(is_nothrow_constructible_v<Head, Args...>) {
+        return *loia::construct_at(loia::addressof(head_), loia::forward<Args>(args)...);
+    }
+
+    template <usize I>
+        requires(I == 0)
+    constexpr void destroy() noexcept {}
 };
 
 template <class Head>
@@ -302,6 +312,18 @@ union VariantUnion<false, Head> {
         requires(I == 0)
     [[nodiscard]] constexpr const Head &get() const & noexcept {
         return head_;
+    }
+
+    template <usize I, class... Args>
+        requires(I == 0 && is_constructible_v<Head, Args...>)
+    constexpr Head &construct(Args &&...args) noexcept(is_nothrow_constructible_v<Head, Args...>) {
+        return *loia::construct_at(loia::addressof(head_), loia::forward<Args>(args)...);
+    }
+
+    template <usize I>
+        requires(I == 0)
+    constexpr void destroy() noexcept {
+        loia::destroy_at(loia::addressof(head_));
     }
 };
 
@@ -346,6 +368,20 @@ union VariantUnion<true, Head, Tail...> {
             return tail_.template get<I - 1>();
         }
     }
+
+    template <usize I, class... Args>
+        requires(I <= sizeof...(Tail) && is_constructible_v<__type_pack_element<I, Head, Tail...>, Args...>)
+    constexpr auto &construct(Args &&...args) noexcept(is_nothrow_constructible_v<__type_pack_element<I, Head, Tail...>, Args...>) {
+        if constexpr (I == 0) {
+            return *loia::construct_at(loia::addressof(head_), loia::forward<Args>(args)...);
+        } else {
+            return loia::construct_at(loia::addressof(tail_), in_place_index<I - 1>, loia::forward<Args>(args)...)->template get<I - 1>();
+        }
+    }
+
+    template <usize I>
+        requires(I <= sizeof...(Tail))
+    constexpr void destroy() noexcept {}
 };
 
 template <class Head, class... Tail>
@@ -390,6 +426,27 @@ union VariantUnion<false, Head, Tail...> {
             return tail_.template get<I - 1>();
         }
     }
+
+    template <usize I, class... Args>
+        requires(I <= sizeof...(Tail) && is_constructible_v<__type_pack_element<I, Head, Tail...>, Args...>)
+    constexpr auto &construct(Args &&...args) noexcept(is_nothrow_constructible_v<__type_pack_element<I, Head, Tail...>, Args...>) {
+        if constexpr (I == 0) {
+            return *loia::construct_at(loia::addressof(head_), loia::forward<Args>(args)...);
+        } else {
+            return loia::construct_at(loia::addressof(tail_), in_place_index<I - 1>, loia::forward<Args>(args)...)->template get<I - 1>();
+        }
+    }
+
+    template <usize I>
+        requires(I <= sizeof...(Tail))
+    constexpr void destroy() noexcept {
+        if constexpr (I == 0) {
+            loia::destroy_at(loia::addressof(head_));
+        } else {
+            tail_.template destroy<I - 1>();
+            loia::destroy_at(loia::addressof(tail_));
+        }
+    }
 };
 
 struct VariantAccess {
@@ -401,6 +458,16 @@ struct VariantAccess {
     template <usize I, class... Ts>
     [[nodiscard]] static constexpr const auto &get_unchecked(const Variant<Ts...> &v) noexcept {
         return v.storage_.template get<I>();
+    }
+
+    template <usize I, class... Ts>
+    [[nodiscard]] static constexpr auto &&get_unchecked(Variant<Ts...> &&v) noexcept {
+        return loia::move(v.storage_.template get<I>());
+    }
+
+    template <usize I, class... Ts>
+    [[nodiscard]] static constexpr const auto &&get_unchecked(const Variant<Ts...> &&v) noexcept {
+        return loia::move(v.storage_.template get<I>());
     }
 };
 
@@ -515,13 +582,13 @@ public:
         } else {
             detail::visit_index<void, kSize>(other.index_, [&]<usize I>() {
                 using Ti = __type_pack_element<I, Ts...>;
-                if constexpr (is_nothrow_copy_constructible_v<Ti> || !is_nothrow_move_constructible_v<Ti>) {
-                    destroy();
-                    construct_into_empty<I>(other.storage_.template get<I>());
-                } else {
-                    Ti tmp(other.storage_.template get<I>());
-                    destroy();
+                Ti tmp(other.storage_.template get<I>());
+                destroy();
+                if constexpr (is_move_constructible_v<Ti> &&
+                              (is_nothrow_move_constructible_v<Ti> || !is_nothrow_copy_constructible_v<Ti>) ) {
                     construct_into_empty<I>(loia::move(tmp));
+                } else {
+                    construct_into_empty<I>(tmp);
                 }
             });
         }
@@ -549,9 +616,12 @@ public:
             detail::visit_index<void, kSize>(index_,
                                              [&]<usize I>() { storage_.template get<I>() = loia::move(other.storage_.template get<I>()); });
         } else {
-            destroy();
-            detail::visit_index<void, kSize>(other.index_,
-                                             [&]<usize I>() { construct_into_empty<I>(loia::move(other.storage_.template get<I>())); });
+            detail::visit_index<void, kSize>(other.index_, [&]<usize I>() {
+                using Ti = __type_pack_element<I, Ts...>;
+                Ti tmp(loia::move(other.storage_.template get<I>()));
+                destroy();
+                construct_into_empty<I>(loia::move(tmp));
+            });
         }
         return *this;
     }
@@ -566,51 +636,50 @@ public:
                  is_assignable_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...> &, T>)
     constexpr Variant &
     operator=(T &&val) noexcept(is_nothrow_constructible_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...>, T> &&
-                                is_nothrow_assignable_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...> &, T>) {
+                                is_nothrow_assignable_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...> &, T> &&
+                                (!is_move_constructible_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...>> ||
+                                 is_nothrow_move_constructible_v<__type_pack_element<detail::variant_best_alt_v<T, Ts...>, Ts...>>) ) {
         constexpr usize kJ = detail::variant_best_alt_v<T, Ts...>;
         using Tj = __type_pack_element<kJ, Ts...>;
         if (index_ == static_cast<IndexType>(kJ)) {
             storage_.template get<kJ>() = loia::forward<T>(val);
-        } else if constexpr (is_nothrow_constructible_v<Tj, T> || !is_nothrow_move_constructible_v<Tj>) {
-            destroy();
-            construct_into_empty<kJ>(loia::forward<T>(val));
-        } else {
+        } else if constexpr (is_move_constructible_v<Tj>) {
             Tj tmp(loia::forward<T>(val));
             destroy();
             construct_into_empty<kJ>(loia::move(tmp));
+        } else {
+            destroy();
+            construct_into_empty<kJ>(loia::forward<T>(val));
         }
         return *this;
     }
 
     template <usize I, class... Args>
         requires(I < kSize && is_constructible_v<__type_pack_element<I, Ts...>, Args...>)
-    constexpr __type_pack_element<I, Ts...> &
-    emplace(Args &&...args) noexcept(is_nothrow_constructible_v<__type_pack_element<I, Ts...>, Args...>) {
-        destroy();
-        return construct_into_empty<I>(loia::forward<Args>(args)...);
+    constexpr __type_pack_element<I, Ts...> &emplace(Args &&...args) noexcept(
+        is_nothrow_constructible_v<__type_pack_element<I, Ts...>, Args...> &&
+        (!is_move_constructible_v<__type_pack_element<I, Ts...>> || is_nothrow_move_constructible_v<__type_pack_element<I, Ts...>>) ) {
+        using Ti = __type_pack_element<I, Ts...>;
+        if constexpr (is_move_constructible_v<Ti>) {
+            Ti tmp(loia::forward<Args>(args)...);
+            destroy();
+            return construct_into_empty<I>(loia::move(tmp));
+        } else {
+            destroy();
+            return construct_into_empty<I>(loia::forward<Args>(args)...);
+        }
     }
 
     template <class T, class... Args>
         requires(detail::variant_type_count_v<T, Ts...> == 1 && is_constructible_v<T, Args...>)
-    constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+    constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...> &&
+                                                  (!is_move_constructible_v<T> || is_nothrow_move_constructible_v<T>) ) {
         return emplace<detail::variant_find_type_index<T, Ts...>()>(loia::forward<Args>(args)...);
     }
 
-    [[nodiscard]] constexpr bool valueless_by_exception() const noexcept {
-#if defined(__cpp_exceptions)
-        return index_ == kValueless;
-#else
-        return false;
-#endif
-    }
+    [[nodiscard]] constexpr bool valueless_by_exception() const noexcept { return index_ == kValueless; }
 
-    [[nodiscard]] constexpr usize index() const noexcept {
-#if defined(__cpp_exceptions)
-        return index_ == kValueless ? kVariantNpos : static_cast<usize>(index_);
-#else
-        return static_cast<usize>(index_);
-#endif
-    }
+    [[nodiscard]] constexpr usize index() const noexcept { return index_ == kValueless ? kVariantNpos : static_cast<usize>(index_); }
 
     template <class T>
         requires(detail::variant_type_count_v<T, Ts...> == 1)
@@ -702,17 +771,16 @@ private:
     constexpr void destroy() noexcept {
         if (!valueless_by_exception()) {
             if constexpr (!kTrivialDtor) {
-                detail::visit_index<void, kSize>(index_, [&]<usize I>() { loia::destroy_at(loia::addressof(storage_.template get<I>())); });
+                detail::visit_index<void, kSize>(index_, [&]<usize I>() { storage_.template destroy<I>(); });
             }
-#if defined(__cpp_exceptions)
             index_ = kValueless;
-#endif
         }
     }
 
     template <usize I, class... Args>
     constexpr __type_pack_element<I, Ts...> &
     construct_into_empty(Args &&...args) noexcept(is_nothrow_constructible_v<__type_pack_element<I, Ts...>, Args...>) {
+        index_ = kValueless;
         if consteval {
             if constexpr (kTrivialMoveAssign) {
                 storage_ = Storage(in_place_index<I>, loia::forward<Args>(args)...);
@@ -720,9 +788,9 @@ private:
                 return storage_.template get<I>();
             }
         }
-        __type_pack_element<I, Ts...> *ptr = loia::construct_at(loia::addressof(storage_.template get<I>()), loia::forward<Args>(args)...);
+        __type_pack_element<I, Ts...> &ref = storage_.template construct<I>(loia::forward<Args>(args)...);
         index_ = static_cast<IndexType>(I);
-        return *ptr;
+        return ref;
     }
 
     Storage storage_;
@@ -738,29 +806,29 @@ template <class T, class... Ts>
 template <usize I, class... Ts>
     requires(I < sizeof...(Ts))
 [[nodiscard]] constexpr variant_alternative_t<I, Variant<Ts...>> &get(Variant<Ts...> &v) noexcept {
-    detail::debug_assert(v.index() == I);
+    if (v.index() != I) __builtin_trap();
     return detail::VariantAccess::template get_unchecked<I>(v);
 }
 
 template <usize I, class... Ts>
     requires(I < sizeof...(Ts))
 [[nodiscard]] constexpr const variant_alternative_t<I, Variant<Ts...>> &get(const Variant<Ts...> &v) noexcept {
-    detail::debug_assert(v.index() == I);
+    if (v.index() != I) __builtin_trap();
     return detail::VariantAccess::template get_unchecked<I>(v);
 }
 
 template <usize I, class... Ts>
     requires(I < sizeof...(Ts))
 [[nodiscard]] constexpr variant_alternative_t<I, Variant<Ts...>> &&get(Variant<Ts...> &&v) noexcept {
-    detail::debug_assert(v.index() == I);
-    return loia::move(detail::VariantAccess::template get_unchecked<I>(v));
+    if (v.index() != I) __builtin_trap();
+    return detail::VariantAccess::template get_unchecked<I>(loia::move(v));
 }
 
 template <usize I, class... Ts>
     requires(I < sizeof...(Ts))
 [[nodiscard]] constexpr const variant_alternative_t<I, Variant<Ts...>> &&get(const Variant<Ts...> &&v) noexcept {
-    detail::debug_assert(v.index() == I);
-    return loia::move(detail::VariantAccess::template get_unchecked<I>(v));
+    if (v.index() != I) __builtin_trap();
+    return detail::VariantAccess::template get_unchecked<I>(loia::move(v));
 }
 
 template <class T, class... Ts>
@@ -815,33 +883,68 @@ template <class T, class... Ts>
 
 namespace detail {
 
-template <class R, class Visitor, class V1, class... Rest>
+template <usize I, class Var>
+using visit_alt_ref_t = decltype(VariantAccess::template get_unchecked<I>(loia::declval<Var>()));
+
+template <bool RequireExact, class R, class BranchRet>
+inline constexpr bool visit_branch_return_ok_v =
+    RequireExact ?
+        is_same_v<R, BranchRet> :
+        (is_void_v<R> || (is_convertible_v<BranchRet, R> && (!is_reference_v<R> || !reference_converts_from_temporary_v<R, BranchRet>) ));
+
+template <class...>
+struct VisitTypeList {};
+
+template <bool RequireExact, class R, class Visitor, class BoundList, class... RestVars>
+struct VisitCheck;
+
+template <bool RequireExact, class R, class Visitor, class... BoundArgs>
+struct VisitCheck<RequireExact, R, Visitor, VisitTypeList<BoundArgs...>> {
+    static constexpr bool value = [] {
+        if constexpr (!is_invocable_v<Visitor, BoundArgs...>) {
+            return false;
+        } else {
+            return visit_branch_return_ok_v<RequireExact, R, invoke_result_t<Visitor, BoundArgs...>>;
+        }
+    }();
+};
+
+template <bool RequireExact, class R, class Visitor, class... BoundArgs, class V1, class... RestVars>
+struct VisitCheck<RequireExact, R, Visitor, VisitTypeList<BoundArgs...>, V1, RestVars...> {
+    template <usize... Is>
+    static constexpr bool check_all(IndexSeq<Is...>) noexcept {
+        return (VisitCheck<RequireExact, R, Visitor, VisitTypeList<BoundArgs..., visit_alt_ref_t<Is, V1>>, RestVars...>::value && ...);
+    }
+
+    static constexpr bool value = check_all(MakeIndexSeq<variant_size_v<remove_cvref_t<V1>>>{});
+};
+
+template <bool RequireExact, class R, class Visitor, class V1, class... Rest>
 constexpr R visit_multi(Visitor &&vis, V1 &&v1, Rest &&...rest) {
-#if defined(__cpp_exceptions)
-    detail::debug_assert(!v1.valueless_by_exception());
     if (v1.valueless_by_exception()) __builtin_trap();
-#endif
     constexpr usize kN = variant_size_v<remove_cvref_t<V1>>;
     return visit_index<R, kN>(v1.index(), [&]<usize I>() -> R {
         if constexpr (sizeof...(Rest) == 0) {
+            using BranchRet = invoke_result_t<Visitor, decltype(VariantAccess::template get_unchecked<I>(loia::forward<V1>(v1)))>;
+            if constexpr (RequireExact) {
+                static_assert(SameAs<R, BranchRet>,
+                              "loia::visit visitor must return the exact same type and value category for all alternatives");
+            } else if constexpr (is_reference_v<R>) {
+                static_assert(!reference_converts_from_temporary_v<R, BranchRet>,
+                              "loia::visit<R> cannot bind a reference return type to a temporary");
+            }
             if constexpr (is_void_v<R>) {
-                loia::invoke(loia::forward<Visitor>(vis), loia::get<I>(loia::forward<V1>(v1)));
+                loia::invoke(loia::forward<Visitor>(vis), VariantAccess::template get_unchecked<I>(loia::forward<V1>(v1)));
                 return;
             } else {
-                return loia::invoke(loia::forward<Visitor>(vis), loia::get<I>(loia::forward<V1>(v1)));
+                return loia::invoke(loia::forward<Visitor>(vis), VariantAccess::template get_unchecked<I>(loia::forward<V1>(v1)));
             }
         } else {
-            decltype(auto) elem = loia::get<I>(loia::forward<V1>(v1));
-            auto bound = [&]<class... TailArgs>(TailArgs &&...tail_args) -> R {
-                if constexpr (is_void_v<R>) {
-                    loia::invoke(loia::forward<Visitor>(vis), static_cast<decltype(elem)>(elem), loia::forward<TailArgs>(tail_args)...);
-                    return;
-                } else {
-                    return loia::invoke(loia::forward<Visitor>(vis), static_cast<decltype(elem)>(elem),
-                                        loia::forward<TailArgs>(tail_args)...);
-                }
+            decltype(auto) elem = VariantAccess::template get_unchecked<I>(loia::forward<V1>(v1));
+            auto bound = [&]<class... TailArgs>(TailArgs &&...tail_args) -> decltype(auto) {
+                return loia::invoke(loia::forward<Visitor>(vis), static_cast<decltype(elem)>(elem), loia::forward<TailArgs>(tail_args)...);
             };
-            return visit_multi<R>(bound, loia::forward<Rest>(rest)...);
+            return visit_multi<RequireExact, R>(bound, loia::forward<Rest>(rest)...);
         }
     });
 }
@@ -849,19 +952,28 @@ constexpr R visit_multi(Visitor &&vis, V1 &&v1, Rest &&...rest) {
 } // namespace detail
 
 template <class Visitor>
+    requires(is_invocable_v<Visitor>)
 constexpr decltype(auto) visit(Visitor &&vis) {
     return loia::invoke(loia::forward<Visitor>(vis));
 }
 
 template <class Visitor, class... Vars>
-    requires(sizeof...(Vars) >= 1 && (detail::is_variant_v<remove_cvref_t<Vars>> && ...))
+    requires(sizeof...(Vars) >= 1 && (detail::is_variant_v<remove_cvref_t<Vars>> && ...) &&
+             is_invocable_v<Visitor, detail::visit_alt_ref_t<0, Vars>...> &&
+             detail::VisitCheck<true, invoke_result_t<Visitor, detail::visit_alt_ref_t<0, Vars>...>, Visitor, detail::VisitTypeList<>,
+                                Vars...>::value)
 constexpr decltype(auto) visit(Visitor &&vis, Vars &&...vars) {
-    using R = invoke_result_t<Visitor, decltype(loia::get<0>(loia::declval<Vars>()))...>;
-    return detail::visit_multi<R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
+    using R = invoke_result_t<Visitor, detail::visit_alt_ref_t<0, Vars>...>;
+    return detail::visit_multi<true, R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
 }
 
 template <class R, class Visitor>
+    requires(is_invocable_v<Visitor> && detail::visit_branch_return_ok_v<false, R, invoke_result_t<Visitor>>)
 constexpr R visit(Visitor &&vis) {
+    if constexpr (is_reference_v<R>) {
+        static_assert(!reference_converts_from_temporary_v<R, invoke_result_t<Visitor>>,
+                      "loia::visit<R> cannot bind a reference return type to a temporary");
+    }
     if constexpr (is_void_v<R>) {
         loia::invoke(loia::forward<Visitor>(vis));
         return;
@@ -871,9 +983,10 @@ constexpr R visit(Visitor &&vis) {
 }
 
 template <class R, class Visitor, class... Vars>
-    requires(sizeof...(Vars) >= 1 && (detail::is_variant_v<remove_cvref_t<Vars>> && ...))
+    requires(sizeof...(Vars) >= 1 && (detail::is_variant_v<remove_cvref_t<Vars>> && ...) &&
+             detail::VisitCheck<false, R, Visitor, detail::VisitTypeList<>, Vars...>::value)
 constexpr R visit(Visitor &&vis, Vars &&...vars) {
-    return detail::visit_multi<R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
+    return detail::visit_multi<false, R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
 }
 
 template <class... Ts>
@@ -889,8 +1002,10 @@ template <class... Ts>
 [[nodiscard]] constexpr bool operator==(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) {
     if (lhs.index() != rhs.index()) return false;
     if (lhs.valueless_by_exception()) return true;
-    return detail::visit_index<bool, sizeof...(Ts)>(
-        lhs.index(), [&]<usize I>() -> bool { return static_cast<bool>(loia::get<I>(lhs) == loia::get<I>(rhs)); });
+    return detail::visit_index<bool, sizeof...(Ts)>(lhs.index(), [&]<usize I>() -> bool {
+        return static_cast<bool>(detail::VariantAccess::template get_unchecked<I>(lhs) ==
+                                 detail::VariantAccess::template get_unchecked<I>(rhs));
+    });
 }
 
 template <class... Ts>
@@ -910,8 +1025,10 @@ template <class... Ts>
     if (lhs.valueless_by_exception()) return true;
     if (lhs.index() < rhs.index()) return true;
     if (lhs.index() > rhs.index()) return false;
-    return detail::visit_index<bool, sizeof...(Ts)>(
-        lhs.index(), [&]<usize I>() -> bool { return static_cast<bool>(loia::get<I>(lhs) < loia::get<I>(rhs)); });
+    return detail::visit_index<bool, sizeof...(Ts)>(lhs.index(), [&]<usize I>() -> bool {
+        return static_cast<bool>(detail::VariantAccess::template get_unchecked<I>(lhs) <
+                                 detail::VariantAccess::template get_unchecked<I>(rhs));
+    });
 }
 
 template <class... Ts>

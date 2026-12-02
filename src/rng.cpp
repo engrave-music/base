@@ -10,6 +10,7 @@
 #include <windows.h>
 #else
 #include <errno.h>
+
 #include <fcntl.h>
 #include <unistd.h>
 #if (defined(__linux__) || defined(__FreeBSD__)) && __has_include(<sys/random.h>)
@@ -29,42 +30,50 @@ namespace {
 using BCryptGenRandomFn = LONG(WINAPI *)(PVOID, PUCHAR, ULONG, ULONG);
 using RtlGenRandomFn = BOOLEAN(WINAPI *)(PVOID, ULONG);
 
-template <class FnPtr>
-FnPtr load_win_proc(const wchar_t *dll_name, const char *proc_name) noexcept {
-    HMODULE mod = GetModuleHandleW(dll_name);
+struct LoadedWinProc {
+    HMODULE mod = nullptr;
+    FARPROC proc = nullptr;
+};
+
+LoadedWinProc load_win_proc(const wchar_t *dll_name, const char *proc_name) noexcept {
+    // Acquire an explicit module reference so the DLL stays pinned for process lifetime.
+    HMODULE mod = LoadLibraryExW(dll_name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (mod == nullptr) {
-        mod = LoadLibraryExW(dll_name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
-    if (mod == nullptr) {
-        return nullptr;
+        return {};
     }
     FARPROC proc = GetProcAddress(mod, proc_name);
     if (proc == nullptr) {
-        return nullptr;
+        FreeLibrary(mod);
+        return {};
     }
-    FnPtr fn = nullptr;
-    static_assert(sizeof(fn) == sizeof(proc));
-    __builtin_memcpy(&fn, &proc, sizeof(fn));
-    return fn;
+    return {mod, proc};
 }
 
 template <class FnPtr>
 FnPtr cached_win_proc(uptr &cache, const wchar_t *dll_name, const char *proc_name) noexcept {
     uptr raw = __atomic_load_n(&cache, __ATOMIC_ACQUIRE);
     if (raw == 0) {
-        const FnPtr fn = load_win_proc<FnPtr>(dll_name, proc_name);
-        if (fn != nullptr) {
-            static_assert(sizeof(raw) == sizeof(fn));
-            __builtin_memcpy(&raw, &fn, sizeof(raw));
-        } else {
-            raw = 1;
+        const LoadedWinProc loaded = load_win_proc(dll_name, proc_name);
+        uptr desired = 1;
+        if (loaded.proc != nullptr) {
+            static_assert(sizeof(desired) == sizeof(loaded.proc));
+            __builtin_memcpy(&desired, &loaded.proc, sizeof(desired));
         }
-        __atomic_store_n(&cache, raw, __ATOMIC_RELEASE);
+        uptr expected = 0;
+        if (__atomic_compare_exchange_n(&cache, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            raw = desired;
+        } else {
+            if (loaded.mod != nullptr) {
+                FreeLibrary(loaded.mod);
+            }
+            raw = expected;
+        }
     }
     if (raw == 1) {
         return nullptr;
     }
     FnPtr fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw));
     __builtin_memcpy(&fn, &raw, sizeof(fn));
     return fn;
 }

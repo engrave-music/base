@@ -7,6 +7,8 @@
 
 namespace loia {
 
+// Contiguous power-of-two circular buffer deque.
+// Unlike std::deque, growth relocates elements and push_front/pop_front invalidate iterators.
 template <class T>
 class Ring {
 public:
@@ -158,28 +160,14 @@ public:
         requires(is_copy_constructible_v<T>)
     {
         if (this == loia::addressof(other)) return *this;
-        if (other.size_ == 0) {
-            clear();
-            return *this;
-        }
-        const uptr addr = reinterpret_cast<uptr>(loia::addressof(other));
-        const bool aliases = data_ != nullptr && addr >= reinterpret_cast<uptr>(data_) && addr < reinterpret_cast<uptr>(data_ + cap_);
-        if (!aliases && cap_ >= other.size_) {
-            clear();
-            copy_from_ring(other, data_);
-            head_ = 0;
-            size_ = other.size_;
-            return *this;
-        }
+        // Copy before releasing *this so indirect self-containment (e.g. roots = roots.front()->children) cannot UAF.
         Ring tmp(other);
         swap(tmp);
         return *this;
     }
 
     Ring(Ring &&other) noexcept
-        : data_(loia::exchange(other.data_, nullptr)),
-          head_(loia::exchange(other.head_, 0)),
-          size_(loia::exchange(other.size_, 0)),
+        : data_(loia::exchange(other.data_, nullptr)), head_(loia::exchange(other.head_, 0)), size_(loia::exchange(other.size_, 0)),
           cap_(loia::exchange(other.cap_, 0)) {}
 
     Ring &operator=(Ring &&other) noexcept {

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <loia/algo.h>
+#include <loia/arc.h>
 #include <loia/box.h>
 #include <loia/limits.h>
 #include <loia/math.h>
@@ -98,6 +99,17 @@ struct RingConstElem {
     explicit RingConstElem(int v) noexcept : x(v) {}
 };
 
+struct RingArcNode {
+    static inline int live_count = 0;
+
+    int value = 0;
+    loia::Ring<loia::Arc<RingArcNode>> children{};
+
+    explicit RingArcNode(int v) noexcept : value(v) { ++live_count; }
+
+    ~RingArcNode() noexcept { --live_count; }
+};
+
 struct alignas(64) RingAligned64 {
     loia::u64 v[8]{};
 
@@ -125,12 +137,14 @@ consteval loia::u64 test_consteval_sm64() {
     loia::SplitMix64 sm(0);
     return sm.next_u64();
 }
+
 static_assert(test_consteval_sm64() == 0xe220a8397b1dcdafULL);
 
 consteval loia::u64 test_consteval_xoshiro() {
     loia::Xoshiro256 rng(0);
     return rng.next_u64();
 }
+
 static_assert(test_consteval_xoshiro() == 0x99ec5f36cb75f2b4ULL);
 
 consteval loia::u64 test_consteval_xoshiro_jump() {
@@ -138,11 +152,49 @@ consteval loia::u64 test_consteval_xoshiro_jump() {
     rng.jump();
     return rng.next_u64();
 }
+
 static_assert(test_consteval_xoshiro_jump() == 0x376215edc846d62cULL);
 
 // Static checks for Limits.
 static_assert(loia::Limits<bool>::is_specialized && !loia::Limits<bool>::is_signed && loia::Limits<bool>::is_integer);
 static_assert(loia::Limits<bool>::min() == false && loia::Limits<bool>::max() == true);
+
+static_assert(loia::Limits<char8_t>::is_specialized && !loia::Limits<char8_t>::is_signed && loia::Limits<char8_t>::is_integer &&
+              loia::Limits<char8_t>::min() == 0 && loia::Limits<char8_t>::max() == static_cast<char8_t>(0xFF));
+static_assert(loia::Limits<char16_t>::is_specialized && !loia::Limits<char16_t>::is_signed && loia::Limits<char16_t>::is_integer &&
+              loia::Limits<char16_t>::min() == 0 && loia::Limits<char16_t>::max() == static_cast<char16_t>(0xFFFF));
+static_assert(loia::Limits<char32_t>::is_specialized && !loia::Limits<char32_t>::is_signed && loia::Limits<char32_t>::is_integer &&
+              loia::Limits<char32_t>::min() == 0 && loia::Limits<char32_t>::max() == static_cast<char32_t>(0xFFFFFFFFu));
+static_assert(loia::Limits<wchar_t>::is_specialized && loia::Limits<wchar_t>::is_integer &&
+              loia::Limits<wchar_t>::min() == static_cast<wchar_t>(__WCHAR_MIN__) &&
+              loia::Limits<wchar_t>::max() == static_cast<wchar_t>(__WCHAR_MAX__));
+
+struct UnspecLimitsType {};
+template <class T>
+concept HasLimitsMin = requires { loia::Limits<T>::min(); };
+template <class T>
+concept HasLimitsMax = requires { loia::Limits<T>::max(); };
+template <class T>
+concept HasLimitsLowest = requires { loia::Limits<T>::lowest(); };
+template <class T>
+concept HasMaxValue = requires { loia::max_value<T>(); };
+template <class T>
+concept HasLowestValue = requires { loia::lowest_value<T>(); };
+template <class T>
+concept HasMinValue = requires { loia::min_value<T>(); };
+template <class T>
+concept HasMinPositive = requires { loia::min_positive<T>(); };
+template <class T>
+concept CanAbs = requires(T v) { loia::abs(v); };
+template <class T>
+concept CanApproxEqTwoArg = requires(T a, T b) { loia::approx_eq(a, b); };
+
+static_assert(!loia::Limits<UnspecLimitsType>::is_specialized);
+static_assert(!HasLimitsMin<UnspecLimitsType>);
+static_assert(!HasLimitsMax<UnspecLimitsType>);
+static_assert(!HasLimitsLowest<UnspecLimitsType>);
+static_assert(!HasMaxValue<UnspecLimitsType>);
+static_assert(!HasLowestValue<UnspecLimitsType>);
 
 static_assert(loia::Limits<loia::i8>::min() == -128 && loia::Limits<loia::i8>::max() == 127 && loia::Limits<loia::i8>::digits == 7);
 static_assert(loia::Limits<loia::u8>::min() == 0 && loia::Limits<loia::u8>::max() == 255 && loia::Limits<loia::u8>::digits == 8);
@@ -160,19 +212,41 @@ static_assert(loia::Limits<const loia::i32>::max() == 0x7FFFFFFF);
 static_assert(loia::max_value<loia::u16>() == 65535 && loia::min_value<loia::i8>() == -128);
 static_assert(loia::Limits<loia::f32>::is_iec559 && loia::Limits<loia::f32>::digits == 24);
 static_assert(loia::Limits<loia::f64>::is_iec559 && loia::Limits<loia::f64>::digits == 53);
+static_assert(loia::Limits<long double>::is_specialized && loia::Limits<long double>::is_iec559 &&
+              loia::Limits<long double>::digits == __LDBL_MANT_DIG__);
 static_assert(loia::lowest_value<loia::f32>() == -loia::max_value<loia::f32>());
 static_assert(loia::lowest_value<loia::f64>() == -loia::max_value<loia::f64>());
+static_assert(loia::lowest_value<long double>() == -loia::max_value<long double>());
+static_assert(loia::min_positive<loia::f32>() > 0.0f && loia::min_positive<loia::f64>() > 0.0 && loia::min_positive<long double>() > 0.0L);
+static_assert(!HasMinValue<loia::f32>);
+static_assert(!HasMinValue<loia::f64>);
+static_assert(!HasMinValue<long double>);
+static_assert(!HasMinPositive<int>);
 
-// Static checks for Math constexpr functions.
+// Static checks for Math constexpr functions and mixed-precision promotion.
 static_assert(loia::abs(-42) == 42 && loia::abs(42) == 42);
+static_assert(loia::abs(loia::i8{-5}) == loia::i8{5} && loia::abs(loia::i16{-7}) == loia::i16{7} &&
+              loia::abs(loia::i64{-9}) == loia::i64{9});
+static_assert(!CanAbs<unsigned int>);
 static_assert(loia::abs(-3.5f) == 3.5f && loia::fabs(-2.25) == 2.25);
+static_assert(loia::SameAs<decltype(loia::fabs(-3)), loia::f64> && loia::fabs(-3) == 3.0);
 static_assert(loia::copysign(5.0, -1.0) == -5.0 && loia::copysign(-5.0f, 1.0f) == 5.0f);
-static_assert(loia::is_nan(loia::quiet_nan<loia::f64>()) && !loia::is_nan(1.0));
-static_assert(loia::is_inf(loia::infinity<loia::f64>()) && loia::is_inf(-loia::infinity<loia::f32>()));
-static_assert(loia::is_finite(1.5) && !loia::is_finite(loia::infinity<loia::f64>()));
-static_assert(loia::signbit(-0.0) && !loia::signbit(0.0));
+static_assert(loia::SameAs<decltype(loia::copysign(5, -1.0f)), loia::f64> && loia::copysign(5, -1.0f) == -5.0);
+static_assert(loia::SameAs<decltype(loia::pow(1.0f, 2)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::sqrt(4)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::atan2(1.0f, 2)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::fma(1.0f, 2, 3.0f)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::fmod(5.5f, 2)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::hypot(3.0f, 4)), loia::f64>);
+static_assert(loia::SameAs<decltype(loia::pow(2.0f, 3.0f)), loia::f32> && loia::SameAs<decltype(loia::sqrt(4.0f)), loia::f32>);
+static_assert(loia::is_nan(loia::quiet_nan<loia::f64>()) && !loia::is_nan(1.0) && !loia::is_nan(42));
+static_assert(loia::is_inf(loia::infinity<loia::f64>()) && loia::is_inf(-loia::infinity<loia::f32>()) && !loia::is_inf(42));
+static_assert(loia::is_finite(1.5) && !loia::is_finite(loia::infinity<loia::f64>()) && loia::is_finite(42));
+static_assert(loia::signbit(-0.0) && !loia::signbit(0.0) && !loia::signbit(0));
 static_assert(loia::lerp(10.0, 20.0, 0.0) == 10.0 && loia::lerp(10.0, 20.0, 1.0) == 20.0 && loia::lerp(10.0, 20.0, 0.25) == 12.5);
-static_assert(loia::approx_eq(1.0, 1.0 + 1e-13) && !loia::approx_eq(1.0, 1.0 + 1e-6));
+static_assert(loia::approx_eq(1.0, 1.0 + 1e-13, 1e-12) && !loia::approx_eq(1.0, 1.0 + 1e-6, 1e-12));
+static_assert(!CanApproxEqTwoArg<loia::f64>);
+static_assert(!CanApproxEqTwoArg<loia::f32>);
 
 TEST(RingTest, WrapAroundPushPopAndGrow) {
     loia::Ring<int> r;
@@ -365,6 +439,34 @@ TEST(RingTest, CopyMoveIteratorsSortAndShrink) {
     EXPECT_EQ(ar[5].v[3], 8u);
 }
 
+TEST(RingTest, SelfContainedCopyAssignment) {
+    RingArcNode::live_count = 0;
+    {
+        auto root = loia::make_arc<RingArcNode>(1);
+        root->children.push_back(loia::make_arc<RingArcNode>(10));
+        root->children.push_back(loia::make_arc<RingArcNode>(20));
+
+        loia::Ring<loia::Arc<RingArcNode>> roots;
+        roots.push_back(loia::move(root));
+        ASSERT_EQ(roots.size(), 1u);
+        ASSERT_GE(roots.capacity(), 2u);
+        ASSERT_EQ(roots.front().use_count(), 1u);
+
+        // roots owns the last Arc to root; assigning roots.front()->children must not UAF.
+        roots = roots.front()->children;
+        ASSERT_EQ(roots.size(), 2u);
+        EXPECT_EQ(roots[0]->value, 10);
+        EXPECT_EQ(roots[1]->value, 20);
+        EXPECT_EQ(RingArcNode::live_count, 2);
+
+        // Also verify empty child ring assignment when roots owns the last Arc.
+        roots = roots.front()->children;
+        EXPECT_TRUE(roots.empty());
+        EXPECT_EQ(RingArcNode::live_count, 0);
+    }
+    EXPECT_EQ(RingArcNode::live_count, 0);
+}
+
 TEST(RngTest, DeterministicVectorsAndUniformity) {
     loia::SplitMix64 sm(0);
     EXPECT_EQ(sm.next_u64(), 0xe220a8397b1dcdafULL);
@@ -468,68 +570,98 @@ TEST(LimitsAndMathTest, FloatLimitsAndOperations) {
     EXPECT_EQ(1.0f + loia::epsilon<loia::f32>() * 0.25f, 1.0f);
     EXPECT_NE(1.0 + loia::epsilon<loia::f64>(), 1.0);
     EXPECT_EQ(1.0 + loia::epsilon<loia::f64>() * 0.25, 1.0);
-    EXPECT_GT(loia::min_value<loia::f32>(), 0.0f);
-    EXPECT_GT(loia::min_value<loia::f64>(), 0.0);
+    EXPECT_NE(1.0L + loia::epsilon<long double>(), 1.0L);
+    EXPECT_GT(loia::min_positive<loia::f32>(), 0.0f);
+    EXPECT_GT(loia::min_positive<loia::f64>(), 0.0);
+    EXPECT_GT(loia::min_positive<long double>(), 0.0L);
 
     EXPECT_TRUE(loia::is_inf(loia::infinity<loia::f64>()));
     EXPECT_TRUE(loia::is_nan(loia::quiet_nan<loia::f64>()));
+    EXPECT_GT(loia::infinity<long double>(), loia::max_value<long double>());
+    EXPECT_NE(loia::quiet_nan<long double>(), loia::quiet_nan<long double>());
     EXPECT_FALSE(loia::is_finite(loia::infinity<loia::f32>()));
     EXPECT_FALSE(loia::is_finite(loia::quiet_nan<loia::f32>()));
 
-    EXPECT_TRUE(loia::approx_eq(loia::kTau, 2.0 * loia::kPi));
-    EXPECT_TRUE(loia::approx_eq(loia::kHalfPi, 0.5 * loia::kPi));
-    EXPECT_TRUE(loia::approx_eq(loia::kInvPi * loia::kPi, 1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::kSqrt2 * loia::kSqrt2, 2.0));
-    EXPECT_TRUE(loia::approx_eq(loia::log(loia::kE), 1.0));
+    EXPECT_TRUE(loia::approx_eq(loia::kTau, 2.0 * loia::kPi, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::kHalfPi, 0.5 * loia::kPi, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::kInvPi * loia::kPi, 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::kSqrt2 * loia::kSqrt2, 2.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::log(loia::kE), 1.0, 1e-12));
     EXPECT_TRUE(loia::approx_eq(loia::kTauF, 2.0f * loia::kPiF, 1e-6f));
 
     EXPECT_EQ(loia::lround(2.6), 3L);
     EXPECT_EQ(loia::lround(-2.6f), -3L);
+    EXPECT_EQ(loia::lround(3), 3L);
     EXPECT_EQ(loia::llround(4.6), 5LL);
     EXPECT_EQ(loia::llround(-4.6f), -5LL);
+    EXPECT_EQ(loia::llround(5), 5LL);
 
-    EXPECT_TRUE(loia::approx_eq(loia::sqrt(9.0), 3.0));
-    EXPECT_TRUE(loia::approx_eq(loia::sqrt(16.0f), 4.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::cbrt(27.0), 3.0));
-    EXPECT_TRUE(loia::approx_eq(loia::cbrt(-8.0f), -2.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::fma(2.0, 3.0, 4.0), 10.0));
-    EXPECT_TRUE(loia::approx_eq(loia::fma(2.0f, 3.0f, 4.0f), 10.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::fmod(5.5, 2.0), 1.5));
-    EXPECT_TRUE(loia::approx_eq(loia::fmod(5.5f, 2.0f), 1.5f));
-    EXPECT_TRUE(loia::approx_eq(loia::hypot(3.0, 4.0), 5.0));
-    EXPECT_TRUE(loia::approx_eq(loia::hypot(5.0f, 12.0f), 13.0f));
+    EXPECT_TRUE(loia::approx_eq(loia::sqrt(9.0), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::sqrt(16.0f), 4.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::sqrt(4), 2.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::cbrt(27.0), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::cbrt(-8.0f), -2.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::cbrt(27), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::fma(2.0, 3.0, 4.0), 10.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::fma(2.0f, 3.0f, 4.0f), 10.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::fma(2.0f, 3, 4), 10.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::fmod(5.5, 2.0), 1.5, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::fmod(5.5f, 2.0f), 1.5f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::fmod(5.5f, 2), 1.5, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::hypot(3.0, 4.0), 5.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::hypot(5.0f, 12.0f), 13.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::hypot(3.0f, 4), 5.0, 1e-12));
 
-    EXPECT_TRUE(loia::approx_eq(loia::sin(0.0), 0.0));
-    EXPECT_TRUE(loia::approx_eq(loia::sin(loia::kHalfPi), 1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::cos(0.0), 1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::cos(loia::kPi), -1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::tan(loia::kPi * 0.25), 1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::asin(1.0), loia::kHalfPi));
-    EXPECT_TRUE(loia::approx_eq(loia::acos(0.0), loia::kHalfPi));
-    EXPECT_TRUE(loia::approx_eq(loia::atan(1.0), loia::kPi * 0.25));
-    EXPECT_TRUE(loia::approx_eq(loia::atan2(1.0, -1.0), 0.75 * loia::kPi));
-    EXPECT_TRUE(loia::approx_eq(loia::sin(loia::kHalfPiF), 1.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::cos(loia::kPiF), -1.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::atan2(0.0f, -1.0f), loia::kPiF));
+    EXPECT_TRUE(loia::approx_eq(loia::sin(0.0), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::sin(0), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::sin(loia::kHalfPi), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::cos(0.0), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::cos(0), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::cos(loia::kPi), -1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::tan(loia::kPi * 0.25), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::tan(0), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::asin(1.0), loia::kHalfPi, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::asin(0), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::acos(0.0), loia::kHalfPi, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::acos(1), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::atan(1.0), loia::kPi * 0.25, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::atan(0), 0.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::atan2(1.0, -1.0), 0.75 * loia::kPi, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::atan2(1.0f, 2), loia::atan2(1.0, 2.0), 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::sin(loia::kHalfPiF), 1.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::cos(loia::kPiF), -1.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::atan2(0.0f, -1.0f), loia::kPiF, 1e-6f));
 
-    EXPECT_TRUE(loia::approx_eq(loia::exp(0.0), 1.0));
-    EXPECT_TRUE(loia::approx_eq(loia::exp2(10.0), 1024.0));
-    EXPECT_TRUE(loia::approx_eq(loia::exp2(5.0f), 32.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::log2(1024.0), 10.0));
-    EXPECT_TRUE(loia::approx_eq(loia::log10(1000.0), 3.0));
-    EXPECT_TRUE(loia::approx_eq(loia::pow(2.0, 10.0), 1024.0));
-    EXPECT_TRUE(loia::approx_eq(loia::pow(3.0f, 3.0f), 27.0f));
-    EXPECT_TRUE(loia::approx_eq(loia::ldexp(1.5, 3), 12.0));
-    EXPECT_TRUE(loia::approx_eq(loia::ldexp(1.5f, 3), 12.0f));
+    EXPECT_TRUE(loia::approx_eq(loia::exp(0.0), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::exp(0), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::exp2(10.0), 1024.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::exp2(5.0f), 32.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::exp2(3), 8.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::log2(1024.0), 10.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::log2(8), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::log10(1000.0), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::log10(100), 2.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::floor(3), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::ceil(3), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::trunc(3), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::round(3), 3.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::pow(2.0, 10.0), 1024.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::pow(3.0f, 3.0f), 27.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(loia::pow(1.0f, 2), 1.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::pow(2.0f, 3), 8.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::ldexp(1.5, 3), 12.0, 1e-12));
+    EXPECT_TRUE(loia::approx_eq(loia::ldexp(1.5f, 3), 12.0f, 1e-6f));
 
     int exp_out = 0;
-    EXPECT_TRUE(loia::approx_eq(loia::frexp(12.0, &exp_out), 0.75));
+    EXPECT_TRUE(loia::approx_eq(loia::frexp(12.0, &exp_out), 0.75, 1e-12));
     EXPECT_EQ(exp_out, 4);
-    EXPECT_TRUE(loia::approx_eq(loia::frexp(6.0f, &exp_out), 0.75f));
+    EXPECT_TRUE(loia::approx_eq(loia::frexp(6.0f, &exp_out), 0.75f, 1e-6f));
     EXPECT_EQ(exp_out, 3);
 
-    EXPECT_TRUE(loia::approx_eq(loia::lerp(1.0f, 5.0f, 0.25f), 2.0f));
-    EXPECT_FALSE(loia::approx_eq(loia::quiet_nan<loia::f64>(), loia::quiet_nan<loia::f64>()));
+    EXPECT_TRUE(loia::approx_eq(loia::lerp(1.0f, 5.0f, 0.25f), 2.0f, 1e-6f));
+    EXPECT_TRUE(loia::approx_eq(1e9, 1e9 + 1.0, 2.0));
+    EXPECT_FALSE(loia::approx_eq(1e9, 1e9 + 1.0, 0.5));
+    EXPECT_FALSE(loia::approx_eq(loia::quiet_nan<loia::f64>(), loia::quiet_nan<loia::f64>(), 1e-12));
 }
 
 } // namespace

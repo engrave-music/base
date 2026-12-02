@@ -76,6 +76,7 @@ struct Xoshiro256 {
 
     [[nodiscard]] constexpr f32 next_f32() noexcept { return static_cast<f32>(next_u32() >> 8) * 0x1.0p-24f; }
 
+    // Returns a uniform u64 in the half-open interval [0, bound). Requires bound > 0.
     [[nodiscard]] constexpr u64 uniform_u64(u64 bound) noexcept {
         detail::debug_assert(bound > 0);
         if (bound <= 1) return 0;
@@ -91,6 +92,7 @@ struct Xoshiro256 {
         return hi;
     }
 
+    // Returns a uniform i64 in the closed interval [lo, hi]. Requires lo <= hi.
     [[nodiscard]] constexpr i64 uniform_i64(i64 lo, i64 hi) noexcept {
         detail::debug_assert(lo <= hi);
         const u64 span = static_cast<u64>(hi) - static_cast<u64>(lo);

@@ -184,7 +184,9 @@ struct
     = default;
 
     template <class... Us>
-    constexpr explicit TupleStorage(TupleDirectTag tag, Us &&...args) noexcept((is_nothrow_constructible_v<Ts, Us> && ...))
+        requires(sizeof...(Us) == sizeof...(Ts) && (is_constructible_v<Ts, Us &&> && ...) &&
+                 (!reference_converts_from_temporary_v<Ts, Us &&> && ...))
+    constexpr explicit TupleStorage(TupleDirectTag tag, Us &&...args) noexcept((is_nothrow_constructible_v<Ts, Us &&> && ...))
         : TupleLeaf<Is, Ts>(tag, loia::forward<Us>(args))... {}
 
     constexpr TupleStorage(const TupleStorage &) = default;
@@ -338,30 +340,56 @@ public:
 
     template <class... Us>
         requires(sizeof...(Us) == sizeof...(Ts) && !(sizeof...(Ts) == 1 && (SameAs<remove_cvref_t<Us>, Tuple> && ...)) &&
-                 (is_constructible_v<Ts, Us> && ...))
-    constexpr explicit(!(is_convertible_v<Us, Ts> && ...)) Tuple(Us &&...args) noexcept((is_nothrow_constructible_v<Ts, Us> && ...))
+                 (is_constructible_v<Ts, Us &&> && ...) && (!reference_converts_from_temporary_v<Ts, Us &&> && ...))
+    constexpr explicit(!(is_convertible_v<Us &&, Ts> && ...)) Tuple(Us &&...args) noexcept((is_nothrow_constructible_v<Ts, Us &&> && ...))
         : Storage(detail::TupleDirectTag{}, loia::forward<Us>(args)...) {}
 
     template <class... Us>
+        requires(sizeof...(Us) == sizeof...(Ts) && !(sizeof...(Ts) == 1 && (SameAs<remove_cvref_t<Us>, Tuple> && ...)) &&
+                 (is_constructible_v<Ts, Us &&> && ...) && (reference_converts_from_temporary_v<Ts, Us &&> || ...))
+    Tuple(Us &&...) = delete;
+
+    template <class... Us>
         requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, Us &> && ...) &&
+                 (!reference_converts_from_temporary_v<Ts, Us &> && ...) &&
                  (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, Tuple<Us...> &, Ts...>()))
     constexpr explicit(!(is_convertible_v<Us &, Ts> && ...))
         Tuple(Tuple<Us...> &other) noexcept((is_nothrow_constructible_v<Ts, Us &> && ...))
         : Tuple(other, MakeIndexSeq<sizeof...(Ts)>{}) {}
 
     template <class... Us>
+        requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, Us &> && ...) &&
+                 (reference_converts_from_temporary_v<Ts, Us &> || ...) &&
+                 (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, Tuple<Us...> &, Ts...>()))
+    Tuple(Tuple<Us...> &) = delete;
+
+    template <class... Us>
         requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, const Us &> && ...) &&
+                 (!reference_converts_from_temporary_v<Ts, const Us &> && ...) &&
                  (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, const Tuple<Us...> &, Ts...>()))
     constexpr explicit(!(is_convertible_v<const Us &, Ts> && ...))
         Tuple(const Tuple<Us...> &other) noexcept((is_nothrow_constructible_v<Ts, const Us &> && ...))
         : Tuple(other, MakeIndexSeq<sizeof...(Ts)>{}) {}
 
     template <class... Us>
+        requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, const Us &> && ...) &&
+                 (reference_converts_from_temporary_v<Ts, const Us &> || ...) &&
+                 (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, const Tuple<Us...> &, Ts...>()))
+    Tuple(const Tuple<Us...> &) = delete;
+
+    template <class... Us>
         requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, Us &&> && ...) &&
+                 (!reference_converts_from_temporary_v<Ts, Us &&> && ...) &&
                  (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, Tuple<Us...> &&, Ts...>()))
     constexpr explicit(!(is_convertible_v<Us &&, Ts> && ...))
         Tuple(Tuple<Us...> &&other) noexcept((is_nothrow_constructible_v<Ts, Us &&> && ...))
         : Tuple(loia::move(other), MakeIndexSeq<sizeof...(Ts)>{}) {}
+
+    template <class... Us>
+        requires(sizeof...(Us) == sizeof...(Ts) && !SameAs<Tuple<Us...>, Tuple> && (is_constructible_v<Ts, Us &&> && ...) &&
+                 (reference_converts_from_temporary_v<Ts, Us &&> || ...) &&
+                 (sizeof...(Ts) != 1 || detail::tuple_single_converting_allowed<Tuple, Tuple<Us...> &&, Ts...>()))
+    Tuple(Tuple<Us...> &&) = delete;
 
     constexpr Tuple &operator=(const Tuple &)
         requires(kTrivialCopyAssign)

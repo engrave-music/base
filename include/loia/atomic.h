@@ -109,7 +109,11 @@ struct Atomic {
 
     constexpr Atomic() noexcept
         requires(is_default_constructible_v<T>)
-        : value_{} {}
+        : value_{} {
+        if !consteval {
+            detail::clear_atomic_padding(value_.val);
+        }
+    }
 
     constexpr Atomic(T desired) noexcept : value_{desired} {
         if !consteval {

@@ -143,6 +143,71 @@ struct MakeBigVariant<loia::IndexSeq<Is...>> {
 using Variant48 = typename MakeBigVariant<loia::MakeIndexSeq<48>>::type;
 using Variant64 = typename MakeBigVariant<loia::MakeIndexSeq<64>>::type;
 
+struct CopyNode;
+
+struct CopyBox {
+    CopyNode *ptr = nullptr;
+
+    CopyBox() noexcept = default;
+
+    explicit CopyBox(CopyNode *p) noexcept : ptr(p) {}
+
+    CopyBox(const CopyBox &o);
+
+    CopyBox(CopyBox &&o) noexcept : ptr(loia::exchange(o.ptr, nullptr)) {}
+
+    CopyBox &operator=(const CopyBox &o);
+
+    CopyBox &operator=(CopyBox &&o) noexcept;
+
+    ~CopyBox() noexcept;
+};
+
+using CopyVar = loia::Variant<loia::String, CopyBox>;
+
+struct CopyNode {
+    CopyVar child;
+};
+
+CopyBox::CopyBox(const CopyBox &o) {
+    if (o.ptr != nullptr) {
+        ptr = static_cast<CopyNode *>(loia::alloc_bytes(sizeof(CopyNode), alignof(CopyNode)));
+        loia::construct_at(ptr, *o.ptr);
+    }
+}
+
+CopyBox &CopyBox::operator=(const CopyBox &o) {
+    if (this != &o) {
+        CopyBox tmp(o);
+        loia::swap(ptr, tmp.ptr);
+    }
+    return *this;
+}
+
+CopyBox &CopyBox::operator=(CopyBox &&o) noexcept {
+    if (this != &o) {
+        CopyNode *old = loia::exchange(ptr, loia::exchange(o.ptr, nullptr));
+        if (old != nullptr) {
+            loia::destroy_at(old);
+            loia::free_bytes(old, sizeof(CopyNode), alignof(CopyNode));
+        }
+    }
+    return *this;
+}
+
+CopyBox::~CopyBox() noexcept {
+    if (ptr != nullptr) {
+        loia::destroy_at(ptr);
+        loia::free_bytes(ptr, sizeof(CopyNode), alignof(CopyNode));
+    }
+}
+
+CopyBox make_copy_box(CopyVar child) {
+    auto *p = static_cast<CopyNode *>(loia::alloc_bytes(sizeof(CopyNode), alignof(CopyNode)));
+    loia::construct_at(p, CopyNode{loia::move(child)});
+    return CopyBox(p);
+}
+
 #if defined(__cpp_exceptions)
 struct ThrowOnMove {
     static inline int alive = 0;
@@ -243,6 +308,123 @@ constexpr int test_constexpr_variant() {
 
 static_assert(test_constexpr_variant() == 84);
 
+// Constexpr Variant<int, double> switching from index 0 to index 1 and back.
+constexpr bool test_constexpr_variant_index_switch() {
+    loia::Variant<int, double> v(42);
+    if (v.index() != 0 || loia::get<0>(v) != 42 || loia::get<int>(v) != 42) return false;
+    v = 3.5;
+    if (v.index() != 1 || loia::get<1>(v) != 3.5 || loia::get<double>(v) != 3.5) return false;
+    v = 7;
+    if (v.index() != 0 || loia::get<0>(v) != 7) return false;
+    v.emplace<1>(2.25);
+    if (v.index() != 1 || loia::get<1>(v) != 2.25) return false;
+    v.emplace<0>(99);
+    if (v.index() != 0 || loia::get<0>(v) != 99) return false;
+    loia::Variant<int, double> other(1.5);
+    v.swap(other);
+    if (v.index() != 1 || loia::get<1>(v) != 1.5) return false;
+    if (other.index() != 0 || loia::get<0>(other) != 99) return false;
+    return true;
+}
+
+static_assert(test_constexpr_variant_index_switch());
+
+// Visit return-type and reference-lifetime safety checks.
+template <class Visitor, class... Vars>
+concept CanVisit = requires(Visitor &&vis, Vars &&...vars) { loia::visit(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...); };
+
+template <class R, class Visitor, class... Vars>
+concept CanVisitR = requires(Visitor &&vis, Vars &&...vars) { loia::visit<R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...); };
+
+struct UniformIntVisitor {
+    int operator()(int x) const { return x; }
+
+    int operator()(double d) const { return static_cast<int>(d); }
+};
+
+struct MismatchedArithVisitor {
+    int operator()(int x) const { return x; }
+
+    double operator()(double d) const { return d; }
+};
+
+struct MismatchedRefValVisitor {
+    const int &operator()(const int &x) const { return x; }
+
+    int operator()(double d) const { return static_cast<int>(d); }
+};
+
+struct MismatchedCvRefVisitor {
+    int &operator()(int &x) const { return x; }
+
+    const int &operator()(double) const {
+        static constexpr int kZero = 0;
+        return kZero;
+    }
+};
+
+struct UniformConstRefVisitor {
+    const int &operator()(const int &x) const { return x; }
+
+    const int &operator()(const double &) const {
+        static constexpr int kZero = 0;
+        return kZero;
+    }
+};
+
+struct MismatchedVoidVisitor {
+    void operator()(int) const {}
+
+    int operator()(double) const { return 1; }
+};
+
+struct RefBindingVisitor {
+    int &operator()(int &x) const { return x; }
+
+    double &operator()(double &d) const { return d; }
+};
+
+struct MultiMismatchVisitor {
+    int operator()(int a, int b) const { return a + b; }
+
+    int operator()(int a, double) const { return a; }
+
+    int operator()(double, int b) const { return b; }
+
+    double operator()(double a, double b) const { return a + b; }
+};
+
+struct MultiRefVisitor {
+    double &operator()(int, double &d) const { return d; }
+
+    int &operator()(int &a, int) const { return a; }
+
+    double &operator()(double &a, int) const { return a; }
+
+    double &operator()(double &a, double) const { return a; }
+};
+
+struct ZeroArgPrvalueVisitor {
+    int operator()() const { return 7; }
+};
+
+static_assert(CanVisit<UniformIntVisitor, loia::Variant<int, double> &>);
+static_assert(CanVisit<UniformConstRefVisitor, const loia::Variant<int, double> &>);
+static_assert(!CanVisit<MismatchedArithVisitor, loia::Variant<int, double> &>);
+static_assert(!CanVisit<MismatchedRefValVisitor, const loia::Variant<int, double> &>);
+static_assert(!CanVisit<MismatchedCvRefVisitor, loia::Variant<int, double> &>);
+static_assert(!CanVisit<MismatchedVoidVisitor, loia::Variant<int, double> &>);
+static_assert(!CanVisit<MultiMismatchVisitor, loia::Variant<int, double> &, loia::Variant<int, double> &>);
+
+static_assert(CanVisitR<double, MismatchedArithVisitor, loia::Variant<int, double> &>);
+static_assert(CanVisitR<void, MismatchedArithVisitor, loia::Variant<int, double> &>);
+static_assert(CanVisitR<const int &, UniformConstRefVisitor, const loia::Variant<int, double> &>);
+static_assert(!CanVisitR<const double &, RefBindingVisitor, loia::Variant<int, double> &>);
+static_assert(!CanVisitR<const int &, UniformIntVisitor, loia::Variant<int, double> &>);
+static_assert(!CanVisitR<const double &, MultiRefVisitor, loia::Variant<int, double> &, loia::Variant<int, double> &>);
+static_assert(!CanVisitR<const double &, ZeroArgPrvalueVisitor>);
+static_assert(CanVisitR<double, ZeroArgPrvalueVisitor>);
+
 // Static assertions for Tuple traits, EBO/no_unique_address compression, and constexpr behavior.
 static_assert(sizeof(loia::Tuple<>) == 1);
 static_assert(loia::tuple_size_v<loia::Tuple<>> == 0);
@@ -276,6 +458,23 @@ concept CanGetByType = requires(TupleT &t) { loia::get<T>(t); };
 
 static_assert(CanGetByType<int, loia::Tuple<int, double>>);
 static_assert(!CanGetByType<int, loia::Tuple<int, int>>);
+
+// Tuple rejects dangling reference conversions from temporaries.
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, int &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, const int &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, int>);
+static_assert(!loia::is_constructible_v<loia::Tuple<int, const double &>, int, int &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, loia::Tuple<int>>);
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, loia::Tuple<int> &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<const double &>, const loia::Tuple<int> &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<double &&>, int &>);
+static_assert(!loia::is_constructible_v<loia::Tuple<double &&>, int &&>);
+
+static_assert(loia::is_constructible_v<loia::Tuple<const double &>, double &>);
+static_assert(loia::is_constructible_v<loia::Tuple<const double &>, const double &>);
+static_assert(loia::is_constructible_v<loia::Tuple<const double &>, loia::Tuple<double> &>);
+static_assert(loia::is_constructible_v<loia::Tuple<const double &>, const loia::Tuple<double> &>);
+static_assert(loia::is_constructible_v<loia::Tuple<int &&>, int &&>);
 
 constexpr int test_constexpr_tuple() {
     auto t1 = loia::make_tuple(10, 20);
@@ -482,15 +681,91 @@ TEST(VariantTest, DestructorCountsAndSelfAssignment) {
         EXPECT_EQ(Tracked::alive, 1);
         EXPECT_EQ(v.as<int>(), 42);
 
-        // Move-assign from different alternative.
+        // Move-assign from different alternative (stages temporary before destroying old alternative).
+        const int moves_before = Tracked::moves;
         v = loia::move(v2);
         EXPECT_EQ(Tracked::alive, 2);
-        EXPECT_EQ(Tracked::moves, 1);
+        EXPECT_EQ(Tracked::moves, moves_before + 2);
         EXPECT_EQ(v.as<Tracked>().value, 30);
         EXPECT_TRUE(v == v);
         EXPECT_FALSE(v < v);
     }
     EXPECT_EQ(Tracked::alive, 0);
+}
+
+TEST(VariantTest, AliasingSafeAlternativeReplacement) {
+    // 1. Converting assignment from a reference owned by the active Box alternative.
+    {
+        loia::Variant<int, loia::Box<int>> v(loia::make_box<int>(42));
+        v = *v.as<loia::Box<int>>();
+        EXPECT_TRUE(v.is<int>());
+        EXPECT_EQ(v.as<int>(), 42);
+    }
+
+    // 2. Converting move-assignment and emplace from a member inside the active alternative.
+    {
+        struct Inner {
+            loia::String payload;
+            int id;
+        };
+
+        struct Outer {
+            loia::String tag;
+            Inner in;
+        };
+
+        loia::Variant<Outer, Inner> v1(
+            loia::in_place_type<Outer>,
+            Outer{loia::String("outer-tag-heap-buffer-padding"), Inner{loia::String("inner-payload-long-heap-allocated-string"), 77}});
+        v1 = loia::move(v1.as<Outer>().in);
+        EXPECT_TRUE(v1.is<Inner>());
+        EXPECT_EQ(v1.as<Inner>().id, 77);
+        EXPECT_EQ(v1.as<Inner>().payload.view(), "inner-payload-long-heap-allocated-string");
+
+        loia::Variant<Outer, Inner> v2(
+            loia::in_place_type<Outer>,
+            Outer{loia::String("outer-tag-heap-buffer-padding"), Inner{loia::String("emplaced-inner-long-heap-allocated-string"), 88}});
+        v2.emplace<Inner>(loia::move(v2.as<Outer>().in));
+        EXPECT_TRUE(v2.is<Inner>());
+        EXPECT_EQ(v2.as<Inner>().id, 88);
+        EXPECT_EQ(v2.as<Inner>().payload.view(), "emplaced-inner-long-heap-allocated-string");
+    }
+
+    // 3. Self-contained cross-index and same-index copy variant assignment.
+    {
+        CopyVar v(make_copy_box(CopyVar(loia::String("copied-from-owned-child-heap-string"))));
+        v = v.as<CopyBox>().ptr->child;
+        EXPECT_TRUE(v.is<loia::String>());
+        EXPECT_EQ(v.as<loia::String>().view(), "copied-from-owned-child-heap-string");
+
+        CopyVar nested(make_copy_box(CopyVar(make_copy_box(CopyVar(loia::String("nested-same-index-copy-heap-string"))))));
+        nested = nested.as<CopyBox>().ptr->child;
+        EXPECT_TRUE(nested.is<CopyBox>());
+        EXPECT_TRUE(nested.as<CopyBox>().ptr->child.is<loia::String>());
+        EXPECT_EQ(nested.as<CopyBox>().ptr->child.as<loia::String>().view(), "nested-same-index-copy-heap-string");
+    }
+
+    // 4. Self-contained cross-index and same-index move variant assignment.
+    {
+        struct MoveNode;
+        using MoveVar = loia::Variant<loia::String, loia::Box<MoveNode>>;
+
+        struct MoveNode {
+            MoveVar child;
+        };
+
+        MoveVar v(loia::make_box<MoveNode>(MoveNode{MoveVar(loia::String("moved-from-owned-box-heap-string"))}));
+        v = loia::move(v.as<loia::Box<MoveNode>>()->child);
+        EXPECT_TRUE(v.is<loia::String>());
+        EXPECT_EQ(v.as<loia::String>().view(), "moved-from-owned-box-heap-string");
+
+        MoveVar nested(loia::make_box<MoveNode>(
+            MoveNode{MoveVar(loia::make_box<MoveNode>(MoveNode{MoveVar(loia::String("nested-same-index-move-heap-string"))}))}));
+        nested = loia::move(nested.as<loia::Box<MoveNode>>()->child);
+        EXPECT_TRUE(nested.is<loia::Box<MoveNode>>());
+        EXPECT_TRUE(nested.as<loia::Box<MoveNode>>()->child.is<loia::String>());
+        EXPECT_EQ(nested.as<loia::Box<MoveNode>>()->child.as<loia::String>().view(), "nested-same-index-move-heap-string");
+    }
 }
 
 TEST(VariantTest, Swap) {
@@ -656,7 +931,17 @@ TEST(VariantTest, ExceptionSafetyValuelessState) {
     ThrowOnMove::reset();
     {
         loia::Variant<int, ThrowOnMove> v(123);
+        // Throwing constructor before move-in preserves previous alternative (strong guarantee).
         ThrowOnMove::should_throw_ctor = true;
+        EXPECT_THROW(v.emplace<ThrowOnMove>(99), int);
+        EXPECT_FALSE(v.valueless_by_exception());
+        EXPECT_EQ(v.index(), 0u);
+        EXPECT_EQ(v.as<int>(), 123);
+        EXPECT_EQ(ThrowOnMove::alive, 0);
+
+        // Throwing move-into-storage after destroying old alternative enters valueless state.
+        ThrowOnMove::should_throw_ctor = false;
+        ThrowOnMove::should_throw_move = true;
         EXPECT_THROW(v.emplace<ThrowOnMove>(99), int);
         EXPECT_TRUE(v.valueless_by_exception());
         EXPECT_EQ(v.index(), loia::kVariantNpos);
@@ -665,6 +950,7 @@ TEST(VariantTest, ExceptionSafetyValuelessState) {
         EXPECT_EQ(ThrowOnMove::alive, 0);
 
         // Copy & compare valueless variants safely.
+        ThrowOnMove::should_throw_move = false;
         loia::Variant<int, ThrowOnMove> v_copy(v);
         EXPECT_TRUE(v_copy.valueless_by_exception());
         EXPECT_TRUE(v == v_copy);
