@@ -1330,6 +1330,93 @@ struct SsoStringScan {
     return SsoStringScan{0, 0, 16};
 }
 
+// Precondition: end - cur >= 17 and *cur == '"'. Reads at most cur[1..16].
+// Returns unescaped ASCII byte length in [0, 15], or 16 on fallback (>= 16B, escape, control char, or non-ASCII).
+[[gnu::always_inline]] inline usize scan_short_string_len_interior(const char *cur) noexcept {
+    const char *const content = cur + 1;
+#if defined(__SSE2__)
+    // Single 16B load + volatile XMM regs keeps Win64/SysV view fast paths completely frameless (zero GPR pushes/spills)
+    // and avoids the 8B/16B branch misprediction on mixed-length keys.
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(content));
+    const __m128i m = _mm_or_si128(_mm_cmplt_epi8(v, _mm_set1_epi8(0x20)),
+                                   _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+    const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(m));
+    if (mask != 0u) [[likely]] {
+        const usize len = static_cast<usize>(__builtin_ctz(mask));
+        if (content[len] == '"') [[likely]] {
+            return len;
+        }
+    }
+    return 16;
+#else
+    const u64 s0 = swar_string_stop(load_u64_unaligned(content));
+    if (s0 != 0) {
+        const usize len = static_cast<usize>(__builtin_ctzll(s0)) >> 3;
+        if (content[len] == '"') [[likely]] {
+            return len;
+        }
+        return 16;
+    }
+    const u64 s1 = swar_string_stop(load_u64_unaligned(content + 8));
+    if (s1 != 0) {
+        const usize len1 = static_cast<usize>(__builtin_ctzll(s1)) >> 3;
+        if (content[8 + len1] == '"') [[likely]] {
+            return 8 + len1;
+        }
+    }
+    return 16;
+#endif
+}
+
+// Return value: 1 = key parsed, 0 = closing '}' consumed, -1 = fall back to slow path (state untouched).
+template <bool WithOffset>
+[[gnu::always_inline]] inline int try_next_object_key_view_interior(StrView input, usize &pos, u32 &depth, bool &first, StrView &key,
+                                                                    [[maybe_unused]] usize &key_start) noexcept {
+    const char *cur = input.data() + pos;
+    const char *const end = input.data() + input.size();
+    if (cur >= end) [[unlikely]]
+        return -1;
+    char c = *cur;
+    if (c == '}') {
+    close_obj:
+        pos = static_cast<usize>(cur - input.data()) + 1;
+        if (depth > 0) --depth;
+        first = false;
+        if constexpr (WithOffset) key_start = 0;
+        return 0;
+    }
+    if (c == ' ') [[unlikely]] {
+        ++cur;
+        if (cur >= end) return -1;
+        c = *cur;
+        if (c == '}') goto close_obj;
+    }
+    if (!first) {
+        if (c != ',') [[unlikely]]
+            return -1;
+        ++cur;
+        if (end - cur < 18) [[unlikely]]
+            return -1;
+        if (*cur != '"') [[unlikely]] {
+            if (*cur != ' ' || end - cur < 19 || cur[1] != '"') return -1;
+            ++cur;
+        }
+    } else {
+        if (c != '"' || end - cur < 18) [[unlikely]]
+            return -1;
+    }
+    const usize len = scan_short_string_len_interior(cur);
+    if (len < 16 && cur[len + 2] == ':') [[likely]] {
+        first = false;
+        key = StrView(cur + 1, len);
+        const usize quote_off = static_cast<usize>(cur - input.data());
+        if constexpr (WithOffset) key_start = quote_off + 1;
+        pos = quote_off + len + 3;
+        return 1;
+    }
+    return -1;
+}
+
 // Precondition: end - cur >= 17, *cur == '"', and detail::StringBufAccess::is_short(out).
 // Reads at most cur[1..16]; leaves cur and out untouched on fallback.
 [[gnu::always_inline]] inline bool try_parse_sso_string_interior(const char *&cur, String &out) noexcept {
@@ -2582,6 +2669,96 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
     }
 }
 
+[[gnu::noinline]] bool JsonReader::unescape_string_tail(usize quote_pos, usize content_start, String &out) {
+    const char *const p = input_.data();
+    const usize n = input_.size();
+    out.clear();
+    char stage[512];
+    char *dst = stage;
+    char *const stage_end = stage + sizeof(stage);
+    auto flush_stage = [&]() {
+        if (dst > stage) {
+            out.append(stage, static_cast<usize>(dst - stage));
+            dst = stage;
+        }
+    };
+    auto append_chunk = [&](const char *src, usize len) {
+        if (len == 0) return;
+        if (static_cast<usize>(stage_end - dst) >= len) {
+            __builtin_memcpy(dst, src, len);
+            dst += len;
+        } else {
+            flush_stage();
+            out.append(src, len);
+        }
+    };
+
+    usize chunk_start = content_start;
+    for (;;) {
+        if (pos_ > chunk_start) {
+            append_chunk(p + chunk_start, pos_ - chunk_start);
+        }
+
+        if (p[pos_] == '"') {
+            ++pos_;
+            if (out.empty()) {
+                const usize len = static_cast<usize>(dst - stage);
+                if (detail::StringBufAccess::is_short(out) && len <= String::sso_capacity) {
+                    detail::StringBufAccess::assign_sso_memmove(out, stage, len);
+                } else {
+                    out.assign(stage, len);
+                }
+            } else {
+                flush_stage();
+            }
+            return true;
+        }
+
+        const usize esc_pos = pos_;
+        ++pos_;
+        if (pos_ >= n) [[unlikely]] {
+            fail(JsonErrorCode::UnexpectedEof, esc_pos, "unterminated escape sequence");
+            return false;
+        }
+        const u8 esc = static_cast<u8>(p[pos_++]);
+        const u8 simple = kSimpleUnescape[esc];
+        if (simple != 0) {
+            if (dst == stage_end) flush_stage();
+            *dst++ = static_cast<char>(simple);
+        } else if (esc == 'u') {
+            u32 cp = 0;
+            if (!parse_hex4(esc_pos, cp)) return false;
+
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                if (pos_ + 2 > n || p[pos_] != '\\' || p[pos_ + 1] != 'u') [[unlikely]] {
+                    fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired high surrogate");
+                    return false;
+                }
+                const usize low_esc_pos = pos_;
+                pos_ += 2;
+                u32 low = 0;
+                if (!parse_hex4(low_esc_pos, low)) return false;
+                if (low < 0xDC00u || low > 0xDFFFu) [[unlikely]] {
+                    fail(JsonErrorCode::InvalidSurrogate, esc_pos, "high surrogate not followed by low surrogate");
+                    return false;
+                }
+                cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) [[unlikely]] {
+                fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired low surrogate");
+                return false;
+            }
+            if (static_cast<usize>(stage_end - dst) < 4) flush_stage();
+            dst = write_utf8_codepoint_to(dst, cp);
+        } else {
+            fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence");
+            return false;
+        }
+
+        chunk_start = pos_;
+        if (!scan_string_chunk(quote_pos)) return false;
+    }
+}
+
 bool JsonReader::read_string(String &out) {
     if (!has_error()) [[likely]] {
         const char *const p = input_.data();
@@ -2637,96 +2814,73 @@ bool JsonReader::read_string(String &out) {
                 return true;
             }
 
-            // Slow path: decode escape sequences into a stack staging buffer before flushing to out_s.
-            out_s.clear();
-            char stage[512];
-            char *dst = stage;
-            char *const stage_end = stage + sizeof(stage);
-            auto flush_stage = [&]() {
-                if (dst > stage) {
-                    out_s.append(stage, static_cast<usize>(dst - stage));
-                    dst = stage;
-                }
-            };
-            auto append_chunk = [&](const char *src, usize len) {
-                if (len == 0) return;
-                if (static_cast<usize>(stage_end - dst) >= len) {
-                    __builtin_memcpy(dst, src, len);
-                    dst += len;
-                } else {
-                    flush_stage();
-                    out_s.append(src, len);
-                }
-            };
-
-            usize chunk_start = content_start;
-            for (;;) {
-                if (r.pos_ > chunk_start) {
-                    append_chunk(p + chunk_start, r.pos_ - chunk_start);
-                }
-
-                if (p[r.pos_] == '"') {
-                    ++r.pos_;
-                    if (out_s.empty()) {
-                        const usize len = static_cast<usize>(dst - stage);
-                        if (detail::StringBufAccess::is_short(out_s) && len <= String::sso_capacity) {
-                            detail::StringBufAccess::assign_sso_memmove(out_s, stage, len);
-                        } else {
-                            out_s.assign(stage, len);
-                        }
-                    } else {
-                        flush_stage();
-                    }
-                    return true;
-                }
-
-                const usize esc_pos = r.pos_;
-                ++r.pos_;
-                if (r.pos_ >= n) [[unlikely]] {
-                    r.fail(JsonErrorCode::UnexpectedEof, esc_pos, "unterminated escape sequence");
-                    return false;
-                }
-                const u8 esc = static_cast<u8>(p[r.pos_++]);
-                const u8 simple = kSimpleUnescape[esc];
-                if (simple != 0) {
-                    if (dst == stage_end) flush_stage();
-                    *dst++ = static_cast<char>(simple);
-                } else if (esc == 'u') {
-                    u32 cp = 0;
-                    if (!r.parse_hex4(esc_pos, cp)) return false;
-
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (r.pos_ + 2 > n || p[r.pos_] != '\\' || p[r.pos_ + 1] != 'u') [[unlikely]] {
-                            r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired high surrogate");
-                            return false;
-                        }
-                        const usize low_esc_pos = r.pos_;
-                        r.pos_ += 2;
-                        u32 low = 0;
-                        if (!r.parse_hex4(low_esc_pos, low)) return false;
-                        if (low < 0xDC00u || low > 0xDFFFu) [[unlikely]] {
-                            r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "high surrogate not followed by low surrogate");
-                            return false;
-                        }
-                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
-                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) [[unlikely]] {
-                        r.fail(JsonErrorCode::InvalidSurrogate, esc_pos, "unpaired low surrogate");
-                        return false;
-                    }
-                    if (static_cast<usize>(stage_end - dst) < 4) flush_stage();
-                    dst = write_utf8_codepoint_to(dst, cp);
-                } else {
-                    r.fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence");
-                    return false;
-                }
-
-                chunk_start = r.pos_;
-                if (!r.scan_string_chunk(quote_pos)) return false;
-            }
+            return r.unescape_string_tail(quote_pos, content_start, out_s);
         }
     };
 
     return Slow::run(*this, out);
+}
+
+bool JsonReader::read_string_view(StrView &out, String &scratch) {
+    if (!has_error()) [[likely]] {
+        const char *const p = input_.data();
+        const usize n = input_.size();
+        usize i = pos_;
+        if (n - i >= 17) [[likely]] {
+            if (p[i] != '"') [[unlikely]] {
+                if (p[i] != ' ' || n - i < 18 || p[i + 1] != '"') goto slow;
+                ++i;
+            }
+            const usize len = scan_short_string_len_interior(p + i);
+            if (len < 16) [[likely]] {
+                out = StrView(p + i + 1, len);
+                pos_ = i + len + 2;
+                return true;
+            }
+        }
+    }
+
+slow:
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, StrView &out_v, String &scratch_s) {
+            if (r.has_error()) [[unlikely]]
+                return false;
+            const char *const p = r.input_.data();
+            const usize n = r.input_.size();
+            if (r.pos_ < n && static_cast<u8>(p[r.pos_]) <= 0x20u) r.skip_ws();
+            if (r.pos_ >= n) [[unlikely]] {
+                r.fail_here(JsonErrorCode::UnexpectedEof, "expected string");
+                return false;
+            }
+            if (p[r.pos_] != '"') [[unlikely]] {
+                r.fail_here(JsonErrorCode::ExpectedString, "expected string");
+                return false;
+            }
+            if (n - r.pos_ >= 17) [[likely]] {
+                const usize len = scan_short_string_len_interior(p + r.pos_);
+                if (len < 16) [[likely]] {
+                    out_v = StrView(p + r.pos_ + 1, len);
+                    r.pos_ += len + 2;
+                    return true;
+                }
+            }
+            const usize quote_pos = r.pos_;
+            ++r.pos_;
+            const usize content_start = r.pos_;
+            if (!r.scan_string_chunk(quote_pos)) return false;
+            if (p[r.pos_] == '"') [[likely]] {
+                out_v = StrView(p + content_start, r.pos_ - content_start);
+                ++r.pos_;
+                return true;
+            }
+            if (!r.unescape_string_tail(quote_pos, content_start, scratch_s)) return false;
+            out_v = scratch_s.view();
+            return true;
+        }
+    };
+
+    return Slow::run(*this, out, scratch);
 }
 
 bool JsonReader::skip_string() noexcept {
@@ -3051,6 +3205,120 @@ bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &ke
     }
     ++pos_;
     return true;
+}
+
+[[gnu::noinline]] bool JsonReader::next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch) {
+    key_start = 0;
+    if (has_error()) [[unlikely]]
+        return false;
+    const char *const p = input_.data();
+    const char *cur = p + pos_;
+    const char *const end = p + input_.size();
+    skip_ws_ptr(cur, end);
+    if (cur >= end) [[unlikely]] {
+        pos_ = static_cast<usize>(cur - p);
+        fail_here(JsonErrorCode::UnexpectedEof, "unterminated object");
+        return false;
+    }
+    if (*cur == '}') {
+        pos_ = static_cast<usize>(cur - p) + 1;
+        if (depth_ > 0) --depth_;
+        first = false;
+        return false;
+    }
+    if (first) {
+        first = false;
+    } else {
+        if (*cur != ',') [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or '}' in object");
+            return false;
+        }
+        ++cur;
+        skip_ws_ptr(cur, end);
+        if (cur >= end) [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedEof, "unterminated object after ','");
+            return false;
+        }
+        if (*cur == '}') [[unlikely]] {
+            pos_ = static_cast<usize>(cur - p);
+            fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in object");
+            return false;
+        }
+    }
+    if (*cur != '"') [[unlikely]] {
+        pos_ = static_cast<usize>(cur - p);
+        fail_here(JsonErrorCode::ExpectedString, "expected object key string");
+        return false;
+    }
+    key_start = static_cast<usize>(cur - p) + 1;
+    if (end - cur >= 18) [[likely]] {
+        const usize len = scan_short_string_len_interior(cur);
+        if (len < 16) [[likely]] {
+            key = StrView(cur + 1, len);
+            const char *const q = cur + len + 2;
+            if (*q == ':') [[likely]] {
+                pos_ = static_cast<usize>(q - p) + 1;
+                return true;
+            }
+            cur = q;
+            goto check_colon;
+        }
+    }
+    {
+        const usize quote_pos = static_cast<usize>(cur - p);
+        pos_ = quote_pos + 1;
+        const usize content_start = pos_;
+        if (!scan_string_chunk(quote_pos)) return false;
+        if (p[pos_] == '"') [[likely]] {
+            key = StrView(p + content_start, pos_ - content_start);
+            ++pos_;
+        } else {
+            if (!unescape_string_tail(quote_pos, content_start, scratch)) return false;
+            key = scratch.view();
+        }
+        cur = p + pos_;
+    }
+check_colon:
+    if (cur < end && *cur == ':') [[likely]] {
+        pos_ = static_cast<usize>(cur - p) + 1;
+        return true;
+    }
+    const ArraySepResult col = advance_colon_slow(cur, end);
+    pos_ = static_cast<usize>(col.next - p);
+    if (col.status < 0) [[unlikely]] {
+        fail_here(col.err_code, col.err_msg);
+        return false;
+    }
+    return true;
+}
+
+bool JsonReader::next_object_key_view(bool &first, StrView &key, String &scratch) {
+    if (!has_error()) [[likely]] {
+        usize unused_start = 0;
+        const int rc = try_next_object_key_view_interior<false>(input_, pos_, depth_, first, key, unused_start);
+        if (rc >= 0) [[likely]]
+            return rc != 0;
+    }
+
+    struct Slow {
+        [[gnu::noinline]] static bool run(JsonReader &r, bool &first_v, StrView &key_v, String &scratch_s) {
+            usize ignored_start = 0;
+            return r.next_object_key_view_slow(first_v, key_v, ignored_start, scratch_s);
+        }
+    };
+
+    return Slow::run(*this, first, key, scratch);
+}
+
+bool JsonReader::next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch) {
+    if (!has_error()) [[likely]] {
+        const int rc = try_next_object_key_view_interior<true>(input_, pos_, depth_, first, key, key_start);
+        if (rc >= 0) [[likely]]
+            return rc != 0;
+    }
+    return next_object_key_view_slow(first, key, key_start, scratch);
 }
 
 bool JsonReader::skip_value() noexcept {
@@ -4601,88 +4869,6 @@ struct JsonFastAccess {
         }
     }
 
-    static bool read_string_view(JsonReader &r, StrView &out_view, String &scratch) {
-        if (r.has_error()) return false;
-        skip_ws_fast(r);
-        const char *const p = r.input_.data();
-        const usize n = r.input_.size();
-        if (r.pos_ >= n) {
-            r.fail_here(JsonErrorCode::UnexpectedEof, "expected string");
-            return false;
-        }
-        if (p[r.pos_] != '"') {
-            r.fail_here(JsonErrorCode::ExpectedString, "expected string");
-            return false;
-        }
-        const usize quote_pos = r.pos_;
-        ++r.pos_;
-        const usize content_start = r.pos_;
-        if (!r.scan_string_chunk(quote_pos)) return false;
-        if (p[r.pos_] == '"') {
-            out_view = StrView(p + content_start, r.pos_ - content_start);
-            ++r.pos_;
-            return true;
-        }
-        // Fallback for escaped strings: rewind to quote and reuse read_string into scratch.
-        r.pos_ = quote_pos;
-        if (!r.read_string(scratch)) return false;
-        out_view = scratch.view();
-        return true;
-    }
-
-    static bool next_object_key_view(JsonReader &r, bool &first, StrView &key_view, String &scratch, usize &key_start) {
-        key_start = 0;
-        if (r.has_error()) return false;
-        skip_ws_fast(r);
-        const char *const p = r.input_.data();
-        const usize n = r.input_.size();
-        if (r.pos_ >= n) {
-            r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated object");
-            return false;
-        }
-        if (p[r.pos_] == '}') {
-            ++r.pos_;
-            if (r.depth_ > 0) --r.depth_;
-            first = false;
-            return false;
-        }
-        if (first) {
-            first = false;
-        } else {
-            if (p[r.pos_] != ',') {
-                r.fail_here(JsonErrorCode::UnexpectedChar, "expected ',' or '}' in object");
-                return false;
-            }
-            ++r.pos_;
-            skip_ws_fast(r);
-            if (r.pos_ >= n) {
-                r.fail_here(JsonErrorCode::UnexpectedEof, "unterminated object after ','");
-                return false;
-            }
-            if (p[r.pos_] == '}') {
-                r.fail_here(JsonErrorCode::UnexpectedChar, "trailing comma in object");
-                return false;
-            }
-        }
-        if (p[r.pos_] != '"') {
-            r.fail_here(JsonErrorCode::ExpectedString, "expected object key string");
-            return false;
-        }
-        key_start = r.pos_ + 1;
-        if (!read_string_view(r, key_view, scratch)) return false;
-        skip_ws_fast(r);
-        if (r.pos_ >= n) {
-            r.fail_here(JsonErrorCode::UnexpectedEof, "expected ':' after object key");
-            return false;
-        }
-        if (p[r.pos_] != ':') {
-            r.fail_here(JsonErrorCode::UnexpectedChar, "expected ':' after object key");
-            return false;
-        }
-        ++r.pos_;
-        return true;
-    }
-
     enum class ArrayOpenStatus : u8 { Error = 0, Empty = 1, HasElements = 2 };
 
     [[gnu::noinline]] static ArrayOpenStatus open_array_text_fast(JsonReader &r, const char *&cur_io, const char *end) noexcept;
@@ -5660,7 +5846,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
                                          usize &key_start_v, JsonDecodeError &e) {
             String scratch_key;
             StrView key_view{};
-            if (!next_object_key_view(reader, first_v, key_view, scratch_key, key_start_v)) return 0;
+            if (!reader.next_object_key_view_with_offset(first_v, key_view, key_start_v, scratch_key)) return 0;
             found_v = find_field_with_hint(d.fields, key_view, hint_v);
             if (found_v == d.fields.size()) {
                 if (d.allow_unknown || is_ignored_key(d.ignored_keys, key_view)) {
@@ -5687,7 +5873,7 @@ bool JsonFastAccess::decode_object_text_body(JsonReader &r, const char *&cur_io,
             const usize val_start = reader.pos_;
             String scratch_val;
             StrView actual_view{};
-            if (!read_string_view(reader, actual_view, scratch_val)) {
+            if (!reader.read_string_view(actual_view, scratch_val)) {
                 populate_from_reader(reader, e);
                 e.prepend_field(fd.name);
                 return false;

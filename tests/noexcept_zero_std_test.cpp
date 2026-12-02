@@ -248,6 +248,34 @@ int main() {
     if (!jr.next_array_elem(first) || !jr.read_string(second_val) || second_val.view() != "ok") return 38;
     if (jr.next_array_elem(first) || jr.has_error() || !jr.expect_eof()) return 39;
 
+    // v0.6.1 smoke checks: zero-copy JsonReader string/key view APIs under -fno-exceptions and zero std headers.
+    {
+        const base::StrView vdoc = "{\"plain\":\"zero\",\"esc\\nkey\":\"line\\t1\"}";
+        base::JsonReader vr(vdoc);
+        if (!vr.begin_object()) return 50;
+        bool vfirst = true;
+        base::StrView k{};
+        base::StrView v{};
+        base::usize key_start = 999;
+        base::String vscratch("SENTINEL");
+
+        if (!vr.next_object_key_view(vfirst, k, vscratch)) return 51;
+        if (k != "plain" || k.data() < vdoc.data() || k.data() + k.size() > vdoc.data() + vdoc.size()) return 52;
+        if (vscratch.view() != "SENTINEL") return 53;
+        if (!vr.read_string_view(v, vscratch)) return 54;
+        if (v != "zero" || v.data() < vdoc.data() || v.data() + v.size() > vdoc.data() + vdoc.size()) return 55;
+        if (vscratch.view() != "SENTINEL") return 56;
+
+        if (!vr.next_object_key_view_with_offset(vfirst, k, key_start, vscratch)) return 57;
+        if (k != "esc\nkey" || k.data() != vscratch.data() || key_start != 17) return 58;
+        if (!vr.read_string_view(v, vscratch)) return 59;
+        if (v != "line\t1" || v.data() != vscratch.data()) return 60;
+
+        if (vr.next_object_key_view_with_offset(vfirst, k, key_start, vscratch) || vr.has_error() || key_start != 0 || !vr.expect_eof()) {
+            return 61;
+        }
+    }
+
     auto bad = base::parse_json("{\"a\":01}");
     if (bad || bad.error().code != base::JsonErrorCode::InvalidNumber) return 40;
     base::String diag = base::format_json_error(bad.error(), "{\"a\":01}");

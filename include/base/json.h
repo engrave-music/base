@@ -912,6 +912,9 @@ struct JsonReader {
     [[nodiscard]] bool read_int(int &out) noexcept;
     [[nodiscard]] bool read_f64(f64 &out) noexcept;
     [[nodiscard]] bool read_string(String &out);
+    // Zero-copy StrView into input_ when the JSON string has no backslash escapes (leaving scratch untouched);
+    // unescapes into scratch and returns scratch.view() only when escapes are present.
+    [[nodiscard]] bool read_string_view(StrView &out, String &scratch);
 
     // Pass first = true on entry. next_* returns false on closing ']'/'}' OR parse error; check has_error() after the loop.
     [[nodiscard]] bool begin_array() noexcept;
@@ -919,8 +922,13 @@ struct JsonReader {
 
     [[nodiscard]] bool begin_object() noexcept;
     [[nodiscard]] bool next_object_key(bool &first, String &key);
+    // Zero-copy StrView into input_ when the key has no backslash escapes (leaving scratch untouched);
+    // unescapes into scratch and returns scratch.view() only when escapes are present.
+    [[nodiscard]] bool next_object_key_view(bool &first, StrView &key, String &scratch);
     // Sets key_start to the byte offset of the first character inside the key's opening quote.
     [[nodiscard]] bool next_object_key_with_offset(bool &first, String &key, usize &key_start);
+    // Zero-copy view variant of next_object_key_with_offset (leaves scratch untouched unless the key has escapes).
+    [[nodiscard]] bool next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch);
 
     [[nodiscard]] bool skip_value() noexcept;
     [[nodiscard]] bool read_raw_value(StrView &out) noexcept;
@@ -951,6 +959,8 @@ private:
     bool parse_f64_span(const NumberSpan &span, f64 &out) noexcept;
     bool parse_hex4(usize esc_pos, u32 &out) noexcept;
     bool scan_string_chunk(usize quote_pos) noexcept;
+    bool unescape_string_tail(usize quote_pos, usize content_start, String &out);
+    bool next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch);
     bool skip_string() noexcept;
 
     StrView input_{};
