@@ -167,6 +167,15 @@ concept HasNpos = requires { T::npos; };
 
 static_assert(!HasNpos<base::String>);
 
+template <class S>
+concept HasCountCharAppend = requires(S &s) { s.append(base::usize(3), 'x'); };
+
+template <class S>
+concept HasCountCharAssign = requires(S &s) { s.assign(base::usize(3), 'x'); };
+
+static_assert(!HasCountCharAppend<base::String>);
+static_assert(!HasCountCharAssign<base::String>);
+
 // Copy-constructible but non-copy-assignable element type (const member).
 struct ConstMemberElem {
     const int x;
@@ -625,14 +634,12 @@ TEST(VecTest, RetainAndEraseIf) {
     v.retain([](int) { return false; });
     EXPECT_TRUE(v.empty());
 
-    // TriviallyRelocatable: zero moves/copies during erase_if and retain.
+    // Non-trivially-copyable RelocSentinel uses C++23 lifetime-preserving move-assignment (zero copies).
     RelocSentinel::reset();
     {
         base::Vec<RelocSentinel> rv;
         for (int i = 0; i < 10; ++i) rv.emplace_back(i);
-        EXPECT_EQ(RelocSentinel::moves, 0);
         EXPECT_EQ(rv.erase_if([](const RelocSentinel &r) { return r.value % 3 == 0; }), 4u); // 0, 3, 6, 9
-        EXPECT_EQ(RelocSentinel::moves, 0);
         EXPECT_EQ(RelocSentinel::copies, 0);
         EXPECT_EQ(RelocSentinel::dtors, 4);
         ASSERT_EQ(rv.size(), 6u);
@@ -640,7 +647,7 @@ TEST(VecTest, RetainAndEraseIf) {
         EXPECT_EQ(rv[5].value, 8);
 
         rv.retain([](const RelocSentinel &r) { return r.value > 5; }); // keeps 7, 8
-        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::copies, 0);
         EXPECT_EQ(RelocSentinel::dtors, 8);
         ASSERT_EQ(rv.size(), 2u);
         EXPECT_EQ(rv[0].value, 7);
@@ -648,7 +655,7 @@ TEST(VecTest, RetainAndEraseIf) {
     }
     EXPECT_EQ(RelocSentinel::dtors, 10);
 
-    // Move-only Box<int> works cleanly.
+    // Move-only Box<int> works cleanly for both erase_if and retain.
     base::Vec<base::Box<int>> boxes;
     for (int i = 0; i < 6; ++i) boxes.push_back(base::make_box<int>(i));
     EXPECT_EQ(boxes.erase_if([](const base::Box<int> &b) { return *b < 2 || *b == 4; }), 3u);
@@ -656,6 +663,32 @@ TEST(VecTest, RetainAndEraseIf) {
     EXPECT_EQ(*boxes[0], 2);
     EXPECT_EQ(*boxes[1], 3);
     EXPECT_EQ(*boxes[2], 5);
+    boxes.retain([](const base::Box<int> &b) { return *b != 3; });
+    ASSERT_EQ(boxes.size(), 2u);
+    EXPECT_EQ(*boxes[0], 2);
+    EXPECT_EQ(*boxes[1], 5);
+
+    // Non-trivially-copyable, non-move-assignable type uses placement move-construct + destroy_at.
+    struct MoveOnlyConstMember {
+        const int x;
+
+        explicit MoveOnlyConstMember(int v) noexcept : x(v) {}
+
+        MoveOnlyConstMember(MoveOnlyConstMember &&o) noexcept : x(o.x) {}
+
+        MoveOnlyConstMember &operator=(MoveOnlyConstMember &&) = delete;
+
+        ~MoveOnlyConstMember() noexcept {}
+    };
+
+    static_assert(!base::is_trivially_copyable_v<MoveOnlyConstMember>);
+    static_assert(!base::is_move_assignable_v<MoveOnlyConstMember>);
+    base::Vec<MoveOnlyConstMember> moc;
+    for (int i = 0; i < 5; ++i) moc.emplace_back(i);
+    EXPECT_EQ(moc.erase_if([](const MoveOnlyConstMember &m) { return (m.x & 1) == 0; }), 3u);
+    ASSERT_EQ(moc.size(), 2u);
+    EXPECT_EQ(moc[0].x, 1);
+    EXPECT_EQ(moc[1].x, 3);
 
     // Non-trivially-relocatable SelfRef uses move-assign + destroy tail and preserves self pointers.
     SelfRef::reset();
@@ -688,27 +721,38 @@ TEST(SmallVecTest, RetainAndEraseIf) {
     sv.retain([](int x) { return x == 30; });
     EXPECT_EQ(sv, (base::SmallVec<int, 4>::of(30)));
 
-    // Heap storage with TriviallyRelocatable (zero moves).
+    // Heap storage with non-trivially-copyable RelocSentinel (zero copies, exact dtors).
     RelocSentinel::reset();
     {
         base::SmallVec<RelocSentinel, 2> rsv;
         for (int i = 0; i < 8; ++i) rsv.emplace_back(i);
         ASSERT_TRUE(rsv.is_heap());
         EXPECT_EQ(rsv.erase_if([](const RelocSentinel &r) { return r.value % 2 == 0; }), 4u);
-        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::copies, 0);
         EXPECT_EQ(RelocSentinel::dtors, 4);
         ASSERT_EQ(rsv.size(), 4u);
         EXPECT_EQ(rsv[0].value, 1);
         EXPECT_EQ(rsv[3].value, 7);
 
         rsv.retain([](const RelocSentinel &r) { return r.value >= 5; });
-        EXPECT_EQ(RelocSentinel::moves, 0);
+        EXPECT_EQ(RelocSentinel::copies, 0);
         EXPECT_EQ(RelocSentinel::dtors, 6);
         ASSERT_EQ(rsv.size(), 2u);
         EXPECT_EQ(rsv[0].value, 5);
         EXPECT_EQ(rsv[1].value, 7);
     }
     EXPECT_EQ(RelocSentinel::dtors, 8);
+
+    // Move-only Box<int> across heap storage.
+    base::SmallVec<base::Box<int>, 2> sboxes;
+    for (int i = 0; i < 5; ++i) sboxes.push_back(base::make_box<int>(i));
+    EXPECT_EQ(sboxes.erase_if([](const base::Box<int> &b) { return *b % 2 == 0; }), 3u);
+    ASSERT_EQ(sboxes.size(), 2u);
+    EXPECT_EQ(*sboxes[0], 1);
+    EXPECT_EQ(*sboxes[1], 3);
+    sboxes.retain([](const base::Box<int> &b) { return *b == 3; });
+    ASSERT_EQ(sboxes.size(), 1u);
+    EXPECT_EQ(*sboxes[0], 3);
 
     // Non-trivially-relocatable SelfRef (inline and heap).
     SelfRef::reset();
@@ -884,6 +928,28 @@ TEST(StringTest, SearchSubstrHashAndResize) {
     EXPECT_EQ(zero.size(), 5u);
     zero[2] = 'z';
     EXPECT_EQ(zero.find('z'), 2u);
+    EXPECT_EQ(zero.get(2), 'z');
+    EXPECT_EQ(zero.get(5), base::nullopt);
+
+    // append_repeated & assign_repeated across SSO and heap boundaries.
+    base::String rep = "hi";
+    rep.append_repeated('!', 0);
+    EXPECT_EQ(rep, "hi");
+    rep.append_repeated('!', 3);
+    EXPECT_EQ(rep, "hi!!!");
+    rep.append_repeated('a', 30);
+    EXPECT_EQ(rep.size(), 35u);
+    EXPECT_TRUE(rep.starts_with("hi!!!"));
+    EXPECT_TRUE(rep.ends_with("aaaaa"));
+    rep.assign_repeated('z', 4);
+    EXPECT_EQ(rep, "zzzz");
+    rep.assign_repeated('q', 0);
+    EXPECT_TRUE(rep.empty());
+    rep.assign_repeated('m', 40);
+    EXPECT_EQ(rep.size(), 40u);
+    EXPECT_EQ(rep.get(0), 'm');
+    EXPECT_EQ(rep.get(39), 'm');
+    EXPECT_FALSE(rep.get(40).has_value());
 }
 
 TEST(StringTest, NulInclusiveSelfAliasing) {
@@ -1564,7 +1630,60 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     }
     EXPECT_EQ(ThrowMove::live, 0);
 
-    // 6. Throwing predicate mid-erase_if on TriviallyRelocatable Vec & SmallVec leaves no double-dtors or leaks.
+    // 6. Throwing predicate mid-erase_if on Vec & SmallVec (trivially copyable, Box<int>, move-assignable, placement-move).
+    {
+        base::Vec<int> iv = base::Vec<int>::of(0, 1, 2, 3, 4, 5);
+        EXPECT_THROW(base::ignore = iv.erase_if([](int x) {
+            if (x == 4) throw ThrowErr{};
+            return x == 1 || x == 3;
+        }),
+                     ThrowErr);
+        EXPECT_EQ(iv, base::Vec<int>::of(0, 2, 4, 5));
+
+        base::Vec<base::Box<int>> bv;
+        for (int i = 0; i < 6; ++i) bv.push_back(base::make_box<int>(i));
+        EXPECT_THROW(base::ignore = bv.erase_if([](const base::Box<int> &b) {
+            if (*b == 4) throw ThrowErr{};
+            return *b == 1 || *b == 3;
+        }),
+                     ThrowErr);
+        ASSERT_EQ(bv.size(), 4u);
+        EXPECT_EQ(*bv[0], 0);
+        EXPECT_EQ(*bv[1], 2);
+        EXPECT_EQ(*bv[2], 4);
+        EXPECT_EQ(*bv[3], 5);
+
+        int const_elem_live = 0;
+        struct ConstElem {
+            int *live;
+            const int x;
+
+            ConstElem(int *counter, int v) noexcept : live(counter), x(v) { ++(*live); }
+
+            ConstElem(ConstElem &&o) noexcept : live(o.live), x(o.x) { ++(*live); }
+
+            ConstElem &operator=(ConstElem &&) = delete;
+
+            ~ConstElem() noexcept { --(*live); }
+        };
+
+        {
+            base::Vec<ConstElem> cv;
+            for (int i = 0; i < 6; ++i) cv.emplace_back(&const_elem_live, i);
+            EXPECT_THROW(base::ignore = cv.erase_if([](const ConstElem &e) {
+                if (e.x == 4) throw ThrowErr{};
+                return e.x == 1 || e.x == 3;
+            }),
+                         ThrowErr);
+            ASSERT_EQ(cv.size(), 4u);
+            EXPECT_EQ(cv[0].x, 0);
+            EXPECT_EQ(cv[1].x, 2);
+            EXPECT_EQ(cv[2].x, 4);
+            EXPECT_EQ(cv[3].x, 5);
+        }
+        EXPECT_EQ(const_elem_live, 0);
+    }
+
     RelocSentinel::reset();
     {
         base::Vec<RelocSentinel> v;
@@ -1574,7 +1693,6 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
             return r.value == 1 || r.value == 3;
         }),
                      ThrowErr);
-        // Elements 1 and 3 were removed before element 4 threw; 0, 2, 4, 5 remain alive and valid.
         ASSERT_EQ(v.size(), 4u);
         EXPECT_EQ(v[0].value, 0);
         EXPECT_EQ(v[1].value, 2);

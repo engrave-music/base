@@ -20,6 +20,10 @@ struct Point2D {
     int y = 0;
 };
 
+struct CStrRef {
+    const char *ptr = nullptr;
+};
+
 struct MoveOnlyState {
     int value = 0;
 
@@ -61,10 +65,18 @@ struct base::Formatter<Point2D> {
     }
 };
 
+template <>
+struct base::Formatter<CStrRef> {
+    static void format(base::StrBuf &out, const CStrRef &s, const base::FormatSpec &) { out.append(base::StrView(s.ptr)); }
+};
+
 namespace {
 
 template <class T>
 concept HasNanosField = requires(T x) { x.nanos_; };
+
+template <class T>
+concept HasValueField = requires(T x) { x.value_; };
 
 template <class T>
 concept HasGetMut = requires(T x) { x.get_mut(); };
@@ -90,6 +102,7 @@ static_assert(!HasNanosField<base::TimePoint>);
 static_assert(!HasNanosField<base::SystemTime>);
 
 static_assert(base::is_trivially_copyable_v<base::ThreadId>);
+static_assert(!HasValueField<base::ThreadId>);
 static_assert(base::is_trivially_relocatable_v<base::StopToken>);
 static_assert(base::is_trivially_relocatable_v<base::StopSource>);
 static_assert(base::is_trivially_relocatable_v<base::Thread>);
@@ -115,11 +128,11 @@ static_assert(!HasDetach<base::Thread>);
 #if defined(_WIN32)
 static_assert(sizeof(base::Mutex<void>) == 8);
 static_assert(sizeof(base::Mutex<>) == 8);
-static_assert(sizeof(base::CondVar) == 8);
+static_assert(sizeof(base::CondVar) == 16);
 #elif defined(__linux__) && defined(__x86_64__)
 static_assert(sizeof(base::Mutex<void>) == 40);
 static_assert(sizeof(base::Mutex<>) == 40);
-static_assert(sizeof(base::CondVar) == 48);
+static_assert(sizeof(base::CondVar) == 88);
 #endif
 
 // Compile-time format spec vs argument type validation checks (positive & negative).
@@ -142,6 +155,9 @@ static_assert(!base::detail::is_valid_format_string<int>("{:.2}"));
 static_assert(!base::detail::is_valid_format_string<int>("{:s}"));
 static_assert(!base::detail::is_valid_format_string<int>("{:p}"));
 
+static_assert(base::detail::is_valid_format_string<float>("{}"));
+static_assert(base::detail::is_valid_format_string<float>("{:.2f}"));
+static_assert(!base::detail::is_valid_format_string<float>("{:d}"));
 static_assert(base::detail::is_valid_format_string<double>("{}"));
 static_assert(base::detail::is_valid_format_string<double>("{:+#010.3f}"));
 static_assert(base::detail::is_valid_format_string<double>("{:.2F}"));
@@ -244,6 +260,14 @@ TEST(FmtTest, BasicTypesAndEscapes) {
     EXPECT_EQ(base::format("bool: {} / {:s}", true, false), "bool: true / false");
     EXPECT_EQ(base::format("char: {} / {:c}", 'A', 'Z'), "char: A / Z");
     EXPECT_EQ(base::format("int-char: {:c}", 65), "int-char: A");
+    // Negative integer formatted with {:c} preserves cast value (must not negate -65 into 'A').
+    const base::String neg_char = base::format("{:c}", -65);
+    ASSERT_EQ(neg_char.size(), 1u);
+    EXPECT_EQ(neg_char[0], static_cast<char>(-65));
+    EXPECT_NE(neg_char[0], 'A');
+    const base::String neg_one_char = base::format("{:c}", -1);
+    ASSERT_EQ(neg_one_char.size(), 1u);
+    EXPECT_EQ(neg_one_char[0], static_cast<char>(-1));
     EXPECT_EQ(base::format("cstr: {}", "hello"), "cstr: hello");
 
     const char *cptr = "world";
@@ -305,6 +329,31 @@ TEST(FmtTest, FloatingPointAndSpecialValues) {
     EXPECT_EQ(base::format("{}", 0.5), "0.5");
     EXPECT_EQ(base::format("{:#}", 2.0), "2.");
 
+    // Alternate-form {:#g} / {:#G} preserves trailing zeros up to precision significant digits.
+    EXPECT_EQ(base::format("{:#.4g}", 0.0), "0.000");
+    EXPECT_EQ(base::format("{:#.4g}", -0.0), "-0.000");
+    EXPECT_EQ(base::format("{:#.1g}", 0.0), "0.");
+    EXPECT_EQ(base::format("{:#.4g}", 1.5), "1.500");
+    EXPECT_EQ(base::format("{:#.4g}", 12.0), "12.00");
+    EXPECT_EQ(base::format("{:#.4g}", 100.0), "100.0");
+    EXPECT_EQ(base::format("{:#.4g}", 1200.0), "1200.");
+    EXPECT_EQ(base::format("{:#.4g}", 0.5), "0.5000");
+    EXPECT_EQ(base::format("{:#.4g}", 0.0001), "0.0001000");
+    EXPECT_EQ(base::format("{:#.4g}", 1e10), "1.000e+10");
+    EXPECT_EQ(base::format("{:#.4G}", 1e10), "1.000E+10");
+    EXPECT_EQ(base::format("{:#.4g}", 1e-5), "1.000e-05");
+    EXPECT_EQ(base::format("{:#.4G}", 1e-5), "1.000E-05");
+    EXPECT_EQ(base::format("{:#.1g}", 1e10), "1.e+10");
+
+    // Native f32 shortest round-trip formatting via Zmij f32 (must not print widened f64 noise).
+    EXPECT_EQ(base::format("{}", 0.1f), "0.1");
+    EXPECT_EQ(base::format("{}", -0.0f), "-0");
+    EXPECT_EQ(base::format("{:#}", 2.0f), "2.");
+    EXPECT_EQ(base::format("{:.2f}", 0.1f), "0.10");
+    EXPECT_EQ(base::format("{}", std::numeric_limits<float>::infinity()), "inf");
+    EXPECT_EQ(base::format("{}", -std::numeric_limits<float>::infinity()), "-inf");
+    EXPECT_EQ(base::format("{}", std::numeric_limits<float>::quiet_NaN()), "nan");
+
     const double pos_inf = std::numeric_limits<double>::infinity();
     const double neg_inf = -pos_inf;
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
@@ -333,12 +382,12 @@ TEST(FmtTest, AlignmentPrecisionStrBufAndCustomFormatter) {
     base::StrBuf buf;
     buf.append("prefix:");
     base::format_to(buf, " n={}", 99);
-    buf.push_back('!');
-    EXPECT_EQ(buf.view(), "prefix: n=99!");
-    EXPECT_EQ(buf.size(), 13u);
+    buf.append_repeated('!', 2);
+    EXPECT_EQ(buf.view(), "prefix: n=99!!");
+    EXPECT_EQ(buf.size(), 14u);
     EXPECT_FALSE(buf.empty());
     base::String taken = buf.take();
-    EXPECT_EQ(taken, "prefix: n=99!");
+    EXPECT_EQ(taken, "prefix: n=99!!");
     EXPECT_TRUE(buf.empty());
 
     base::String out("start:");
@@ -382,6 +431,14 @@ TEST(FmtTest, BoundedSpanFormatTo) {
     const auto aliased_res = base::format_to(base::Span<char>(alias_buf, sizeof(alias_buf)), "[{}:{}]", aliased_arg, aliased_arg);
     ASSERT_TRUE(aliased_res.has_value());
     EXPECT_EQ(*aliased_res, "[hello:hello]");
+
+    // Self-aliasing Span<char> where a Custom formatter reads a C string stored inside destination buf.
+    char custom_alias_buf[32] = "payload";
+    const CStrRef custom_ref{custom_alias_buf};
+    const auto custom_res =
+        base::format_to(base::Span<char>(custom_alias_buf, sizeof(custom_alias_buf)), "<{}+{}>", custom_ref, custom_ref);
+    ASSERT_TRUE(custom_res.has_value());
+    EXPECT_EQ(*custom_res, "<payload+payload>");
 }
 
 TEST(FmtTest, SelfAliasingFormatTo) {
@@ -567,12 +624,19 @@ TEST(SyncTest, CondVarWaitWaitForWaitUntil) {
 }
 
 TEST(SyncTest, StopSourceAndCondVarStopWait) {
-    // StopSource::none() has no shared state.
+    // StopSource::none() has no shared state; try_create() allocates a live source.
     base::StopSource empty_src = base::StopSource::none();
     EXPECT_FALSE(empty_src.stop_possible());
     EXPECT_FALSE(empty_src.stop_requested());
     EXPECT_FALSE(empty_src.request_stop());
     EXPECT_FALSE(empty_src.get_token().stop_possible());
+
+    auto opt_src = base::StopSource::try_create();
+    ASSERT_TRUE(opt_src.has_value());
+    EXPECT_TRUE(opt_src->stop_possible());
+    EXPECT_FALSE(opt_src->stop_requested());
+    EXPECT_TRUE(opt_src->request_stop());
+    EXPECT_TRUE(opt_src->stop_requested());
 
     // Live StopSource refcounting and single true transition.
     base::StopSource src;
@@ -655,6 +719,72 @@ TEST(SyncTest, StopSourceAndCondVarStopWait) {
             // Scope exit invokes request_stop() -> wakes CondVar::wait -> joins!
         }
         EXPECT_TRUE(exited_via_stop.load(std::memory_order_acquire));
+    }
+
+    // Regression (Astra #1): calling stop_source.request_stop() WHILE holding the waiter's MutexGuard must NEVER deadlock!
+    {
+        struct State {
+            bool parked = false;
+            bool work_ready = false;
+        };
+
+        base::Mutex<State> m;
+        base::CondVar cv;
+        base::StopSource stop_src;
+        std::atomic<bool> woken{false};
+
+        base::Thread worker([&] {
+            auto g = m.lock();
+            g->parked = true;
+            cv.notify_one();
+            const bool res = cv.wait(g, stop_src.get_token(), [](const State &s) { return s.work_ready; });
+            woken.store(!res, std::memory_order_release);
+        });
+
+        {
+            auto g = m.lock();
+            cv.wait(g, [](const State &s) { return s.parked; });
+            // Call request_stop() WHILE holding the exact MutexGuard that the parked worker waited on!
+            EXPECT_TRUE(stop_src.request_stop());
+        }
+        worker.join();
+        EXPECT_TRUE(woken.load(std::memory_order_acquire));
+    }
+
+    // Regression (Astra #2): replacing/destroying guard->stop_token AND destroying StopSource while worker is parked
+    // in cv.wait(guard, guard->stop_token, pred) must NOT UAF because wait retains StopToken by value.
+    {
+        struct State {
+            bool parked = false;
+            bool ready = false;
+            base::StopToken stop_token{};
+        };
+
+        base::Mutex<State> m;
+        base::CondVar cv;
+        auto stop_src = base::StopSource::try_create();
+        ASSERT_TRUE(stop_src.has_value());
+        m.get_mut().stop_token = stop_src->get_token();
+        std::atomic<bool> woken_by_stop{false};
+
+        base::Thread worker([&] {
+            auto g = m.lock();
+            g->parked = true;
+            cv.notify_one();
+            const bool res = cv.wait(g, g->stop_token, [](const State &s) { return s.ready; });
+            woken_by_stop.store(!res, std::memory_order_release);
+        });
+
+        {
+            auto g = m.lock();
+            cv.wait(g, [](const State &s) { return s.parked; });
+            // Overwrite guard->stop_token and request stop + destroy StopSource while worker is parked!
+            g->stop_token = base::StopToken{};
+            EXPECT_TRUE(stop_src->request_stop());
+            stop_src.reset();
+        }
+        worker.join();
+        EXPECT_TRUE(woken_by_stop.load(std::memory_order_acquire));
     }
 }
 
@@ -806,6 +936,29 @@ TEST(ThreadTest, AutoJoinStopTokenAndIds) {
     }
     id_thread.join();
     EXPECT_FALSE(id_thread.joinable());
+
+    // Thread::spawn_detached fire-and-forget factory (synchronized before stack teardown).
+    struct DetachedState {
+        bool done = false;
+        base::ThreadId tid{};
+    };
+
+    base::Mutex<DetachedState> det_mtx;
+    base::CondVar det_cv;
+    ASSERT_TRUE(base::Thread::spawn_detached([&] {
+        {
+            auto g = det_mtx.lock();
+            g->tid = base::this_thread::id();
+            g->done = true;
+        }
+        det_cv.notify_one();
+    }));
+    {
+        auto g = det_mtx.lock();
+        det_cv.wait(g, [](const DetachedState &s) { return s.done; });
+        EXPECT_TRUE(static_cast<bool>(g->tid));
+        EXPECT_NE(g->tid, base::this_thread::id());
+    }
 }
 
 TEST(ThreadTest, TrySpawnAndNativeHandle) {

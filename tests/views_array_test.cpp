@@ -152,11 +152,13 @@ constexpr int constexpr_array_span_checks() {
     for (int x : mid) sum += x;
     if (from_ptr[0] != 10 || from_it.back() != 40 || from_rng.front() != 10 || from_dyn.first(2)[1] != 20) return -1;
     if (dyn.first<2>()[1] != 20 || dyn.last<2>()[0] != 30 || dyn.subspan<1, 2>()[1] != 30) return -2;
-    if (a.get(2) == nullptr || *a.get(2) != 30 || a.get(4) != nullptr) return -3;
+    if (!a.get(2).has_value() || *a.get(2) != 30 || a.get(4).has_value()) return -3;
+    if (!dyn.get(1).has_value() || *dyn.get(1) != 20 || dyn.get(4).has_value()) return -10;
+    if (!from_rng.get(3).has_value() || *from_rng.get(3) != 40 || from_rng.get(4).has_value()) return -11;
     if (a.as_span().size() != 4 || a.as_span()[1] != 20) return -4;
 
     base::Array<int, 0> zero_arr{};
-    if (zero_arr.get(0) != nullptr || !zero_arr.as_span().empty()) return -5;
+    if (zero_arr.get(0).has_value() || !zero_arr.as_span().empty() || zero_arr.as_span().get(0).has_value()) return -5;
 
     base::Span<int> d1 = dyn.first(2);
     base::Span<int> d2 = dyn.last(2);
@@ -241,6 +243,18 @@ TEST(StrViewTest, ZeroHeaderStdInterop) {
     std::vector<char> buf = {'m', 'u', 's', 'i', 'c'};
     base::StrView from_vec = buf;
     EXPECT_EQ(from_vec, "music");
+
+    // Non-owning view temporaries must construct StrView and Span without triggering -Wdangling.
+    auto get_std_sv = []() noexcept -> std::string_view { return "non-owning-sv"; };
+    base::StrView from_temp_sv = get_std_sv();
+    EXPECT_EQ(from_temp_sv, "non-owning-sv");
+
+    auto get_str_view = []() noexcept -> base::StrView { return "view-to-span"; };
+    base::Span<const char> span_from_temp_sv = get_str_view();
+    EXPECT_EQ(span_from_temp_sv.size(), 12u);
+    ASSERT_TRUE(span_from_temp_sv.get(0).has_value());
+    EXPECT_EQ(*span_from_temp_sv.get(0), 'v');
+    EXPECT_FALSE(span_from_temp_sv.get(12).has_value());
 }
 
 TEST(SpanTest, DynamicFixedBytesAndStdInterop) {

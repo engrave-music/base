@@ -403,7 +403,10 @@ struct StrictNullDoc {
     std::optional<std::string> std_label{};
     std::optional<int> std_num{};
     base::Optional<base::Vec<base::Pair<base::String, base::i32>>> kv{};
+    base::Optional<base::Json> j{};
+    base::Optional<base::JsonRaw> raw{};
     base::JsonNullable<base::i32> nullable_val{};
+    base::JsonNullable<base::Json> nullable_json{};
 
     bool operator==(const StrictNullDoc &) const = default;
 };
@@ -424,6 +427,7 @@ struct PerFieldNullDoc {
     base::Optional<Fraction> strict_frac{};
     std::optional<int> strict_std_opt{};
     base::Optional<base::i32> strict_ranged{};
+    base::Optional<base::Json> strict_json{};
     base::JsonNullable<base::String> nullable_str{};
 
     bool operator==(const PerFieldNullDoc &) const = default;
@@ -741,7 +745,8 @@ struct JsonMeta<jrt::PerFieldNullDoc> {
                           base::json_field(&jrt::PerFieldNullDoc::strict_pt, base::json_reject_null),
                           base::json_field(&jrt::PerFieldNullDoc::strict_frac, base::json_reject_null),
                           base::json_field(&jrt::PerFieldNullDoc::strict_std_opt, base::json_reject_null),
-                          base::json_field(&jrt::PerFieldNullDoc::strict_ranged, base::json_reject_null, base::json_range(1, 10)));
+                          base::json_field(&jrt::PerFieldNullDoc::strict_ranged, base::json_reject_null, base::json_range(1, 10)),
+                          base::json_field(&jrt::PerFieldNullDoc::strict_json, base::json_reject_null));
 };
 
 } // namespace base
@@ -1960,7 +1965,10 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
         EXPECT_FALSE(dec->std_label.has_value());
         EXPECT_FALSE(dec->std_num.has_value());
         EXPECT_FALSE(dec->kv.has_value());
+        EXPECT_FALSE(dec->j.has_value());
+        EXPECT_FALSE(dec->raw.has_value());
         EXPECT_TRUE(dec->nullable_val.is_absent());
+        EXPECT_TRUE(dec->nullable_json.is_absent());
 
         auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json("{}"));
         ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
@@ -1969,20 +1977,22 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
 
     // JsonNullable still accepts explicit JSON null even under JsonNullPolicy::Reject.
     {
-        const base::StrView wire = R"({"nullable_val":null})";
+        const base::StrView wire = R"({"nullable_val":null,"nullable_json":null})";
         auto dec = base::from_json<jrt::StrictNullDoc>(wire);
         ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
         EXPECT_TRUE(dec->nullable_val.is_null());
+        EXPECT_TRUE(dec->nullable_json.is_null());
 
         auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json(wire));
         ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
         EXPECT_TRUE(dom_dec->nullable_val.is_null());
+        EXPECT_TRUE(dom_dec->nullable_json.is_null());
     }
 
-    // Valid non-null values decode cleanly across both text and DOM.
+    // Valid non-null values decode cleanly across both text and DOM (including Optional<base::Json> and Optional<base::JsonRaw>).
     {
         const base::StrView wire =
-            R"({"flag":true,"count":-7,"big":-9000000000,"ucount":42,"ubig":9000000000,"ratio_f32":1.5,"ratio":2.25,"label":"hi","pt":{"x":3,"y":4},"nums":[1,2],"frac":"3/4","std_label":"std","std_num":9,"kv":{"k":11},"nullable_val":5})";
+            R"({"flag":true,"count":-7,"big":-9000000000,"ucount":42,"ubig":9000000000,"ratio_f32":1.5,"ratio":2.25,"label":"hi","pt":{"x":3,"y":4},"nums":[1,2],"frac":"3/4","std_label":"std","std_num":9,"kv":{"k":11},"j":42,"raw":[1,2],"nullable_val":5,"nullable_json":"ok"})";
         auto dec = base::from_json<jrt::StrictNullDoc>(wire);
         ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str() << " at " << dec.error().path.c_str();
         EXPECT_EQ(dec->flag, base::Optional<bool>(true));
@@ -2002,14 +2012,19 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
         ASSERT_TRUE(dec->kv.has_value());
         ASSERT_EQ(dec->kv->size(), 1u);
         EXPECT_EQ((*dec->kv)[0].second, 11);
+        ASSERT_TRUE(dec->j.has_value());
+        EXPECT_EQ(dec->j->try_i64(), base::Optional<base::i64>(42));
+        ASSERT_TRUE(dec->raw.has_value());
+        EXPECT_EQ(dec->raw->json.view(), "[1,2]");
         EXPECT_EQ(dec->nullable_val, base::JsonNullable<base::i32>::of(5));
+        EXPECT_EQ(dec->nullable_json, base::JsonNullable<base::Json>::of(base::Json("ok")));
 
         auto dom_dec = base::from_json_dom<jrt::StrictNullDoc>(*base::parse_json(wire));
         ASSERT_TRUE(dom_dec.has_value()) << dom_dec.error().detail.c_str();
         EXPECT_EQ(*dom_dec, *dec);
     }
 
-    // Explicit null on any Optional field must fail with inner Expected* code, exact path, and exact offset.
+    // Explicit null on any Optional field must fail with inner Expected* code (or ConstraintViolated for null-accepting inner types), exact path, and exact offset.
     struct RejectCase {
         base::StrView json;
         base::StrView field;
@@ -2031,6 +2046,8 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
         {R"({"std_label": null})", "std_label", base::JsonErrorCode::ExpectedString},
         {R"({"std_num": null})", "std_num", base::JsonErrorCode::ExpectedInt},
         {R"({"kv": null})", "kv", base::JsonErrorCode::ExpectedObject},
+        {R"({"j": null})", "j", base::JsonErrorCode::ConstraintViolated},
+        {R"({"raw": null})", "raw", base::JsonErrorCode::ConstraintViolated},
     };
     for (const RejectCase &c : cases) {
         const base::Optional<base::usize> null_off = c.json.find("null");
@@ -2041,6 +2058,9 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
         EXPECT_EQ(text_res.error().code, c.expected_code) << c.field.data();
         EXPECT_EQ(text_res.error().path.view(), c.field) << c.field.data();
         EXPECT_EQ(text_res.error().offset, *null_off) << c.field.data();
+        if (c.expected_code == base::JsonErrorCode::ConstraintViolated) {
+            EXPECT_EQ(text_res.error().detail.view(), "unexpected null") << c.field.data();
+        }
 
         auto dom_parsed = base::parse_json(c.json);
         ASSERT_TRUE(dom_parsed.has_value());
@@ -2048,6 +2068,9 @@ TEST(JsonReflectTest, NullPolicyRejectTypeWide) {
         ASSERT_FALSE(dom_res.has_value()) << c.field.data();
         EXPECT_EQ(dom_res.error().code, c.expected_code) << c.field.data();
         EXPECT_EQ(dom_res.error().path.view(), c.field) << c.field.data();
+        if (c.expected_code == base::JsonErrorCode::ConstraintViolated) {
+            EXPECT_EQ(dom_res.error().detail.view(), "unexpected null") << c.field.data();
+        }
     }
 
     // Nested struct paths & offsets under JsonNullPolicy::Reject.
@@ -2104,6 +2127,7 @@ TEST(JsonReflectTest, PerFieldRejectNullModifier) {
         EXPECT_FALSE(dec->strict_frac.has_value());
         EXPECT_FALSE(dec->strict_std_opt.has_value());
         EXPECT_FALSE(dec->strict_ranged.has_value());
+        EXPECT_FALSE(dec->strict_json.has_value());
         EXPECT_TRUE(dec->nullable_str.is_null());
 
         auto dom_dec = base::from_json_dom<jrt::PerFieldNullDoc>(*base::parse_json(wire));
@@ -2111,15 +2135,17 @@ TEST(JsonReflectTest, PerFieldRejectNullModifier) {
         EXPECT_EQ(*dom_dec, *dec);
     }
 
-    // Valid values for all fields (including constrained strict_ranged) succeed.
+    // Valid values for all fields (including constrained strict_ranged and strict_json) succeed.
     {
         const base::StrView wire =
-            R"({"strict_i32":1,"loose_i32":2,"strict_str":"ok","strict_bool":false,"strict_vec":[7,8],"strict_pt":{"x":1,"y":2},"strict_frac":"2/3","strict_std_opt":5,"strict_ranged":9,"nullable_str":"hi"})";
+            R"({"strict_i32":1,"loose_i32":2,"strict_str":"ok","strict_bool":false,"strict_vec":[7,8],"strict_pt":{"x":1,"y":2},"strict_frac":"2/3","strict_std_opt":5,"strict_ranged":9,"strict_json":42,"nullable_str":"hi"})";
         auto dec = base::from_json<jrt::PerFieldNullDoc>(wire);
         ASSERT_TRUE(dec.has_value()) << dec.error().detail.c_str();
         EXPECT_EQ(dec->strict_i32, base::Optional<base::i32>(1));
         EXPECT_EQ(dec->strict_bool, base::Optional<bool>(false));
         EXPECT_EQ(dec->strict_ranged, base::Optional<base::i32>(9));
+        ASSERT_TRUE(dec->strict_json.has_value());
+        EXPECT_EQ(dec->strict_json->try_i64(), base::Optional<base::i64>(42));
         EXPECT_EQ(dec->nullable_str, base::JsonNullable<base::String>::of(base::String("hi")));
 
         auto dom_dec = base::from_json_dom<jrt::PerFieldNullDoc>(*base::parse_json(wire));
@@ -2143,6 +2169,7 @@ TEST(JsonReflectTest, PerFieldRejectNullModifier) {
         {R"({"strict_frac": null})", "strict_frac", base::JsonErrorCode::ExpectedString},
         {R"({"strict_std_opt": null})", "strict_std_opt", base::JsonErrorCode::ExpectedInt},
         {R"({"strict_ranged": null})", "strict_ranged", base::JsonErrorCode::ExpectedInt},
+        {R"({"strict_json": null})", "strict_json", base::JsonErrorCode::ConstraintViolated},
     };
     for (const FieldRejectCase &c : cases) {
         const base::Optional<base::usize> null_off = c.json.rfind("null");
@@ -2153,6 +2180,9 @@ TEST(JsonReflectTest, PerFieldRejectNullModifier) {
         EXPECT_EQ(text_res.error().code, c.expected_code) << c.field.data();
         EXPECT_EQ(text_res.error().path.view(), c.field) << c.field.data();
         EXPECT_EQ(text_res.error().offset, *null_off) << c.field.data();
+        if (c.expected_code == base::JsonErrorCode::ConstraintViolated) {
+            EXPECT_EQ(text_res.error().detail.view(), "unexpected null") << c.field.data();
+        }
 
         auto dom_parsed = base::parse_json(c.json);
         ASSERT_TRUE(dom_parsed.has_value());
@@ -2160,6 +2190,9 @@ TEST(JsonReflectTest, PerFieldRejectNullModifier) {
         ASSERT_FALSE(dom_res.has_value()) << c.field.data();
         EXPECT_EQ(dom_res.error().code, c.expected_code) << c.field.data();
         EXPECT_EQ(dom_res.error().path.view(), c.field) << c.field.data();
+        if (c.expected_code == base::JsonErrorCode::ConstraintViolated) {
+            EXPECT_EQ(dom_res.error().detail.view(), "unexpected null") << c.field.data();
+        }
     }
 }
 

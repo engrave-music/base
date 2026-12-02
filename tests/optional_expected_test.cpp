@@ -294,21 +294,128 @@ static_assert(!base::is_constructible_v<base::Expected<const int &, int>, const 
 static_assert(!base::is_constructible_v<base::Expected<const int &, int>, double &>);
 static_assert(!base::is_constructible_v<base::Expected<const BaseRef &, int>, DerivedRef>);
 
-// Expected::emplace and assignment do not impose std::expected's nothrow SFINAE walls.
+struct NothrowImmovable {
+    int a;
+    int b;
+
+    constexpr NothrowImmovable(int x, int y) noexcept : a(x), b(y) {}
+
+    NothrowImmovable(const NothrowImmovable &) = delete;
+    NothrowImmovable(NothrowImmovable &&) = delete;
+    NothrowImmovable &operator=(const NothrowImmovable &) = delete;
+    NothrowImmovable &operator=(NothrowImmovable &&) = delete;
+};
+
+struct NoEq {
+    int v = 0;
+};
+
+struct ThrowingRefProxy {
+    int *target = nullptr;
+    bool should_throw = false;
+
+    operator int &() {
+        if (should_throw) throw 77;
+        return *target;
+    }
+};
+
+struct ThrowingCopyAndMoveTracked {
+    static inline int alive = 0;
+    static inline int throws_on_copy = 0;
+    static inline int throws_on_move = 0;
+    static inline int throws_on_value = 0;
+
+    int value;
+
+    explicit ThrowingCopyAndMoveTracked(int v) : value(v) {
+        if (throws_on_value) throw 10;
+        ++alive;
+    }
+
+    ThrowingCopyAndMoveTracked(const ThrowingCopyAndMoveTracked &o) : value(o.value) {
+        if (throws_on_copy) throw 11;
+        ++alive;
+    }
+
+    ThrowingCopyAndMoveTracked(ThrowingCopyAndMoveTracked &&o) : value(o.value) {
+        if (throws_on_move) throw 12;
+        ++alive;
+    }
+
+    ThrowingCopyAndMoveTracked &operator=(const ThrowingCopyAndMoveTracked &o) {
+        if (throws_on_copy) throw 13;
+        value = o.value;
+        return *this;
+    }
+
+    ThrowingCopyAndMoveTracked &operator=(ThrowingCopyAndMoveTracked &&o) {
+        if (throws_on_move) throw 14;
+        value = o.value;
+        return *this;
+    }
+
+    ~ThrowingCopyAndMoveTracked() { --alive; }
+
+    static void reset() {
+        alive = 0;
+        throws_on_copy = 0;
+        throws_on_move = 0;
+        throws_on_value = 0;
+    }
+};
+
+// P2988 value_type alignment on Optional<T &> and Expected<T &, E>.
+static_assert(base::SameAs<base::Optional<int &>::value_type, int>);
+static_assert(base::SameAs<base::Optional<const int &>::value_type, int>);
+static_assert(base::SameAs<base::Expected<int &, int>::value_type, int>);
+static_assert(base::SameAs<base::Expected<const int &, int>::value_type, int>);
+
+// Throwing-conversion proxy propagates noexcept-ness accurately on Optional<T &> and Expected<T &, E>.
+static_assert(base::is_nothrow_constructible_v<base::Optional<int &>, int &>);
+static_assert(!base::is_nothrow_constructible_v<base::Optional<int &>, ThrowingRefProxy &>);
+static_assert(base::is_nothrow_constructible_v<base::Expected<int &, Counter>, int &>);
+static_assert(!base::is_nothrow_constructible_v<base::Expected<int &, Counter>, ThrowingRefProxy &>);
+
+// Constrained equality on Expected, Ok, and Unexpected rejects non-equality-comparable types via SFINAE.
+template <class T>
+concept CanEqSelf = requires(const T &a, const T &b) { a == b; };
+
+static_assert(CanEqSelf<base::Expected<int, int>>);
+static_assert(CanEqSelf<base::Expected<int &, int>>);
+static_assert(CanEqSelf<base::Expected<void, int>>);
+static_assert(CanEqSelf<base::Unexpected<int>>);
+static_assert(CanEqSelf<base::Ok<int>>);
+static_assert(!CanEqSelf<base::Expected<NoEq, int>>);
+static_assert(!CanEqSelf<base::Expected<int, NoEq>>);
+static_assert(!CanEqSelf<base::Expected<void, NoEq>>);
+static_assert(!CanEqSelf<base::Expected<NoEq &, int>>);
+static_assert(!CanEqSelf<base::Unexpected<NoEq>>);
+static_assert(!CanEqSelf<base::Ok<NoEq>>);
+
+// Expected::emplace / assignment / swap preserve never-valueless soundness.
 template <class Exp, class... Args>
 concept CanEmplace = requires(Exp &e, Args &&...args) { e.emplace(base::forward<Args>(args)...); };
+
+template <class Exp>
+concept CanSwap = requires(Exp &a, Exp &b) { a.swap(b); };
 
 static_assert(CanEmplace<base::Expected<ThrowingCopyNothrowMove, int>, int>);
 static_assert(CanEmplace<base::Expected<base::String, int>, const char *>);
 static_assert(CanEmplace<base::Expected<Counter, int>, int>);
-static_assert(CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
-static_assert(CanEmplace<base::Expected<Immovable, int>, int, int>);
+static_assert(!CanEmplace<base::Expected<ThrowingCopyAndMove, int>, int>);
+static_assert(!CanEmplace<base::Expected<Immovable, int>, int, int>);
+static_assert(CanEmplace<base::Expected<NothrowImmovable, int>, int, int>);
 static_assert(CanEmplace<base::Expected<int &, int>, int &>);
 static_assert(!CanEmplace<base::Expected<const int &, int>, int>);
 static_assert(!CanEmplace<base::Expected<const int &, int>, double &>);
 
 static_assert(base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
 static_assert(base::is_move_assignable_v<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(CanSwap<base::Expected<ThrowingCopyAndMove, int>>);
+static_assert(!base::is_copy_assignable_v<base::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
+static_assert(!base::is_move_assignable_v<base::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
+static_assert(!CanSwap<base::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
 static_assert(base::is_copy_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 static_assert(base::is_move_assignable_v<base::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 
@@ -937,32 +1044,81 @@ TEST(ExpectedTest, ExpectedRefHelpersAndRelaxedEmplace) {
     }
     EXPECT_EQ(Counter::alive, 0);
 
-    // Non-nothrow-move types can now emplace, copy-assign, move-assign, and swap cleanly.
-    base::Expected<ThrowingCopyAndMove, int> tcm = base::err(1);
-    EXPECT_TRUE(tcm.is_err());
-    tcm.emplace(42);
-    EXPECT_TRUE(tcm.is_ok());
-    EXPECT_EQ(tcm->value, 42);
-    base::Expected<ThrowingCopyAndMove, int> tcm2 = base::err(2);
-    tcm2 = tcm;
-    EXPECT_TRUE(tcm2.is_ok());
-    EXPECT_EQ(tcm2->value, 42);
-    base::Expected<ThrowingCopyAndMove, int> tcm3 = base::err(3);
-    tcm2 = base::move(tcm3);
-    EXPECT_TRUE(tcm2.is_err());
-    EXPECT_EQ(tcm2.error(), 3);
-    base::swap(tcm, tcm2);
-    EXPECT_TRUE(tcm.is_err());
-    EXPECT_EQ(tcm.error(), 3);
-    EXPECT_TRUE(tcm2.is_ok());
-    EXPECT_EQ(tcm2->value, 42);
+    // Cross-alternative assignment & swap work when at least one side is nothrow-movable (with rollback on throw).
+    ThrowingCopyAndMoveTracked::reset();
+    ThrowingCopyNothrowMove::reset();
+    {
+        base::Expected<ThrowingCopyAndMoveTracked, ThrowingCopyNothrowMove> e_err(base::unexpect, 404);
+        base::Expected<ThrowingCopyAndMoveTracked, ThrowingCopyNothrowMove> e_val(base::in_place, 42);
+        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
 
-    // Immovable types can emplace directly in-place.
-    base::Expected<Immovable, int> imm = base::err(7);
+        // E -> T copy assignment throws during T copy ctor: E must be restored via rollback, no double-destroy.
+        ThrowingCopyAndMoveTracked::throws_on_copy = 1;
+        EXPECT_THROW(e_err = e_val, int);
+        EXPECT_TRUE(e_err.is_err());
+        EXPECT_EQ(e_err.error().value, 404);
+        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
+        ThrowingCopyAndMoveTracked::throws_on_copy = 0;
+
+        // Swap throws during T move ctor: both sides stay valid, no double-destroy.
+        ThrowingCopyAndMoveTracked::throws_on_move = 1;
+        EXPECT_THROW(base::swap(e_val, e_err), int);
+        EXPECT_TRUE(e_val.is_ok());
+        EXPECT_EQ(e_val->value, 42);
+        EXPECT_TRUE(e_err.is_err());
+        EXPECT_EQ(e_err.error().value, 404);
+        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
+        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
+        ThrowingCopyAndMoveTracked::throws_on_move = 0;
+
+        // Successful swap & assignment after failed attempts.
+        base::swap(e_val, e_err);
+        EXPECT_TRUE(e_val.is_err());
+        EXPECT_EQ(e_val.error().value, 404);
+        EXPECT_TRUE(e_err.is_ok());
+        EXPECT_EQ(e_err->value, 42);
+    }
+    EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 0);
+    EXPECT_EQ(ThrowingCopyNothrowMove::alive, 0);
+
+    // Nothrow-constructible immovable types can emplace directly in-place.
+    base::Expected<NothrowImmovable, int> imm = base::err(7);
     imm.emplace(10, 20);
     EXPECT_TRUE(imm.is_ok());
     EXPECT_EQ(imm->a, 10);
     EXPECT_EQ(imm->b, 20);
+
+    // Throwing conversion proxy on Optional<T &> and Expected<T &, E> preserves state and does not terminate.
+    Counter::reset();
+    {
+        int x = 10;
+        int y = 20;
+        ThrowingRefProxy bad_proxy{&y, true};
+        ThrowingRefProxy good_proxy{&y, false};
+
+        EXPECT_THROW((void) base::Optional<int &>(bad_proxy), int);
+        base::Optional<int &> oref = x;
+        EXPECT_THROW((void) oref.emplace(bad_proxy), int);
+        EXPECT_TRUE(oref.has_value());
+        EXPECT_EQ(&(*oref), &x);
+        oref.emplace(good_proxy);
+        EXPECT_EQ(&(*oref), &y);
+
+        EXPECT_THROW((void) (base::Expected<int &, Counter>(bad_proxy)), int);
+        base::Expected<int &, Counter> eref(base::unexpect, 503);
+        EXPECT_EQ(Counter::alive, 1);
+        EXPECT_THROW((void) eref.emplace(bad_proxy), int);
+        EXPECT_TRUE(eref.is_err());
+        EXPECT_EQ(eref.error().value, 503);
+        EXPECT_EQ(Counter::alive, 1);
+        eref.emplace(good_proxy);
+        EXPECT_TRUE(eref.is_ok());
+        EXPECT_EQ(&(*eref), &y);
+        EXPECT_EQ(Counter::alive, 0);
+    }
+    EXPECT_EQ(Counter::alive, 0);
 
     // Move-only base::ok helper.
     MoveOnlyTracked::alive = 0;

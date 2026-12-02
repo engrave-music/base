@@ -57,7 +57,7 @@ struct StopState;
 struct StopWaiter {
     StopWaiter *prev = nullptr;
     StopWaiter *next = nullptr;
-    RawMutex *user_mu = nullptr;
+    RawMutex *inner_mu = nullptr;
     base::CondVar *cv = nullptr;
     bool linked = false;
     bool notifying = false;
@@ -70,7 +70,7 @@ void stop_state_release(StopState *state) noexcept;
 [[nodiscard]] bool stop_state_request_stop(StopState *state) noexcept;
 [[nodiscard]] bool stop_state_is_requested(const StopState *state) noexcept;
 [[nodiscard]] bool stop_state_register_waiter(StopState *state, StopWaiter *waiter) noexcept;
-[[nodiscard]] bool stop_state_unregister_waiter(StopState *state, StopWaiter *waiter, RawMutex *user_mu) noexcept;
+void stop_state_unregister_waiter(StopState *state, StopWaiter *waiter) noexcept;
 
 void call_once_slow(u32 &state, void (*fn)(void *), void *ctx);
 
@@ -148,6 +148,12 @@ class StopSource {
 public:
     StopSource() noexcept : state_(detail::make_stop_state()) {}
 
+    [[nodiscard]] static Optional<StopSource> try_create() noexcept {
+        detail::StopState *state = detail::try_make_stop_state();
+        if (!state) return nullopt;
+        return StopSource(state);
+    }
+
     [[nodiscard]] static constexpr StopSource none() noexcept { return StopSource(nullptr); }
 
     StopSource(const StopSource &other) noexcept : state_(other.state_) {
@@ -224,10 +230,10 @@ public:
     Mutex(Mutex &&) = delete;
     Mutex &operator=(Mutex &&) = delete;
 
-    [[nodiscard]] MutexGuard<T> lock() noexcept;
-    [[nodiscard]] Optional<MutexGuard<T>> try_lock() noexcept;
+    [[nodiscard]] MutexGuard<T> lock() noexcept [[clang::lifetimebound]];
+    [[nodiscard]] Optional<MutexGuard<T>> try_lock() noexcept [[clang::lifetimebound]];
 
-    [[nodiscard]] T &get_mut() noexcept { return value_; }
+    [[nodiscard]] T &get_mut() noexcept [[clang::lifetimebound]] { return value_; }
 
     [[nodiscard]] constexpr T into_inner() && noexcept(is_nothrow_move_constructible_v<T>)
         requires(is_move_constructible_v<T>)
@@ -254,8 +260,8 @@ public:
     Mutex(Mutex &&) = delete;
     Mutex &operator=(Mutex &&) = delete;
 
-    [[nodiscard]] MutexGuard<void> lock() noexcept;
-    [[nodiscard]] Optional<MutexGuard<void>> try_lock() noexcept;
+    [[nodiscard]] MutexGuard<void> lock() noexcept [[clang::lifetimebound]];
+    [[nodiscard]] Optional<MutexGuard<void>> try_lock() noexcept [[clang::lifetimebound]];
 
 private:
     friend class MutexGuard<void>;
@@ -296,32 +302,32 @@ public:
         }
     }
 
-    [[nodiscard]] T &operator*() noexcept {
+    [[nodiscard]] T &operator*() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return mutex_->value_;
     }
 
-    [[nodiscard]] const T &operator*() const noexcept {
+    [[nodiscard]] const T &operator*() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return mutex_->value_;
     }
 
-    [[nodiscard]] T *operator->() noexcept {
+    [[nodiscard]] T *operator->() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return base::addressof(mutex_->value_);
     }
 
-    [[nodiscard]] const T *operator->() const noexcept {
+    [[nodiscard]] const T *operator->() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return base::addressof(mutex_->value_);
     }
 
-    [[nodiscard]] T *get() noexcept {
+    [[nodiscard]] T *get() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return base::addressof(mutex_->value_);
     }
 
-    [[nodiscard]] const T *get() const noexcept {
+    [[nodiscard]] const T *get() const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(mutex_ != nullptr);
         return base::addressof(mutex_->value_);
     }
@@ -381,23 +387,23 @@ private:
 };
 
 template <class T>
-[[nodiscard]] inline MutexGuard<T> Mutex<T>::lock() noexcept {
+[[nodiscard]] inline MutexGuard<T> Mutex<T>::lock() noexcept [[clang::lifetimebound]] {
     raw_.lock();
     return MutexGuard<T>(this);
 }
 
 template <class T>
-[[nodiscard]] inline Optional<MutexGuard<T>> Mutex<T>::try_lock() noexcept {
+[[nodiscard]] inline Optional<MutexGuard<T>> Mutex<T>::try_lock() noexcept [[clang::lifetimebound]] {
     if (!raw_.try_lock()) return nullopt;
     return MutexGuard<T>(this);
 }
 
-[[nodiscard]] inline MutexGuard<void> Mutex<void>::lock() noexcept {
+[[nodiscard]] inline MutexGuard<void> Mutex<void>::lock() noexcept [[clang::lifetimebound]] {
     raw_.lock();
     return MutexGuard<void>(this);
 }
 
-[[nodiscard]] inline Optional<MutexGuard<void>> Mutex<void>::try_lock() noexcept {
+[[nodiscard]] inline Optional<MutexGuard<void>> Mutex<void>::try_lock() noexcept [[clang::lifetimebound]] {
     if (!raw_.try_lock()) return nullopt;
     return MutexGuard<void>(this);
 }
@@ -417,9 +423,14 @@ struct CondVar {
     template <class T, class Pred>
         requires(detail::CondVarPred<T, Pred>)
     void wait(MutexGuard<T> &guard, Pred pred) {
-        detail::debug_assert(guard.raw_mutex() != nullptr);
+        detail::RawMutex *const user_mu = guard.raw_mutex();
+        detail::debug_assert(user_mu != nullptr);
         while (!eval_pred(guard, pred)) {
-            wait_raw(*guard.raw_mutex());
+            inner_mu_.lock();
+            user_mu->unlock();
+            wait_raw(inner_mu_);
+            inner_mu_.unlock();
+            user_mu->lock();
         }
     }
 
@@ -436,19 +447,28 @@ struct CondVar {
     template <class T, class Pred>
         requires(detail::CondVarPred<T, Pred>)
     [[nodiscard]] bool wait_until(MutexGuard<T> &guard, TimePoint deadline, Pred pred) {
-        detail::debug_assert(guard.raw_mutex() != nullptr);
+        detail::RawMutex *const user_mu = guard.raw_mutex();
+        detail::debug_assert(user_mu != nullptr);
         while (!eval_pred(guard, pred)) {
-            if (!wait_until_raw(*guard.raw_mutex(), deadline)) {
+            inner_mu_.lock();
+            user_mu->unlock();
+            const bool woke = wait_until_raw(inner_mu_, deadline);
+            inner_mu_.unlock();
+            user_mu->lock();
+            if (!woke) {
                 return eval_pred(guard, pred);
             }
         }
         return true;
     }
 
+    // Takes StopToken by value so StopState stays retained for the entire wait + unregistration
+    // even if another thread mutates or destroys the caller's token storage while parked.
     template <class T, class Pred>
         requires(detail::CondVarPred<T, Pred>)
-    [[nodiscard]] bool wait(MutexGuard<T> &guard, const StopToken &stop, Pred pred) {
-        detail::debug_assert(guard.raw_mutex() != nullptr);
+    [[nodiscard]] bool wait(MutexGuard<T> &guard, StopToken stop, Pred pred) {
+        detail::RawMutex *const user_mu = guard.raw_mutex();
+        detail::debug_assert(user_mu != nullptr);
         if (eval_pred(guard, pred)) {
             return true;
         }
@@ -458,43 +478,43 @@ struct CondVar {
         }
         detail::StopState *const state = stop.state_;
         detail::StopWaiter waiter{};
-        waiter.user_mu = guard.raw_mutex();
+        waiter.inner_mu = base::addressof(inner_mu_);
         waiter.cv = this;
         if (!detail::stop_state_register_waiter(state, &waiter)) {
             return false;
         }
-        auto unregister =
-            base::make_defer([&]() noexcept { (void) detail::stop_state_unregister_waiter(state, &waiter, guard.raw_mutex()); });
-        bool pred_ok = false;
-        while (!detail::stop_state_is_requested(state)) {
-            wait_raw(*guard.raw_mutex());
+        auto unregister = base::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
+        for (;;) {
+            inner_mu_.lock();
+            if (detail::stop_state_is_requested(state)) {
+                inner_mu_.unlock();
+                return false;
+            }
+            user_mu->unlock();
+            wait_raw(inner_mu_);
+            inner_mu_.unlock();
+            user_mu->lock();
             if (eval_pred(guard, pred)) {
-                pred_ok = true;
-                break;
+                return true;
             }
         }
-        unregister.dismiss();
-        const bool relocked = detail::stop_state_unregister_waiter(state, &waiter, guard.raw_mutex());
-        if (!pred_ok || relocked) {
-            return eval_pred(guard, pred);
-        }
-        return true;
     }
 
     template <class T, class Pred>
         requires(detail::CondVarPred<T, Pred>)
-    [[nodiscard]] bool wait_for(MutexGuard<T> &guard, const StopToken &stop, Duration timeout, Pred pred) {
+    [[nodiscard]] bool wait_for(MutexGuard<T> &guard, StopToken stop, Duration timeout, Pred pred) {
         detail::debug_assert(guard.raw_mutex() != nullptr);
         if (timeout.as_ns() <= 0) {
             return eval_pred(guard, pred);
         }
-        return wait_until(guard, stop, deadline_from_timeout(timeout), base::move(pred));
+        return wait_until(guard, base::move(stop), deadline_from_timeout(timeout), base::move(pred));
     }
 
     template <class T, class Pred>
         requires(detail::CondVarPred<T, Pred>)
-    [[nodiscard]] bool wait_until(MutexGuard<T> &guard, const StopToken &stop, TimePoint deadline, Pred pred) {
-        detail::debug_assert(guard.raw_mutex() != nullptr);
+    [[nodiscard]] bool wait_until(MutexGuard<T> &guard, StopToken stop, TimePoint deadline, Pred pred) {
+        detail::RawMutex *const user_mu = guard.raw_mutex();
+        detail::debug_assert(user_mu != nullptr);
         if (eval_pred(guard, pred)) {
             return true;
         }
@@ -503,41 +523,41 @@ struct CondVar {
         }
         detail::StopState *const state = stop.state_;
         detail::StopWaiter waiter{};
-        waiter.user_mu = guard.raw_mutex();
+        waiter.inner_mu = base::addressof(inner_mu_);
         waiter.cv = this;
         if (!detail::stop_state_register_waiter(state, &waiter)) {
             return false;
         }
-        auto unregister =
-            base::make_defer([&]() noexcept { (void) detail::stop_state_unregister_waiter(state, &waiter, guard.raw_mutex()); });
-        bool pred_ok = false;
-        while (!detail::stop_state_is_requested(state)) {
-            const bool woke = wait_until_raw(*guard.raw_mutex(), deadline);
+        auto unregister = base::make_defer([state, &waiter]() noexcept { detail::stop_state_unregister_waiter(state, &waiter); });
+        for (;;) {
+            inner_mu_.lock();
+            if (detail::stop_state_is_requested(state)) {
+                inner_mu_.unlock();
+                return false;
+            }
+            user_mu->unlock();
+            const bool woke = wait_until_raw(inner_mu_, deadline);
+            inner_mu_.unlock();
+            user_mu->lock();
             if (eval_pred(guard, pred)) {
-                pred_ok = true;
-                break;
+                return true;
             }
             if (!woke) {
-                break;
+                return false;
             }
         }
-        unregister.dismiss();
-        const bool relocked = detail::stop_state_unregister_waiter(state, &waiter, guard.raw_mutex());
-        if (!pred_ok || relocked) {
-            return eval_pred(guard, pred);
-        }
-        return true;
     }
 
     void notify_one() noexcept;
     void notify_all() noexcept;
 
 private:
-    friend bool detail::stop_state_unregister_waiter(detail::StopState *state, detail::StopWaiter *waiter,
-                                                     detail::RawMutex *user_mu) noexcept;
+    friend bool detail::stop_state_request_stop(detail::StopState *state) noexcept;
+    friend void detail::stop_state_unregister_waiter(detail::StopState *state, detail::StopWaiter *waiter) noexcept;
 
     void wait_raw(detail::RawMutex &mu) noexcept;
     [[nodiscard]] bool wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept;
+    void notify_all_raw() noexcept;
 
     [[nodiscard]] static TimePoint deadline_from_timeout(Duration timeout) noexcept {
         const i64 now_ns = SteadyClock::now().since_epoch().as_ns();
@@ -559,6 +579,9 @@ private:
         }
     }
 
+    // Internal leaf mutex (C++20 condition_variable_any design): never acquires any other lock while held,
+    // so stop_source.request_stop() can wake parked waiters without ever touching a user mutex.
+    detail::RawMutex inner_mu_{};
 #if defined(_WIN32)
     alignas(8) unsigned char storage_[8]{};
 #elif defined(__linux__) && defined(__x86_64__)

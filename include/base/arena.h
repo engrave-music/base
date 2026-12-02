@@ -139,7 +139,7 @@ public:
         ++other.reset_gen_;
     }
 
-    [[nodiscard]] void *try_alloc(usize bytes, usize align = default_align) noexcept {
+    [[nodiscard]] void *try_alloc(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         if (bytes == 0 || !is_power_of_two(align)) return nullptr;
 
         if (head_ != nullptr) {
@@ -161,7 +161,7 @@ public:
         return ptr;
     }
 
-    [[nodiscard]] void *alloc(usize bytes, usize align = default_align) noexcept {
+    [[nodiscard]] void *alloc(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(is_power_of_two(align));
         if (bytes == 0) return nullptr;
         void *ptr = try_alloc(bytes, align);
@@ -169,7 +169,7 @@ public:
         return ptr;
     }
 
-    [[nodiscard]] void *try_alloc_zeroed(usize bytes, usize align = default_align) noexcept {
+    [[nodiscard]] void *try_alloc_zeroed(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         void *ptr = try_alloc(bytes, align);
         if (ptr != nullptr) {
             base::mem_set(ptr, 0, bytes);
@@ -177,7 +177,7 @@ public:
         return ptr;
     }
 
-    [[nodiscard]] void *alloc_zeroed(usize bytes, usize align = default_align) noexcept {
+    [[nodiscard]] void *alloc_zeroed(usize bytes, usize align = default_align) noexcept [[clang::lifetimebound]] {
         void *ptr = alloc(bytes, align);
         if (ptr != nullptr) {
             base::mem_set(ptr, 0, bytes);
@@ -187,7 +187,7 @@ public:
 
     template <class T, class... Args>
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_constructible_v<T, Args...>)
-    [[nodiscard]] T *try_make(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+    [[nodiscard]] T *try_make(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) [[clang::lifetimebound]] {
         if constexpr (is_trivially_destructible_v<T>) {
             void *mem = try_alloc(sizeof(T), alignof(T));
             if (mem == nullptr) return nullptr;
@@ -213,7 +213,7 @@ public:
 
     template <class T, class... Args>
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_constructible_v<T, Args...>)
-    [[nodiscard]] T *make(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
+    [[nodiscard]] T *make(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) [[clang::lifetimebound]] {
         if constexpr (is_trivially_destructible_v<T>) {
             void *mem = alloc(sizeof(T), alignof(T));
             return base::construct_at(static_cast<T *>(mem), base::forward<Args>(args)...);
@@ -233,7 +233,7 @@ public:
 
     template <class T>
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_default_constructible_v<T>)
-    [[nodiscard]] Span<T> alloc_array(usize count) noexcept(is_nothrow_default_constructible_v<T>) {
+    [[nodiscard]] Span<T> alloc_array(usize count) noexcept(is_nothrow_default_constructible_v<T>) [[clang::lifetimebound]] {
         if (count == 0) return Span<T>{};
         if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
 
@@ -261,22 +261,24 @@ public:
             }
         } else {
             const Mark before = mark();
-            void *node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
+            void *first_node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            usize constructed = 0;
-            auto unwind = base::make_defer([this, before, arr, &constructed]() noexcept {
-                run_dtors_to(before.dtor_head);
-                for (usize i = constructed; i > 0; --i) {
-                    base::destroy_at(arr + (i - 1));
+            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+            DtorNode *run_node = nullptr;
+            for (usize i = 0; i < count; ++i) {
+                DtorNode *const head_before = dtor_head_;
+                base::construct_at(arr + i);
+                if (run_node != nullptr && dtor_head_ == head_before) {
+                    ++run_node->count;
+                } else {
+                    void *node_mem =
+                        (first_node_mem != nullptr) ? base::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
+                    run_node = base::construct_at(static_cast<DtorNode *>(node_mem),
+                                                  DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr + i), 1});
+                    dtor_head_ = run_node;
                 }
-                rewind(before);
-            });
-            for (; constructed < count; ++constructed) {
-                base::construct_at(arr + constructed);
             }
-            dtor_head_ = base::construct_at(static_cast<DtorNode *>(node_mem),
-                                            DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr), count});
             unwind.dismiss();
             return Span<T>(arr, count);
         }
@@ -285,7 +287,7 @@ public:
     template <class T>
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_trivially_default_constructible_v<T> &&
                  is_trivially_destructible_v<T>)
-    [[nodiscard]] Span<T> alloc_array_uninit(usize count) noexcept {
+    [[nodiscard]] Span<T> alloc_array_uninit(usize count) noexcept [[clang::lifetimebound]] {
         if (count == 0) return Span<T>{};
         if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
         void *mem = alloc(count * sizeof(T), alignof(T));
@@ -294,7 +296,7 @@ public:
 
     template <class T>
         requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_copy_constructible_v<T>)
-    [[nodiscard]] Span<T> copy_slice(Span<const T> src) noexcept(is_nothrow_copy_constructible_v<T>) {
+    [[nodiscard]] Span<T> copy_slice(Span<const T> src) noexcept(is_nothrow_copy_constructible_v<T>) [[clang::lifetimebound]] {
         const usize count = src.size();
         if (count == 0) return Span<T>{};
         if (count > (~usize(0)) / sizeof(T)) base::oom_abort();
@@ -324,34 +326,36 @@ public:
             }
         } else {
             const Mark before = mark();
-            void *node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
+            void *first_node_mem = alloc(sizeof(DtorNode), alignof(DtorNode));
             auto *arr = static_cast<T *>(alloc(count * sizeof(T), alignof(T)));
 
-            usize constructed = 0;
-            auto unwind = base::make_defer([this, before, arr, &constructed]() noexcept {
-                run_dtors_to(before.dtor_head);
-                for (usize i = constructed; i > 0; --i) {
-                    base::destroy_at(arr + (i - 1));
+            auto unwind = base::make_defer([this, before]() noexcept { rewind(before); });
+            DtorNode *run_node = nullptr;
+            for (usize i = 0; i < count; ++i) {
+                DtorNode *const head_before = dtor_head_;
+                base::construct_at(arr + i, src[i]);
+                if (run_node != nullptr && dtor_head_ == head_before) {
+                    ++run_node->count;
+                } else {
+                    void *node_mem =
+                        (first_node_mem != nullptr) ? base::exchange(first_node_mem, nullptr) : alloc(sizeof(DtorNode), alignof(DtorNode));
+                    run_node = base::construct_at(static_cast<DtorNode *>(node_mem),
+                                                  DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr + i), 1});
+                    dtor_head_ = run_node;
                 }
-                rewind(before);
-            });
-            for (; constructed < count; ++constructed) {
-                base::construct_at(arr + constructed, src[constructed]);
             }
-            dtor_head_ = base::construct_at(static_cast<DtorNode *>(node_mem),
-                                            DtorNode{dtor_head_, &destroy_array<T>, static_cast<void *>(arr), count});
             unwind.dismiss();
             return Span<T>(arr, count);
         }
     }
 
-    [[nodiscard]] StrView copy_str(StrView s) noexcept {
+    [[nodiscard]] StrView copy_str(StrView s) noexcept [[clang::lifetimebound]] {
         if (s.empty()) return StrView("", 0);
         const char *dst = copy_cstr(s);
         return StrView(dst, s.size());
     }
 
-    [[nodiscard]] const char *copy_cstr(StrView s) noexcept {
+    [[nodiscard]] const char *copy_cstr(StrView s) noexcept [[clang::lifetimebound]] {
         const usize n = s.size();
         if (n == (~usize(0))) base::oom_abort();
         auto *dst = static_cast<char *>(alloc(n + 1, alignof(char)));

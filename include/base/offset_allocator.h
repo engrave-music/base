@@ -8,20 +8,214 @@ namespace base {
 struct OffsetAllocator;
 
 struct OffsetAlloc {
-    constexpr OffsetAlloc() noexcept = default;
-
     [[nodiscard]] constexpr u32 offset() const noexcept { return offset_; }
 
     friend constexpr bool operator==(const OffsetAlloc &, const OffsetAlloc &) noexcept = default;
 
 private:
     friend struct OffsetAllocator;
+    friend class Optional<OffsetAlloc>;
+
+    static constexpr u32 k_invalid_metadata = 0xffffffffu;
+
+    constexpr OffsetAlloc() noexcept = default;
 
     constexpr OffsetAlloc(u32 offset, u32 metadata) noexcept : offset_(offset), metadata_(metadata) {}
 
-    u32 offset_ = 0xffffffffu;
-    u32 metadata_ = 0xffffffffu;
+    [[nodiscard]] constexpr bool is_niche_empty() const noexcept { return metadata_ == k_invalid_metadata; }
+
+    u32 offset_ = k_invalid_metadata;
+    u32 metadata_ = k_invalid_metadata;
 };
+
+// Niche-optimized Optional<OffsetAlloc> reusing metadata_ == k_invalid_metadata (sizeof == 8).
+template <>
+class Optional<OffsetAlloc> {
+    template <class U>
+    friend class Optional;
+
+public:
+    using value_type = OffsetAlloc;
+
+    constexpr Optional() noexcept = default;
+
+    constexpr Optional(NullOptT) noexcept {}
+
+    constexpr Optional(const Optional &) noexcept = default;
+    constexpr Optional(Optional &&) noexcept = default;
+    constexpr Optional &operator=(const Optional &) noexcept = default;
+    constexpr Optional &operator=(Optional &&) noexcept = default;
+    constexpr ~Optional() noexcept = default;
+
+    constexpr Optional(const OffsetAlloc &val) noexcept : val_(val) {}
+
+    constexpr explicit Optional(InPlaceT, const OffsetAlloc &val) noexcept : val_(val) {}
+
+    constexpr Optional &operator=(NullOptT) noexcept {
+        reset();
+        return *this;
+    }
+
+    constexpr Optional &operator=(const OffsetAlloc &val) noexcept {
+        val_ = val;
+        return *this;
+    }
+
+    [[nodiscard]] constexpr bool has_value() const noexcept { return !val_.is_niche_empty(); }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_value(); }
+
+    [[nodiscard]] constexpr OffsetAlloc *operator->() noexcept {
+        detail::debug_assert(has_value());
+        return base::addressof(val_);
+    }
+
+    [[nodiscard]] constexpr const OffsetAlloc *operator->() const noexcept {
+        detail::debug_assert(has_value());
+        return base::addressof(val_);
+    }
+
+    [[nodiscard]] constexpr OffsetAlloc &operator*() & noexcept {
+        detail::debug_assert(has_value());
+        return val_;
+    }
+
+    [[nodiscard]] constexpr const OffsetAlloc &operator*() const & noexcept {
+        detail::debug_assert(has_value());
+        return val_;
+    }
+
+    [[nodiscard]] constexpr OffsetAlloc &&operator*() && noexcept {
+        detail::debug_assert(has_value());
+        return base::move(val_);
+    }
+
+    [[nodiscard]] constexpr const OffsetAlloc &&operator*() const && noexcept {
+        detail::debug_assert(has_value());
+        return base::move(val_);
+    }
+
+    [[nodiscard]] constexpr OffsetAlloc &value() & noexcept {
+        if (!has_value()) __builtin_trap();
+        return val_;
+    }
+
+    [[nodiscard]] constexpr const OffsetAlloc &value() const & noexcept {
+        if (!has_value()) __builtin_trap();
+        return val_;
+    }
+
+    [[nodiscard]] constexpr OffsetAlloc &&value() && noexcept {
+        if (!has_value()) __builtin_trap();
+        return base::move(val_);
+    }
+
+    [[nodiscard]] constexpr const OffsetAlloc &&value() const && noexcept {
+        if (!has_value()) __builtin_trap();
+        return base::move(val_);
+    }
+
+    template <class U>
+        requires(is_convertible_v<U &&, OffsetAlloc>)
+    [[nodiscard]] constexpr OffsetAlloc value_or(U &&default_val) const noexcept {
+        return has_value() ? val_ : static_cast<OffsetAlloc>(base::forward<U>(default_val));
+    }
+
+    template <class F>
+        requires(Invocable<F> && is_convertible_v<invoke_result_t<F>, OffsetAlloc>)
+    [[nodiscard]] constexpr OffsetAlloc value_or_else(F &&f) const {
+        return has_value() ? val_ : static_cast<OffsetAlloc>(base::invoke(base::forward<F>(f)));
+    }
+
+    [[nodiscard]] constexpr Optional take() noexcept {
+        Optional out = *this;
+        reset();
+        return out;
+    }
+
+    constexpr OffsetAlloc &emplace(const OffsetAlloc &val) noexcept {
+        val_ = val;
+        return val_;
+    }
+
+    constexpr void reset() noexcept { val_ = OffsetAlloc{}; }
+
+    constexpr void swap(Optional &other) noexcept { base::swap(val_, other.val_); }
+
+    template <class F>
+    [[nodiscard]] constexpr auto and_then(F &&f) & {
+        using Result = remove_cvref_t<invoke_result_t<F, OffsetAlloc &>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return has_value() ? base::invoke(base::forward<F>(f), val_) : Result{};
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto and_then(F &&f) const & {
+        using Result = remove_cvref_t<invoke_result_t<F, const OffsetAlloc &>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return has_value() ? base::invoke(base::forward<F>(f), val_) : Result{};
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto and_then(F &&f) && {
+        using Result = remove_cvref_t<invoke_result_t<F, OffsetAlloc &&>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return has_value() ? base::invoke(base::forward<F>(f), base::move(val_)) : Result{};
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto and_then(F &&f) const && {
+        using Result = remove_cvref_t<invoke_result_t<F, const OffsetAlloc &&>>;
+        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a base::Optional");
+        return has_value() ? base::invoke(base::forward<F>(f), base::move(val_)) : Result{};
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto transform(F &&f) & {
+        using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &>>;
+        if (!has_value()) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), val_);
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto transform(F &&f) const & {
+        using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &>>;
+        if (!has_value()) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), val_);
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto transform(F &&f) && {
+        using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &&>>;
+        if (!has_value()) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(val_));
+    }
+
+    template <class F>
+    [[nodiscard]] constexpr auto transform(F &&f) const && {
+        using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &&>>;
+        if (!has_value()) return Optional<U>{};
+        return Optional<U>(detail::OptionalTransformTag{}, base::forward<F>(f), base::move(val_));
+    }
+
+    template <class F>
+        requires(Invocable<F>)
+    [[nodiscard]] constexpr Optional or_else(F &&f) const {
+        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
+                      "Optional::or_else callback must return the same Optional type");
+        return has_value() ? *this : base::invoke(base::forward<F>(f));
+    }
+
+private:
+    template <class F, class Arg>
+    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Arg &&arg)
+        : val_(base::invoke(base::forward<F>(f), base::forward<Arg>(arg))) {}
+
+    OffsetAlloc val_{};
+};
+
+static_assert(sizeof(Optional<OffsetAlloc>) == sizeof(OffsetAlloc), "Optional<OffsetAlloc> must be niche-optimized to 8 bytes");
+static_assert(is_trivially_copyable_v<Optional<OffsetAlloc>>, "Optional<OffsetAlloc> must be trivially copyable");
 
 struct OffsetAllocReport {
     u32 total_free_space = 0;
@@ -77,7 +271,7 @@ private:
     static constexpr u32 k_top_bins_index_shift = 3;
     static constexpr u32 k_leaf_bins_index_mask = 0x7u;
     static constexpr u32 k_num_leaf_bins = k_num_top_bins * k_bins_per_leaf;
-    static constexpr u32 k_unused = 0xffffffffu;
+    static constexpr u32 k_unused = OffsetAlloc::k_invalid_metadata;
 
     u32 insert_node_into_bin(u32 size, u32 data_offset) noexcept;
     void remove_node_from_bin(u32 node_index) noexcept;

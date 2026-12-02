@@ -1155,7 +1155,11 @@ bool decode_kv_map_field_text(JsonReader &r, Field &out, bool allow_duplicate, J
         using Inner = typename Field::value_type;
         static_assert(KvMapSequenceLike<Inner>, "json_kv_map requires a sequence of string-keyed pairs");
         r.skip_ws();
-        if (!reject_null && r.peek() == JsonToken::Null) {
+        if (r.peek() == JsonToken::Null) {
+            if (reject_null) {
+                set_decode_error(err, JsonErrorCode::ExpectedObject, r.offset(), "expected JSON object");
+                return false;
+            }
             if (!r.read_null()) {
                 copy_reader_error(r, err);
                 return false;
@@ -1195,7 +1199,15 @@ bool decode_kv_map_field_dom(JsonRef ref, Field &out, bool allow_duplicate, Json
     if constexpr (OptionalLike<Field>) {
         using Inner = typename Field::value_type;
         static_assert(KvMapSequenceLike<Inner>, "json_kv_map requires a sequence of string-keyed pairs");
-        if (ref.is_missing() || (!reject_null && ref.is_null())) {
+        if (ref.is_missing()) {
+            out.reset();
+            return true;
+        }
+        if (ref.is_null()) {
+            if (reject_null) {
+                set_decode_error(err, JsonErrorCode::ExpectedObject, 0, "expected JSON object");
+                return false;
+            }
             out.reset();
             return true;
         }
@@ -1387,10 +1399,66 @@ consteval StrView struct_field_wire_name() noexcept {
     }
 }
 
+template <class Inner>
+void set_reject_null_error(JsonDecodeError &err, usize offset) {
+    using U = remove_cvref_t<Inner>;
+    if constexpr (HasJsonCodec<U>) {
+        if constexpr (requires { JsonCodec<U>::json_kind_mask; }) {
+            constexpr JsonKindMask mask = static_cast<JsonKindMask>(JsonCodec<U>::json_kind_mask);
+            if constexpr ((mask & JsonKindMask::Null) != JsonKindMask::None) {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, offset, "unexpected null");
+            } else if constexpr (mask == JsonKindMask::Bool) {
+                set_decode_error(err, JsonErrorCode::ExpectedBool, offset, "expected boolean");
+            } else if constexpr (mask == JsonKindMask::Number) {
+                set_decode_error(err, JsonErrorCode::ExpectedNumber, offset, "expected number");
+            } else if constexpr (mask == JsonKindMask::String) {
+                set_decode_error(err, JsonErrorCode::ExpectedString, offset, "expected string");
+            } else if constexpr (mask == JsonKindMask::Array) {
+                set_decode_error(err, JsonErrorCode::ExpectedArray, offset, "expected array");
+            } else if constexpr (mask == JsonKindMask::Object) {
+                set_decode_error(err, JsonErrorCode::ExpectedObject, offset, "expected JSON object");
+            } else {
+                set_decode_error(err, JsonErrorCode::ConstraintViolated, offset, "unexpected null");
+            }
+        } else {
+            set_decode_error(err, JsonErrorCode::ConstraintViolated, offset, "unexpected null");
+        }
+    } else if constexpr (SameAs<U, bool>) {
+        set_decode_error(err, JsonErrorCode::ExpectedBool, offset, "expected boolean");
+    } else if constexpr (JsonInteger<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedInt, offset, "expected integer");
+    } else if constexpr (FloatingPoint<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedNumber, offset, "expected number");
+    } else if constexpr (StringLike<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedString, offset, "expected string");
+    } else if constexpr (is_base_array_v<U> || DynamicSequenceLike<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedArray, offset, "expected array");
+    } else if constexpr (is_json_kv_map_v<U> || JsonStructLike<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedObject, offset, "expected JSON object");
+    } else if constexpr (HasJsonEnum<U>) {
+        using KeyT = remove_cvref_t<decltype(JsonEnum<U>::table[0].first)>;
+        if constexpr (ConvertibleTo<KeyT, StrView>) {
+            set_decode_error(err, JsonErrorCode::ExpectedString, offset, "expected string");
+        } else {
+            set_decode_error(err, JsonErrorCode::ExpectedInt, offset, "expected integer");
+        }
+    } else if constexpr (VariantLike<U> && HasMetaTag<U>) {
+        set_decode_error(err, JsonErrorCode::ExpectedObject, offset, "expected JSON object");
+    } else {
+        set_decode_error(err, JsonErrorCode::ConstraintViolated, offset, "unexpected null");
+    }
+}
+
 template <OptionalLike Opt>
 bool decode_optional_non_null_text(JsonReader &r, Opt &out, JsonDecodeError &err) {
+    using Inner = typename Opt::value_type;
+    r.skip_ws();
+    if (r.peek() == JsonToken::Null) {
+        set_reject_null_error<Inner>(err, r.offset());
+        return false;
+    }
     if constexpr (requires {
-                      { out.emplace() } -> ConvertibleTo<typename Opt::value_type &>;
+                      { out.emplace() } -> ConvertibleTo<Inner &>;
                   }) {
         auto &inner = out.emplace();
         if (!decode_value_text(r, inner, err)) {
@@ -1399,7 +1467,7 @@ bool decode_optional_non_null_text(JsonReader &r, Opt &out, JsonDecodeError &err
         }
         return true;
     } else {
-        typename Opt::value_type inner{};
+        Inner inner{};
         if (!decode_value_text(r, inner, err)) return false;
         out.emplace(base::move(inner));
         return true;
@@ -1408,11 +1476,16 @@ bool decode_optional_non_null_text(JsonReader &r, Opt &out, JsonDecodeError &err
 
 template <OptionalLike Opt>
 bool decode_optional_non_null_dom(JsonRef ref, Opt &out, JsonDecodeError &err) {
+    using Inner = typename Opt::value_type;
     if (ref.is_missing()) {
         out.reset();
         return true;
     }
-    typename Opt::value_type inner{};
+    if (ref.is_null()) {
+        set_reject_null_error<Inner>(err, 0);
+        return false;
+    }
+    Inner inner{};
     if (!decode_value_dom(ref, inner, err)) return false;
     out.emplace(base::move(inner));
     return true;

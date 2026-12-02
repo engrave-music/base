@@ -29,6 +29,7 @@ struct ThreadId {
 
     friend constexpr bool operator>=(ThreadId a, ThreadId b) noexcept { return a.value_ >= b.value_; }
 
+private:
     u64 value_ = 0;
 };
 
@@ -45,6 +46,7 @@ struct ThreadStartResult {
 };
 
 ThreadStartResult thread_spawn(ThreadTask *task) noexcept;
+[[nodiscard]] bool thread_spawn_detached(ThreadTask *task) noexcept;
 void thread_join(u64 handle) noexcept;
 u32 thread_hardware_concurrency() noexcept;
 
@@ -117,6 +119,26 @@ struct Thread {
         return opt;
     }
 
+    // Explicit fire-and-forget factory for detached threads (e.g. exit watchdogs).
+    // Returns true if the OS thread was spawned; false on allocation or OS spawn failure.
+    template <class Fn>
+        requires(!SameAs<remove_cvref_t<Fn>, Thread> && Invocable<decay_t<Fn>>)
+    [[nodiscard]] static bool spawn_detached(Fn &&fn) {
+        using Payload = detail::ThreadPayload<decay_t<Fn>, false>;
+        void *mem = base::alloc_bytes(sizeof(Payload), alignof(Payload));
+        if (!mem) return false;
+        auto alloc_guard = base::make_defer([&]() noexcept { base::free_bytes(mem, sizeof(Payload), alignof(Payload)); });
+        auto *payload = base::construct_at(static_cast<Payload *>(mem), base::forward<Fn>(fn), StopToken{});
+        alloc_guard.dismiss();
+
+        if (!detail::thread_spawn_detached(payload)) {
+            base::destroy_at(payload);
+            base::free_bytes(payload, sizeof(Payload), alignof(Payload));
+            return false;
+        }
+        return true;
+    }
+
     Thread(const Thread &) = delete;
     Thread &operator=(const Thread &) = delete;
 
@@ -179,9 +201,9 @@ private:
         using Payload = detail::ThreadPayload<DecayedFn, TakesStopToken>;
         StopSource src = StopSource::none();
         if constexpr (TakesStopToken) {
-            detail::StopState *ss = detail::try_make_stop_state();
-            if (!ss) return false;
-            src = StopSource(ss);
+            Optional<StopSource> created = StopSource::try_create();
+            if (!created.has_value()) return false;
+            src = base::move(*created);
         }
 
         void *mem = base::alloc_bytes(sizeof(Payload), alignof(Payload));

@@ -98,6 +98,51 @@ struct CustomRefWrap {
     constexpr operator T &() const noexcept { return *ptr; }
 };
 
+template <class Opt, class U>
+concept CanFnValueOr = requires(const Opt &o, U &&u) { o.value_or(base::forward<U>(u)); };
+
+template <class Opt, class F>
+concept CanFnValueOrElse = requires(const Opt &o, F &&f) { o.value_or_else(base::forward<F>(f)); };
+
+struct CapturingClosure {
+    int k = 1;
+
+    int operator()(int x) const noexcept { return x + k; }
+};
+
+struct ReturnsClosureByValue {
+    int k = 2;
+
+    CapturingClosure operator()() const noexcept { return CapturingClosure{k}; }
+};
+
+struct ReturnsClosureRef {
+    CapturingClosure *target;
+
+    CapturingClosure &operator()() const noexcept { return *target; }
+};
+
+struct ReturnsFnRef {
+    CapturingClosure *target;
+
+    base::FnRef<int(int) const noexcept> operator()() const noexcept { return *target; }
+};
+
+struct ReturnsFnPtr {
+    int (*operator()() const noexcept)(int, int) noexcept { return &free_add; }
+};
+
+// Optional<FnRef>::value_or / value_or_else reject by-value prvalue closures that would dangle on return.
+static_assert(!CanFnValueOr<base::Optional<base::FnRef<int(int)>>, CapturingClosure>);
+static_assert(!CanFnValueOr<base::Optional<base::FnRef<int(int)>>, CapturingClosure &&>);
+static_assert(CanFnValueOr<base::Optional<base::FnRef<int(int)>>, CapturingClosure &>);
+static_assert(CanFnValueOr<base::Optional<base::FnRef<int(int)>>, base::FnRef<int(int)>>);
+static_assert(CanFnValueOr<base::Optional<base::FnRef<int(int, int)>>, int (*)(int, int) noexcept>);
+static_assert(!CanFnValueOrElse<base::Optional<base::FnRef<int(int)>>, ReturnsClosureByValue>);
+static_assert(CanFnValueOrElse<base::Optional<base::FnRef<int(int)>>, ReturnsClosureRef>);
+static_assert(CanFnValueOrElse<base::Optional<base::FnRef<int(int)>>, ReturnsFnRef>);
+static_assert(CanFnValueOrElse<base::Optional<base::FnRef<int(int, int)>>, ReturnsFnPtr>);
+
 consteval int consteval_optional_fn_ref_checks() {
     base::Optional<base::FnRef<int(int, int) const noexcept>> empty;
     if (empty.has_value() || static_cast<bool>(empty) || empty != base::nullopt) return -1;
@@ -299,8 +344,19 @@ constexpr bool constexpr_algo_checks() {
     if (base::find_index_if(arr.as_span(), [](int x) { return x > 100; }).has_value()) return false;
     const auto arr_copy = arr;
     if (!base::equal(arr.as_span(), arr_copy.as_span())) return false;
+    if (!base::equal(arr.span(), arr_copy.span())) return false;
     if (base::equal(arr.as_span(), arr_copy.as_span().first(5))) return false;
     if (!base::equal(arr.as_span().first(4), base::Span<const int>(arr_copy.data(), 4), [](int a, int b) { return a == b; })) return false;
+
+    // Array::get returns Optional<T &> / Optional<const T &>.
+    base::Optional<int &> g0 = arr.get(0);
+    base::Optional<const int &> cg19 = arr_copy.get(19);
+    if (!g0 || *g0 != 0 || !cg19 || *cg19 != 19 || arr.get(20).has_value() || arr_copy.get(20).has_value()) return false;
+    *g0 = 100;
+    if (arr[0] != 100) return false;
+    *g0 = 0;
+    base::Array<int, 0> zero_arr{};
+    if (zero_arr.get(0).has_value() || !zero_arr.span().empty()) return false;
     base::reverse(arr.as_span());
     if (arr[0] != 19 || arr[19] != 0) return false;
     base::stable_sort(arr.as_span());

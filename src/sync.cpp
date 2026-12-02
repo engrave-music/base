@@ -23,8 +23,8 @@ namespace base {
 
 static_assert(sizeof(SRWLOCK) <= sizeof(detail::RawMutex));
 static_assert(alignof(SRWLOCK) <= alignof(detail::RawMutex));
-static_assert(sizeof(CONDITION_VARIABLE) <= sizeof(CondVar));
-static_assert(alignof(CONDITION_VARIABLE) <= alignof(CondVar));
+static_assert(sizeof(CONDITION_VARIABLE) <= 8);
+static_assert(alignof(CONDITION_VARIABLE) <= 8);
 
 namespace {
 
@@ -87,16 +87,30 @@ bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept 
     }
 }
 
-void CondVar::notify_one() noexcept { WakeConditionVariable(as_cv(storage_)); }
+void CondVar::notify_one() noexcept {
+    inner_mu_.lock();
+    inner_mu_.unlock();
+    WakeConditionVariable(as_cv(storage_));
+}
 
-void CondVar::notify_all() noexcept { WakeAllConditionVariable(as_cv(storage_)); }
+void CondVar::notify_all() noexcept {
+    inner_mu_.lock();
+    inner_mu_.unlock();
+    WakeAllConditionVariable(as_cv(storage_));
+}
+
+void CondVar::notify_all_raw() noexcept { WakeAllConditionVariable(as_cv(storage_)); }
 
 #else
 
 static_assert(sizeof(pthread_mutex_t) <= sizeof(detail::RawMutex));
 static_assert(alignof(pthread_mutex_t) <= alignof(detail::RawMutex));
-static_assert(sizeof(pthread_cond_t) <= sizeof(CondVar));
-static_assert(alignof(pthread_cond_t) <= alignof(CondVar));
+#if defined(__linux__) && defined(__x86_64__)
+static_assert(sizeof(pthread_cond_t) <= 48);
+#else
+static_assert(sizeof(pthread_cond_t) <= 64);
+#endif
+static_assert(alignof(pthread_cond_t) <= 8);
 
 namespace {
 
@@ -157,9 +171,19 @@ bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept 
     return rc != ETIMEDOUT;
 }
 
-void CondVar::notify_one() noexcept { pthread_cond_signal(as_pc(storage_)); }
+void CondVar::notify_one() noexcept {
+    inner_mu_.lock();
+    inner_mu_.unlock();
+    pthread_cond_signal(as_pc(storage_));
+}
 
-void CondVar::notify_all() noexcept { pthread_cond_broadcast(as_pc(storage_)); }
+void CondVar::notify_all() noexcept {
+    inner_mu_.lock();
+    inner_mu_.unlock();
+    pthread_cond_broadcast(as_pc(storage_));
+}
+
+void CondVar::notify_all_raw() noexcept { pthread_cond_broadcast(as_pc(storage_)); }
 
 #endif
 
@@ -197,7 +221,6 @@ void stop_state_release(StopState *state) noexcept {
 bool stop_state_is_requested(const StopState *state) noexcept { return __atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE) != 0u; }
 
 bool stop_state_register_waiter(StopState *state, StopWaiter *waiter) noexcept {
-    // Caller holds waiter->user_mu; lock order is strictly user_mu -> state->mu.
     state->mu.lock();
     if (__atomic_load_n(&state->stop_requested, __ATOMIC_ACQUIRE) != 0u) {
         state->mu.unlock();
@@ -215,8 +238,7 @@ bool stop_state_register_waiter(StopState *state, StopWaiter *waiter) noexcept {
     return true;
 }
 
-bool stop_state_unregister_waiter(StopState *state, StopWaiter *waiter, RawMutex *user_mu) noexcept {
-    // Caller holds user_mu; lock order is strictly user_mu -> state->mu.
+void stop_state_unregister_waiter(StopState *state, StopWaiter *waiter) noexcept {
     state->mu.lock();
     if (waiter->linked) {
         if (waiter->prev != nullptr) {
@@ -231,22 +253,15 @@ bool stop_state_unregister_waiter(StopState *state, StopWaiter *waiter, RawMutex
         waiter->next = nullptr;
         waiter->linked = false;
         state->mu.unlock();
-        return false;
+        return;
     }
-    if (!waiter->notifying) {
-        state->mu.unlock();
-        return false;
-    }
-    // request_stop() popped this waiter and is notifying outside state->mu (locking user_mu).
-    // Release user_mu while waiting on done_cv so request_stop() can complete without deadlock,
-    // then re-acquire user_mu after releasing state->mu so lock order never inverts.
-    user_mu->unlock();
+    // Wait until any in-flight stop_state_request_stop() finishes touching waiter->inner_mu / waiter->cv.
+    // Because request_stop() only locks leaf inner_mu (never any user mutex), waiting here under state->mu
+    // cannot deadlock even while the caller holds user_mu.
     while (waiter->notifying) {
         state->done_cv.wait_raw(state->mu);
     }
     state->mu.unlock();
-    user_mu->lock();
-    return true;
 }
 
 bool stop_state_request_stop(StopState *state) noexcept {
@@ -264,19 +279,19 @@ bool stop_state_request_stop(StopState *state) noexcept {
         w->next = nullptr;
         w->linked = false;
         w->notifying = true;
-        RawMutex *const um = w->user_mu;
+        RawMutex *const inner_mu = w->inner_mu;
         CondVar *const cv = w->cv;
         state->mu.unlock();
 
-        // Synchronize with the waiter's release of user_mu inside CondVar::wait_raw before waking,
-        // without holding state->mu so user_mu -> state->mu lock order is never inverted.
-        um->lock();
-        um->unlock();
-        cv->notify_all();
+        // Synchronize via CondVar's leaf inner_mu (never any user mutex!) to eliminate lost wakeups
+        // and self-deadlock/ABBA when request_stop() is called while holding a user mutex.
+        inner_mu->lock();
+        inner_mu->unlock();
+        cv->notify_all_raw();
 
         state->mu.lock();
         w->notifying = false;
-        state->done_cv.notify_all();
+        state->done_cv.notify_all_raw();
     }
     state->mu.unlock();
     return true;

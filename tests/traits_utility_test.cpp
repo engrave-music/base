@@ -294,6 +294,11 @@ TEST(TraitsUtilityTest, IgnoreAndConstructDestroyAt) {
     EXPECT_EQ(p->val, 123);
     base::destroy_at(p);
     EXPECT_EQ(alive, 0);
+
+    alignas(int) unsigned char const_buf[sizeof(int)];
+    const int *cp = base::construct_at(reinterpret_cast<const int *>(const_buf), 456);
+    EXPECT_EQ(*cp, 456);
+    base::destroy_at(cp);
 }
 
 } // namespace

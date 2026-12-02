@@ -24,7 +24,7 @@ struct BoundedSpanSink {
         }
     }
 
-    void append(usize count, char ch) noexcept {
+    void append_repeated(char ch, usize count) noexcept {
         if (count == 0) return;
         if (!overflow && count <= cap - len) {
             __builtin_memset(data + len, static_cast<unsigned char>(ch), count);
@@ -86,48 +86,42 @@ void emit_aligned(Sink &out, StrView prefix, StrView body, const FormatSpec &spe
         if (spec.align == '<') {
             out.append(prefix);
             out.append(body);
-            out.append(pad, spec.fill);
+            out.append_repeated(spec.fill, pad);
         } else if (spec.align == '>') {
-            out.append(pad, spec.fill);
+            out.append_repeated(spec.fill, pad);
             out.append(prefix);
             out.append(body);
         } else { // '^'
             const usize left_pad = pad / 2;
             const usize right_pad = pad - left_pad;
-            out.append(left_pad, spec.fill);
+            out.append_repeated(spec.fill, left_pad);
             out.append(prefix);
             out.append(body);
-            out.append(right_pad, spec.fill);
+            out.append_repeated(spec.fill, right_pad);
         }
         return;
     }
 
     if (spec.zero_pad && allow_zero_pad) {
         out.append(prefix);
-        out.append(pad, '0');
+        out.append_repeated('0', pad);
         out.append(body);
         return;
     }
 
     if (default_right) {
-        out.append(pad, spec.fill);
+        out.append_repeated(spec.fill, pad);
         out.append(prefix);
         out.append(body);
     } else {
         out.append(prefix);
         out.append(body);
-        out.append(pad, spec.fill);
+        out.append_repeated(spec.fill, pad);
     }
 }
 
 template <class Sink>
 void format_uint_impl(Sink &out, u64 mag, bool neg, const FormatSpec &spec) {
-    if (spec.type == 'c') {
-        const char ch = static_cast<char>(mag);
-        emit_aligned(out, StrView(), StrView(&ch, 1), spec, false, false);
-        return;
-    }
-
     u32 radix = 10;
     bool upper = false;
     switch (spec.type) {
@@ -185,6 +179,11 @@ void format_uint_impl(Sink &out, u64 mag, bool neg, const FormatSpec &spec) {
 
 template <class Sink>
 void format_i64(Sink &out, i64 val, const FormatSpec &spec) {
+    if (spec.type == 'c') {
+        const char ch = static_cast<char>(val);
+        emit_aligned(out, StrView(), StrView(&ch, 1), spec, false, false);
+        return;
+    }
     const bool neg = val < 0;
     // Unsigned negation avoids signed overflow UB for INT64_MIN.
     const u64 mag = neg ? (0ULL - static_cast<u64>(val)) : static_cast<u64>(val);
@@ -193,6 +192,11 @@ void format_i64(Sink &out, i64 val, const FormatSpec &spec) {
 
 template <class Sink>
 void format_u64(Sink &out, u64 val, const FormatSpec &spec) {
+    if (spec.type == 'c') {
+        const char ch = static_cast<char>(val);
+        emit_aligned(out, StrView(), StrView(&ch, 1), spec, false, false);
+        return;
+    }
     format_uint_impl(out, val, false, spec);
 }
 
@@ -234,6 +238,27 @@ void format_ptr(Sink &out, const void *ptr, const FormatSpec &spec) {
 }
 
 template <class Sink>
+void emit_shortest_float_body(Sink &out, StrView prefix, StrView raw, const FormatSpec &spec) {
+    if (spec.alt && !raw.find('.').has_value()) {
+        char alt_buf[kMaxFloatChars + 2];
+        const Optional<usize> exp_pos = raw.find('e');
+        if (!exp_pos.has_value()) {
+            __builtin_memcpy(alt_buf, raw.data(), raw.size());
+            alt_buf[raw.size()] = '.';
+            emit_aligned(out, prefix, StrView(alt_buf, raw.size() + 1), spec, true, true);
+        } else {
+            const usize ep = *exp_pos;
+            __builtin_memcpy(alt_buf, raw.data(), ep);
+            alt_buf[ep] = '.';
+            __builtin_memcpy(alt_buf + ep + 1, raw.data() + ep, raw.size() - ep);
+            emit_aligned(out, prefix, StrView(alt_buf, raw.size() + 1), spec, true, true);
+        }
+        return;
+    }
+    emit_aligned(out, prefix, raw, spec, true, true);
+}
+
+template <class Sink>
 void format_f64(Sink &out, double val, const FormatSpec &spec) {
     const u64 bits = __builtin_bit_cast(u64, val);
     const bool neg = (bits >> 63) != 0;
@@ -266,27 +291,10 @@ void format_f64(Sink &out, double val, const FormatSpec &spec) {
         spec.type == 'f' || spec.type == 'F' || spec.type == 'e' || spec.type == 'E' || spec.type == 'g' || spec.type == 'G';
 
     if (!has_float_type && spec.precision < 0) {
-        // Shortest round-trip general formatting via Zmij.
+        // Shortest round-trip general formatting via Zmij f64.
         char stack_buf[kMaxFloatChars];
         char *end_written = detail::charconv::write_f64_to(stack_buf, abs_val);
-        const StrView raw(stack_buf, static_cast<usize>(end_written - stack_buf));
-        if (spec.alt && !raw.find('.').has_value()) {
-            char alt_buf[kMaxFloatChars + 2];
-            const Optional<usize> exp_pos = raw.find('e');
-            if (!exp_pos.has_value()) {
-                __builtin_memcpy(alt_buf, raw.data(), raw.size());
-                alt_buf[raw.size()] = '.';
-                emit_aligned(out, prefix, StrView(alt_buf, raw.size() + 1), spec, true, true);
-            } else {
-                const usize ep = *exp_pos;
-                __builtin_memcpy(alt_buf, raw.data(), ep);
-                alt_buf[ep] = '.';
-                __builtin_memcpy(alt_buf + ep + 1, raw.data() + ep, raw.size() - ep);
-                emit_aligned(out, prefix, StrView(alt_buf, raw.size() + 1), spec, true, true);
-            }
-            return;
-        }
-        emit_aligned(out, prefix, raw, spec, true, true);
+        emit_shortest_float_body(out, prefix, StrView(stack_buf, static_cast<usize>(end_written - stack_buf)), spec);
         return;
     }
 
@@ -328,13 +336,56 @@ void format_f64(Sink &out, double val, const FormatSpec &spec) {
 }
 
 template <class Sink>
+void format_f32(Sink &out, f32 val, const FormatSpec &spec) {
+    const bool has_float_type =
+        spec.type == 'f' || spec.type == 'F' || spec.type == 'e' || spec.type == 'E' || spec.type == 'g' || spec.type == 'G';
+    if (has_float_type || spec.precision >= 0) {
+        // Explicit precision/type formats the exact real value; binary32 -> binary64 widening is lossless.
+        format_f64(out, static_cast<f64>(val), spec);
+        return;
+    }
+
+    const u32 bits = __builtin_bit_cast(u32, val);
+    const bool neg = (bits >> 31) != 0;
+    const u32 exp_bits = (bits >> 23) & 0xFFu;
+    const u32 sig_bits = bits & ((u32{1} << 23) - 1u);
+
+    char prefix_buf[2];
+    usize prefix_len = 0;
+    if (neg) {
+        prefix_buf[prefix_len++] = '-';
+    } else if (spec.sign == '+') {
+        prefix_buf[prefix_len++] = '+';
+    } else if (spec.sign == ' ') {
+        prefix_buf[prefix_len++] = ' ';
+    }
+    const StrView prefix(prefix_buf, prefix_len);
+
+    if (exp_bits == 0xFFu) {
+        if (sig_bits != 0) {
+            emit_aligned(out, prefix, StrView("nan"), spec, true, false);
+        } else {
+            emit_aligned(out, prefix, StrView("inf"), spec, true, false);
+        }
+        return;
+    }
+
+    // Shortest round-trip binary32 formatting via Zmij f32 (e.g. 0.1f -> "0.1").
+    const f32 abs_val = __builtin_bit_cast(f32, bits & 0x7FFFFFFFu);
+    char stack_buf[kMaxFloatChars];
+    char *end_written = detail::charconv::write_f32_to(stack_buf, abs_val);
+    emit_shortest_float_body(out, prefix, StrView(stack_buf, static_cast<usize>(end_written - stack_buf)), spec);
+}
+
+template <class Sink>
 void format_arg(Sink &out, const detail::FormatArg &arg, const FormatSpec &spec) {
     switch (arg.kind) {
         case detail::FormatArg::Kind::Bool: format_bool(out, arg.b, spec); break;
         case detail::FormatArg::Kind::Char: format_char(out, arg.c, spec); break;
         case detail::FormatArg::Kind::I64: format_i64(out, arg.i, spec); break;
         case detail::FormatArg::Kind::U64: format_u64(out, arg.u, spec); break;
-        case detail::FormatArg::Kind::F64: format_f64(out, arg.f, spec); break;
+        case detail::FormatArg::Kind::F32: format_f32(out, arg.f32_val, spec); break;
+        case detail::FormatArg::Kind::F64: format_f64(out, arg.f64_val, spec); break;
         case detail::FormatArg::Kind::Str: format_str(out, arg.s, spec); break;
         case detail::FormatArg::Kind::Ptr: format_ptr(out, arg.p, spec); break;
         case detail::FormatArg::Kind::Custom: emit_custom(out, arg.custom, spec); break;
@@ -372,8 +423,9 @@ bool args_alias_span(Span<char> buf, StrView fmt, Span<const detail::FormatArg> 
         if (arg.kind == detail::FormatArg::Kind::Str) {
             if (range_aliases_memory(arg.s.data(), arg.s.size(), lo, hi)) return true;
         } else if (arg.kind == detail::FormatArg::Kind::Custom) {
-            const uptr cp = reinterpret_cast<uptr>(arg.custom.ptr);
-            if (cp >= lo && cp < hi) return true;
+            // A custom Formatter<T> may indirectly reference bytes inside buf (e.g. a C-string member),
+            // so always stage output in a temporary StrBuf before copying into buf.
+            return true;
         }
     }
     return false;

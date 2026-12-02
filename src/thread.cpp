@@ -43,6 +43,16 @@ ThreadStartResult thread_spawn(ThreadTask *task) noexcept {
     return ThreadStartResult{static_cast<u64>(handle), ThreadId(static_cast<u64>(tid)), true};
 }
 
+bool thread_spawn_detached(ThreadTask *task) noexcept {
+    unsigned tid = 0;
+    const uptr handle = _beginthreadex(nullptr, 0, &win_thread_entry, task, 0, &tid);
+    if (handle == 0) {
+        return false;
+    }
+    CloseHandle(reinterpret_cast<HANDLE>(handle));
+    return true;
+}
+
 void thread_join(u64 handle) noexcept {
     HANDLE h = reinterpret_cast<HANDLE>(static_cast<uptr>(handle));
     WaitForSingleObject(h, INFINITE);
@@ -118,6 +128,18 @@ ThreadStartResult thread_spawn(ThreadTask *task) noexcept {
     }
     const u64 encoded = encode_pthread(pt);
     return ThreadStartResult{encoded, ThreadId(encoded), true};
+}
+
+bool thread_spawn_detached(ThreadTask *task) noexcept {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return false;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t pt{};
+    const int rc = pthread_create(&pt, &attr, &posix_thread_entry, task);
+    pthread_attr_destroy(&attr);
+    return rc == 0;
 }
 
 void thread_join(u64 handle) noexcept { pthread_join(decode_pthread(handle), nullptr); }

@@ -893,10 +893,10 @@ TEST(JsonWriterTest, EscapingUtf8RepairNumbersAndRaw) {
         auto pad_to_exact_cap = [](base::StrBuf &buf) {
             // Ensure heap buffer is filled right to capacity so the next pushed byte reallocates.
             if (buf.size() <= base::String::sso_capacity) {
-                buf.append(base::String::sso_capacity + 1 - buf.size(), ' ');
+                buf.append_repeated(' ', base::String::sso_capacity + 1 - buf.size());
             }
             const base::usize rem = buf.str().capacity() - buf.size();
-            if (rem > 0) buf.append(rem, ' ');
+            if (rem > 0) buf.append_repeated(' ', rem);
             ASSERT_EQ(buf.size(), buf.str().capacity());
         };
 
@@ -1831,7 +1831,7 @@ TEST(JsonBoundaryTest, SwarBoundariesAllOffsetsAndLengths) {
     for (base::usize spaces = 0; spaces <= 25; ++spaces) {
         base::String doc = base::String::repeated(' ', spaces);
         doc.append("42");
-        doc.append(spaces, ' ');
+        doc.append_repeated(' ', spaces);
         base::JsonReader r(doc.view());
         base::i64 v = 0;
         ASSERT_TRUE(r.read_i64(v)) << "spaces=" << spaces;

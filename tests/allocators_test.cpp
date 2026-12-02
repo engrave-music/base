@@ -38,7 +38,11 @@ static_assert(!base::is_move_assignable_v<base::ArenaScope>);
 static_assert(sizeof(base::OffsetAlloc) == 8);
 static_assert(base::is_trivially_copyable_v<base::OffsetAlloc>);
 static_assert(base::TriviallyRelocatable<base::OffsetAlloc>);
+static_assert(!base::is_default_constructible_v<base::OffsetAlloc>);
 static_assert(!base::is_constructible_v<base::OffsetAlloc, base::u32, base::u32>);
+static_assert(sizeof(base::Optional<base::OffsetAlloc>) == 8);
+static_assert(base::is_trivially_copyable_v<base::Optional<base::OffsetAlloc>>);
+static_assert(base::TriviallyRelocatable<base::Optional<base::OffsetAlloc>>);
 static_assert(base::SameAs<decltype(base::declval<base::OffsetAllocator &>().allocate(1)), base::Optional<base::OffsetAlloc>>);
 static_assert(base::TriviallyRelocatable<base::OffsetAllocator>);
 static_assert(!base::Copyable<base::OffsetAllocator>);
@@ -640,14 +644,18 @@ TEST(OffsetAllocatorTest, EmptyZeroAndMaxCapacityClamping) {
     // Exact k_max_size succeeds; k_max_size + 1 fails cleanly.
     EXPECT_FALSE(clamped.allocate(base::OffsetAllocator::k_max_size + 1u).has_value());
     EXPECT_FALSE(clamped.allocate(0).has_value());
-    const base::Optional<base::OffsetAlloc> whole = clamped.allocate(base::OffsetAllocator::k_max_size);
+    base::Optional<base::OffsetAlloc> whole = clamped.allocate(base::OffsetAllocator::k_max_size);
     ASSERT_TRUE(whole.has_value());
     EXPECT_EQ(whole->offset(), 0u);
     EXPECT_EQ(*whole, *whole);
-    EXPECT_EQ(clamped.allocation_size(*whole), base::OffsetAllocator::k_max_size);
+    EXPECT_EQ(whole.transform([](const base::OffsetAlloc &a) { return a.offset(); }), 0u);
+    const auto taken = whole.take();
+    EXPECT_FALSE(whole.has_value());
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_EQ(clamped.allocation_size(*taken), base::OffsetAllocator::k_max_size);
     EXPECT_EQ(clamped.storage_report().total_free_space, 0u);
 
-    clamped.free(*whole);
+    clamped.free(*taken);
     EXPECT_EQ(clamped.storage_report().total_free_space, base::OffsetAllocator::k_max_size);
     EXPECT_EQ(clamped.storage_report().largest_free_region, base::OffsetAllocator::k_max_size);
 }
@@ -1018,12 +1026,12 @@ TEST(AlgoUtilityV03Test, GcdLcmEdgeCasesAndIntMin) {
 struct ReentrantHelper {
     std::vector<int> *log;
     int id;
-    const bool *expect_alive;
+    const bool *elem0_alive;
 
-    ReentrantHelper(std::vector<int> *l, int i, const bool *alive) : log(l), id(i), expect_alive(alive) {}
+    ReentrantHelper(std::vector<int> *l, int i, const bool *alive) : log(l), id(i), elem0_alive(alive) {}
 
     ~ReentrantHelper() {
-        if (expect_alive) EXPECT_TRUE(*expect_alive);
+        if (elem0_alive) EXPECT_TRUE(*elem0_alive);
         log->push_back(id);
     }
 };
@@ -1034,7 +1042,6 @@ struct ReentrantElem {
     static inline int next_idx = 0;
     static inline int throw_at = -1;
     static inline bool elem0_alive = false;
-    static inline bool check_helper_before_elem0 = false;
 
     int id;
 
@@ -1042,8 +1049,11 @@ struct ReentrantElem {
         if (id == 0) {
             elem0_alive = true;
         } else if (id == 1) {
-            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, check_helper_before_elem0 ? &elem0_alive : nullptr);
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, &elem0_alive);
             if (throw_at == 1) throw std::runtime_error("boom");
+        } else if (id == 2) {
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 200, &elem0_alive);
+            if (throw_at == 2) throw std::runtime_error("boom2");
         }
     }
 
@@ -1051,8 +1061,11 @@ struct ReentrantElem {
         if (id == 0) {
             elem0_alive = true;
         } else if (id == 1) {
-            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, check_helper_before_elem0 ? &elem0_alive : nullptr);
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 100, &elem0_alive);
             if (throw_at == 1) throw std::runtime_error("copy boom");
+        } else if (id == 2) {
+            base::ignore = cur_arena->make<ReentrantHelper>(cur_log, 200, &elem0_alive);
+            if (throw_at == 2) throw std::runtime_error("copy boom2");
         }
     }
 
@@ -1063,8 +1076,7 @@ struct ReentrantElem {
 };
 
 TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
-    // Normal rewind with single array DtorNode: array finishes construction after helper 100,
-    // so array elements destroy in reverse (1, 0) followed by helper 100.
+    // Normal rewind: element 1 -> helper 100 (while elem 0 still alive!) -> element 0.
     {
         base::Arena arena(512);
         std::vector<int> log;
@@ -1073,13 +1085,12 @@ TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
         ReentrantElem::next_idx = 0;
         ReentrantElem::throw_at = -1;
         ReentrantElem::elem0_alive = false;
-        ReentrantElem::check_helper_before_elem0 = false;
 
         const auto m = arena.mark();
         auto arr = arena.alloc_array<ReentrantElem>(2);
         ASSERT_EQ(arr.size(), 2u);
         arena.rewind(m);
-        EXPECT_EQ(log, (std::vector<int>{1, 0, 100}));
+        EXPECT_EQ(log, (std::vector<int>{1, 100, 0}));
         EXPECT_EQ(arena.bytes_used(), 0u);
     }
 
@@ -1092,10 +1103,25 @@ TEST(ArenaTest, ReentrantArrayConstructionPreservesStrictLifoOnRewindAndThrow) {
         ReentrantElem::next_idx = 0;
         ReentrantElem::throw_at = 1;
         ReentrantElem::elem0_alive = false;
-        ReentrantElem::check_helper_before_elem0 = true;
 
         EXPECT_THROW(base::ignore = arena.alloc_array<ReentrantElem>(2), std::runtime_error);
         EXPECT_EQ(log, (std::vector<int>{100, 0}));
+        EXPECT_EQ(arena.bytes_used(), 0u);
+    }
+
+    // Multi-element reentrant + later throw: elem 0 succeeds, elem 1 allocates helper 100 & succeeds,
+    // elem 2 allocates helper 200 & throws -> exact LIFO unwind: 200, 1, 100, 0.
+    {
+        base::Arena arena(512);
+        std::vector<int> log;
+        ReentrantElem::cur_arena = &arena;
+        ReentrantElem::cur_log = &log;
+        ReentrantElem::next_idx = 0;
+        ReentrantElem::throw_at = 2;
+        ReentrantElem::elem0_alive = false;
+
+        EXPECT_THROW(base::ignore = arena.alloc_array<ReentrantElem>(3), std::runtime_error);
+        EXPECT_EQ(log, (std::vector<int>{200, 1, 100, 0}));
         EXPECT_EQ(arena.bytes_used(), 0u);
     }
 }

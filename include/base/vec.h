@@ -267,7 +267,7 @@ struct Vec {
 
     template <class... Args>
         requires(is_constructible_v<T, Args &&...>)
-    [[nodiscard]] T *try_emplace_back(Args &&...args) {
+    [[nodiscard]] T *try_emplace_back(Args &&...args) [[clang::lifetimebound]] {
         if (size_ < cap_) {
             return emplace_back_unchecked(base::forward<Args>(args)...);
         }
@@ -315,23 +315,17 @@ struct Vec {
 
     template <class... Args>
         requires(is_constructible_v<T, Args &&...>)
-    T &emplace_back(Args &&...args) {
+    T &emplace_back(Args &&...args) [[clang::lifetimebound]] {
         T *p = try_emplace_back(base::forward<Args>(args)...);
         if (!p) base::oom_abort();
         return *p;
     }
 
     [[nodiscard]] T *try_push_back(const T &val)
-        requires(is_copy_constructible_v<T>)
-    {
-        return try_emplace_back(val);
-    }
+        [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return try_emplace_back(val); }
 
     [[nodiscard]] T *try_push_back(T &&val)
-        requires(is_move_constructible_v<T>)
-    {
-        return try_emplace_back(base::move(val));
-    }
+        [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return try_emplace_back(base::move(val)); }
 
     void push_back(const T &val)
         requires(is_copy_constructible_v<T>)
@@ -465,19 +459,12 @@ struct Vec {
         size_ = n;
     }
 
-    T *insert(const T *pos, const T &val)
-        requires(is_copy_constructible_v<T>)
-    {
-        return insert_impl(pos, val);
-    }
+    T *insert(const T *pos, const T &val) [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return insert_impl(pos, val); }
 
     T *insert(const T *pos, T &&val)
-        requires(is_move_constructible_v<T>)
-    {
-        return insert_impl(pos, base::move(val));
-    }
+        [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return insert_impl(pos, base::move(val)); }
 
-    T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) [[clang::lifetimebound]] {
         detail::debug_assert(pos >= data_ && pos < data_ + size_);
         const usize idx = static_cast<usize>(pos - data_);
         base::destroy_at(data_ + idx);
@@ -489,7 +476,8 @@ struct Vec {
         return data_ + idx;
     }
 
-    T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>)
+        [[clang::lifetimebound]] {
         detail::debug_assert(first >= data_ && first <= last && last <= data_ + size_);
         const usize idx = static_cast<usize>(first - data_);
         const usize count = static_cast<usize>(last - first);
@@ -511,21 +499,18 @@ struct Vec {
             ++write;
         }
         if (write == n) return 0;
-        if constexpr (TriviallyRelocatable<T>) {
+        if constexpr (is_trivially_copyable_v<T>) {
             usize read = write + 1;
             auto guard = base::make_defer([this, n, &write, &read]() noexcept {
                 const usize rem = n - read;
                 if (rem > 0) {
-                    base::relocate_n(data_ + read, rem, data_ + write);
+                    base::mem_move(static_cast<void *>(data_ + write), static_cast<const void *>(data_ + read), rem * sizeof(T));
                 }
                 size_ = write + rem;
             });
-            base::destroy_at(data_ + write);
             for (; read < n; ++read) {
-                if (static_cast<bool>(pred(data_[read]))) {
-                    base::destroy_at(data_ + read);
-                } else {
-                    base::relocate_at(data_ + read, data_ + write);
+                if (!static_cast<bool>(pred(data_[read]))) {
+                    base::mem_move(static_cast<void *>(data_ + write), static_cast<const void *>(data_ + read), sizeof(T));
                     ++write;
                 }
             }
@@ -533,15 +518,58 @@ struct Vec {
             const usize removed = n - write;
             size_ = write;
             return removed;
-        } else {
-            for (usize read = write + 1; read < n; ++read) {
-                if (!static_cast<bool>(pred(data_[read]))) {
-                    data_[write] = base::move(data_[read]);
-                    ++write;
+        } else if constexpr (is_move_assignable_v<T>) {
+            if constexpr (is_nothrow_move_assignable_v<T>) {
+                usize read = write + 1;
+                auto guard = base::make_defer([this, n, &write, &read]() noexcept {
+                    for (; read < n; ++read) {
+                        data_[write] = base::move(data_[read]);
+                        ++write;
+                    }
+                    base::destroy_n(data_ + write, n - write);
+                    size_ = write;
+                });
+                for (; read < n; ++read) {
+                    if (!static_cast<bool>(pred(data_[read]))) {
+                        data_[write] = base::move(data_[read]);
+                        ++write;
+                    }
+                }
+                guard.dismiss();
+            } else {
+                for (usize read = write + 1; read < n; ++read) {
+                    if (!static_cast<bool>(pred(data_[read]))) {
+                        data_[write] = base::move(data_[read]);
+                        ++write;
+                    }
                 }
             }
             const usize removed = n - write;
             base::destroy_n(data_ + write, removed);
+            size_ = write;
+            return removed;
+        } else {
+            usize read = write + 1;
+            auto guard = base::make_defer([this, n, &write, &read]() noexcept {
+                for (; read < n; ++read) {
+                    base::construct_at(data_ + write, base::move(data_[read]));
+                    base::destroy_at(data_ + read);
+                    ++write;
+                }
+                size_ = write;
+            });
+            base::destroy_at(data_ + write);
+            for (; read < n; ++read) {
+                if (static_cast<bool>(pred(data_[read]))) {
+                    base::destroy_at(data_ + read);
+                } else {
+                    base::construct_at(data_ + write, base::move(data_[read]));
+                    base::destroy_at(data_ + read);
+                    ++write;
+                }
+            }
+            guard.dismiss();
+            const usize removed = n - write;
             size_ = write;
             return removed;
         }

@@ -171,6 +171,8 @@ struct String {
         return data()[i];
     }
 
+    [[nodiscard]] constexpr Optional<char> get(usize i) const noexcept { return view().get(i); }
+
     [[nodiscard]] char &front() noexcept [[clang::lifetimebound]] {
         detail::debug_assert(!empty());
         return data()[0];
@@ -275,7 +277,9 @@ struct String {
 
     String &append(StrView sv) { return append(sv.data(), sv.size()); }
 
-    String &append(usize count, char ch) {
+    String &append(usize, char) = delete;
+
+    String &append_repeated(char ch, usize count) {
         if (count == 0) return *this;
         const usize cur_len = size();
         if (count > max_size() - cur_len) base::oom_abort();
@@ -312,11 +316,14 @@ struct String {
 
     String &assign(StrView sv) { return assign(sv.data(), sv.size()); }
 
-    String &assign(usize count, char ch) {
+    String &assign(usize, char) = delete;
+
+    String &assign_repeated(char ch, usize count) {
         if (count == 0) {
             clear();
             return *this;
         }
+        if (count > max_size()) base::oom_abort();
         if (count > capacity()) reserve(count);
         base::mem_set(data(), static_cast<unsigned char>(ch), count);
         set_len(count);

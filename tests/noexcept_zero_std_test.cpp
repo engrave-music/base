@@ -15,6 +15,7 @@ struct ZeroStdDto {
 
 struct ZeroStdStrictDto {
     base::Optional<base::i32> count{};
+    base::Optional<base::Json> payload{};
     base::JsonNullable<base::i32> nullable_count{};
 };
 
@@ -87,6 +88,8 @@ static_assert(base::TriviallyRelocatable<base::SmallVec<base::String, 4>>);
 static_assert(base::TriviallyRelocatable<Row>);
 static_assert(base::TriviallyRelocatable<base::Arena>);
 static_assert(base::TriviallyRelocatable<base::OffsetAlloc>);
+static_assert(base::TriviallyRelocatable<base::Optional<base::OffsetAlloc>>);
+static_assert(sizeof(base::Optional<base::OffsetAlloc>) == 8);
 static_assert(base::TriviallyRelocatable<base::OffsetAllocator>);
 static_assert(base::TriviallyRelocatable<base::Json>);
 static_assert(base::TriviallyRelocatable<base::JsonArray>);
@@ -115,11 +118,15 @@ int main() {
     const base::Optional<base::usize> pos = sv.find("base");
     if (!sv.starts_with("engrave") || !pos || *pos != 9) return 1;
     if (sv.slice(0, 7) != "engrave") return 1;
+    const base::Span<const char> sv_span(sv);
+    if (sv_span.size() != sv.size() || sv_span[0] != 'e') return 93;
 
     base::Array<int, 5> arr = {5, 1, 4, 2, 3};
     base::sort(arr.begin(), arr.end());
     base::Span<const int> sp = arr;
     if (sp.front() != 1 || sp.back() != 5) return 2;
+    base::Optional<int &> arr_elem = arr.get(2);
+    if (!arr_elem || *arr_elem != 3 || arr.get(9).has_value()) return 94;
 
     base::Array<int, 5> arr2 = {5, 1, 4, 2, 3};
     base::Array<int, 5> scratch{};
@@ -181,11 +188,13 @@ int main() {
     }
     if (deferred != 1) return 7;
 
-    // Non-null deep-const Box<T> + Optional<Box<T>> + try_make_box.
+    // Non-null deep-const Box<T> + Box<const T> + Optional<Box<T>> + try_make_box.
     auto box = base::make_box<int>(123);
     const base::Box<int> &cbox = box;
     static_assert(base::SameAs<decltype(*cbox), const int &>);
     if (*cbox != 123) return 13;
+    auto const_box = base::make_box<const int>(321);
+    if (*const_box != 321) return 95;
     base::Optional<base::Box<int>> opt_box = base::try_make_box<int>(456);
     if (!opt_box || **opt_box != 456) return 77;
 
@@ -209,10 +218,12 @@ int main() {
     str.append(" world");
     if (str.view() != "hello world") return 16;
     base::String rep = base::String::repeated('x', 4);
-    if (rep.view() != "xxxx") return 79;
+    rep.append_repeated('y', 2);
+    if (rep.view() != "xxxxyy") return 79;
 
     base::String formatted = base::format("v={} hex={:02x}", 42, 0x0a);
     if (formatted.view() != "v=42 hex=0a") return 17;
+    if (base::format("{}", 0.1f).view() != "0.1") return 96;
 
     const base::TimePoint t0 = base::SteadyClock::now();
     base::this_thread::sleep_for(base::Duration::ms(1));
@@ -390,10 +401,14 @@ int main() {
     if (!decoded || decoded->count != 7 || decoded->label.view() != "ok" || decoded->flag.has_value()) return 42;
     if (base::to_json(*decoded).view() != "{\"count\":7,\"label\":\"ok\"}") return 43;
 
-    auto strict_ok = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"nullable_count\":null}");
-    if (!strict_ok || strict_ok->count.has_value() || !strict_ok->nullable_count.is_null()) return 85;
+    auto strict_ok = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"nullable_count\":null,\"payload\":42}");
+    if (!strict_ok || strict_ok->count.has_value() || !strict_ok->payload.has_value() || strict_ok->payload->try_i64() != 42 ||
+        !strict_ok->nullable_count.is_null())
+        return 85;
     auto strict_bad = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"count\":null}");
     if (strict_bad.is_ok() || strict_bad.error().code != base::JsonErrorCode::ExpectedInt) return 86;
+    auto strict_json_bad = base::from_json<zero_std_test::ZeroStdStrictDto>("{\"payload\":null}");
+    if (strict_json_bad.is_ok() || strict_json_bad.error().code != base::JsonErrorCode::ConstraintViolated) return 97;
 
     auto field_ok = base::from_json<zero_std_test::ZeroStdFieldStrictDto>("{\"loose_val\":null}");
     if (!field_ok || field_ok->strict_val.has_value() || field_ok->loose_val.has_value()) return 87;

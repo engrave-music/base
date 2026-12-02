@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/span.h"
 #include "base/traits.h"
 #include "base/utility.h"
@@ -24,43 +25,53 @@ struct Array {
 
     [[nodiscard]] constexpr bool empty() const noexcept { return false; }
 
-    [[nodiscard]] constexpr T *data() noexcept { return elems; }
+    [[nodiscard]] constexpr T *data() noexcept [[clang::lifetimebound]] { return elems; }
 
-    [[nodiscard]] constexpr const T *data() const noexcept { return elems; }
+    [[nodiscard]] constexpr const T *data() const noexcept [[clang::lifetimebound]] { return elems; }
 
-    [[nodiscard]] constexpr T *begin() noexcept { return elems; }
+    [[nodiscard]] constexpr T *begin() noexcept [[clang::lifetimebound]] { return elems; }
 
-    [[nodiscard]] constexpr const T *begin() const noexcept { return elems; }
+    [[nodiscard]] constexpr const T *begin() const noexcept [[clang::lifetimebound]] { return elems; }
 
-    [[nodiscard]] constexpr T *end() noexcept { return elems + N; }
+    [[nodiscard]] constexpr T *end() noexcept [[clang::lifetimebound]] { return elems + N; }
 
-    [[nodiscard]] constexpr const T *end() const noexcept { return elems + N; }
+    [[nodiscard]] constexpr const T *end() const noexcept [[clang::lifetimebound]] { return elems + N; }
 
-    [[nodiscard]] constexpr T &front() noexcept { return elems[0]; }
+    [[nodiscard]] constexpr T &front() noexcept [[clang::lifetimebound]] { return elems[0]; }
 
-    [[nodiscard]] constexpr const T &front() const noexcept { return elems[0]; }
+    [[nodiscard]] constexpr const T &front() const noexcept [[clang::lifetimebound]] { return elems[0]; }
 
-    [[nodiscard]] constexpr T &back() noexcept { return elems[N - 1]; }
+    [[nodiscard]] constexpr T &back() noexcept [[clang::lifetimebound]] { return elems[N - 1]; }
 
-    [[nodiscard]] constexpr const T &back() const noexcept { return elems[N - 1]; }
+    [[nodiscard]] constexpr const T &back() const noexcept [[clang::lifetimebound]] { return elems[N - 1]; }
 
-    [[nodiscard]] constexpr T &operator[](usize i) noexcept {
+    [[nodiscard]] constexpr T &operator[](usize i) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < N);
         return elems[i];
     }
 
-    [[nodiscard]] constexpr const T &operator[](usize i) const noexcept {
+    [[nodiscard]] constexpr const T &operator[](usize i) const noexcept [[clang::lifetimebound]] {
         detail::debug_assert(i < N);
         return elems[i];
     }
 
-    [[nodiscard]] constexpr T *get(usize i) noexcept { return i < N ? elems + i : nullptr; }
+    [[nodiscard]] constexpr Optional<T &> get(usize i) noexcept [[clang::lifetimebound]] {
+        if (i >= N) return nullopt;
+        return elems[i];
+    }
 
-    [[nodiscard]] constexpr const T *get(usize i) const noexcept { return i < N ? elems + i : nullptr; }
+    [[nodiscard]] constexpr Optional<const T &> get(usize i) const noexcept [[clang::lifetimebound]] {
+        if (i >= N) return nullopt;
+        return elems[i];
+    }
 
-    [[nodiscard]] constexpr Span<T, N> as_span() noexcept { return Span<T, N>(elems); }
+    [[nodiscard]] constexpr Span<T, N> span() noexcept [[clang::lifetimebound]] { return Span<T, N>(elems); }
 
-    [[nodiscard]] constexpr Span<const T, N> as_span() const noexcept { return Span<const T, N>(elems); }
+    [[nodiscard]] constexpr Span<const T, N> span() const noexcept [[clang::lifetimebound]] { return Span<const T, N>(elems); }
+
+    [[nodiscard]] constexpr Span<T, N> as_span() noexcept [[clang::lifetimebound]] { return Span<T, N>(elems); }
+
+    [[nodiscard]] constexpr Span<const T, N> as_span() const noexcept [[clang::lifetimebound]] { return Span<const T, N>(elems); }
 
     constexpr void fill(const T &val) {
         for (usize i = 0; i < N; ++i) {
@@ -114,25 +125,29 @@ struct Array<T, 0> {
 
     [[nodiscard]] constexpr bool empty() const noexcept { return true; }
 
-    [[nodiscard]] constexpr T *data() noexcept { return nullptr; }
+    [[nodiscard]] constexpr T *data() noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr const T *data() const noexcept { return nullptr; }
+    [[nodiscard]] constexpr const T *data() const noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr T *begin() noexcept { return nullptr; }
+    [[nodiscard]] constexpr T *begin() noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr const T *begin() const noexcept { return nullptr; }
+    [[nodiscard]] constexpr const T *begin() const noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr T *end() noexcept { return nullptr; }
+    [[nodiscard]] constexpr T *end() noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr const T *end() const noexcept { return nullptr; }
+    [[nodiscard]] constexpr const T *end() const noexcept [[clang::lifetimebound]] { return nullptr; }
 
-    [[nodiscard]] constexpr T *get(usize) noexcept { return nullptr; }
+    [[nodiscard]] constexpr Optional<T &> get(usize) noexcept [[clang::lifetimebound]] { return nullopt; }
 
-    [[nodiscard]] constexpr const T *get(usize) const noexcept { return nullptr; }
+    [[nodiscard]] constexpr Optional<const T &> get(usize) const noexcept [[clang::lifetimebound]] { return nullopt; }
 
-    [[nodiscard]] constexpr Span<T, 0> as_span() noexcept { return Span<T, 0>{}; }
+    [[nodiscard]] constexpr Span<T, 0> span() noexcept [[clang::lifetimebound]] { return Span<T, 0>{}; }
 
-    [[nodiscard]] constexpr Span<const T, 0> as_span() const noexcept { return Span<const T, 0>{}; }
+    [[nodiscard]] constexpr Span<const T, 0> span() const noexcept [[clang::lifetimebound]] { return Span<const T, 0>{}; }
+
+    [[nodiscard]] constexpr Span<T, 0> as_span() noexcept [[clang::lifetimebound]] { return Span<T, 0>{}; }
+
+    [[nodiscard]] constexpr Span<const T, 0> as_span() const noexcept [[clang::lifetimebound]] { return Span<const T, 0>{}; }
 
     constexpr void fill(const T &) noexcept {}
 

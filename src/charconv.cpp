@@ -644,7 +644,7 @@ struct StrBufSink {
     }
 
     void put_repeat(usize count, char c) {
-        if (count > 0) out->append(count, c);
+        if (count > 0) out->append_repeated(c, count);
     }
 };
 
@@ -827,11 +827,48 @@ template <class Sink>
 void emit_general(Sink &sink, const ExactDecimal &d, bool is_zero, i32 p_sig, bool upper, bool alt) {
     if (is_zero) {
         sink.put('0');
-        if (alt) sink.put('.');
+        if (alt) {
+            sink.put('.');
+            if (p_sig > 1) {
+                sink.put_repeat(static_cast<usize>(p_sig - 1), '0');
+            }
+        }
         return;
     }
     if (d.exp10 < -4 || d.exp10 >= p_sig) {
-        emit_scientific(sink, d, false, p_sig - 1, upper, alt, true);
+        emit_scientific(sink, d, false, p_sig - 1, upper, alt, !alt);
+        return;
+    }
+    if (alt) {
+        const i32 nd = d.num_digits < p_sig ? d.num_digits : p_sig;
+        if (d.exp10 >= 0) {
+            const i32 int_digits = d.exp10 + 1;
+            const i32 avail_int = nd < int_digits ? nd : int_digits;
+            sink.put_n(d.digits, static_cast<usize>(avail_int));
+            if (int_digits > avail_int) {
+                sink.put_repeat(static_cast<usize>(int_digits - avail_int), '0');
+            }
+            sink.put('.');
+            const i32 frac_total = p_sig - int_digits;
+            if (frac_total > 0) {
+                const i32 frac_avail = nd > int_digits ? (nd - int_digits) : 0;
+                const i32 frac_copy = frac_avail < frac_total ? frac_avail : frac_total;
+                if (frac_copy > 0) {
+                    sink.put_n(d.digits + int_digits, static_cast<usize>(frac_copy));
+                }
+                if (frac_total > frac_copy) {
+                    sink.put_repeat(static_cast<usize>(frac_total - frac_copy), '0');
+                }
+            }
+        } else {
+            sink.put('0');
+            sink.put('.');
+            sink.put_repeat(static_cast<usize>(-d.exp10 - 1), '0');
+            sink.put_n(d.digits, static_cast<usize>(nd));
+            if (p_sig > nd) {
+                sink.put_repeat(static_cast<usize>(p_sig - nd), '0');
+            }
+        }
         return;
     }
     i32 sig_len = d.num_digits < p_sig ? d.num_digits : p_sig;
@@ -848,8 +885,6 @@ void emit_general(Sink &sink, const ExactDecimal &d, bool is_zero, i32 p_sig, bo
         if (sig_len > int_digits) {
             sink.put('.');
             sink.put_n(d.digits + int_digits, static_cast<usize>(sig_len - int_digits));
-        } else if (alt) {
-            sink.put('.');
         }
     } else {
         sink.put('0');

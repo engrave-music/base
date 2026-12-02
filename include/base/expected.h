@@ -49,11 +49,17 @@ public:
     }
 
     template <class E2>
+        requires requires(const E &a, const E2 &b) {
+            { a == b } -> ConvertibleTo<bool>;
+        }
     friend constexpr bool operator==(const Unexpected &lhs, const Unexpected<E2> &rhs) {
-        return lhs.err_ == rhs.error();
+        return static_cast<bool>(lhs.err_ == rhs.error());
     }
 
     template <class E2>
+        requires requires(const E &a, const E2 &b) {
+            { a == b } -> ConvertibleTo<bool>;
+        }
     friend constexpr bool operator!=(const Unexpected &lhs, const Unexpected<E2> &rhs) {
         return !(lhs == rhs);
     }
@@ -108,11 +114,17 @@ public:
     }
 
     template <class T2>
+        requires requires(const T &a, const T2 &b) {
+            { a == b } -> ConvertibleTo<bool>;
+        }
     friend constexpr bool operator==(const Ok &lhs, const Ok<T2> &rhs) {
-        return lhs.val_ == rhs.value();
+        return static_cast<bool>(lhs.val_ == rhs.value());
     }
 
     template <class T2>
+        requires requires(const T &a, const T2 &b) {
+            { a == b } -> ConvertibleTo<bool>;
+        }
     friend constexpr bool operator!=(const Ok &lhs, const Ok<T2> &rhs) {
         return !(lhs == rhs);
     }
@@ -166,6 +178,12 @@ inline constexpr bool is_expected_v = false;
 template <class T, class E>
 inline constexpr bool is_expected_v<Expected<T, E>> = true;
 
+template <class Exp, class T>
+inline constexpr bool is_expected_of_t_v = false;
+
+template <class T, class E>
+inline constexpr bool is_expected_of_t_v<Expected<T, E>, T> = true;
+
 struct ExpectedUninitTag {};
 
 struct ExpectedTransformValTag {};
@@ -187,15 +205,17 @@ class [[nodiscard]] Expected {
     template <class T2, class E2>
     friend class Expected;
 
-    static constexpr bool kCanCopyAssign =
-        is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> && is_copy_assignable_v<E>;
+    static constexpr bool kCanCopyAssign = is_copy_constructible_v<T> && is_copy_assignable_v<T> && is_copy_constructible_v<E> &&
+                                           is_copy_assignable_v<E> &&
+                                           (is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>);
 
     static constexpr bool kTrivialCopyAssign =
         kCanCopyAssign && is_trivially_copy_constructible_v<T> && is_trivially_copy_assignable_v<T> && is_trivially_destructible_v<T> &&
         is_trivially_copy_constructible_v<E> && is_trivially_copy_assignable_v<E> && is_trivially_destructible_v<E>;
 
-    static constexpr bool kCanMoveAssign =
-        is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> && is_move_assignable_v<E>;
+    static constexpr bool kCanMoveAssign = is_move_constructible_v<T> && is_move_assignable_v<T> && is_move_constructible_v<E> &&
+                                           is_move_assignable_v<E> &&
+                                           (is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>);
 
     static constexpr bool kTrivialMoveAssign =
         kCanMoveAssign && is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T> &&
@@ -343,7 +363,8 @@ public:
 
     template <class U = remove_cv_t<T>>
         requires(!SameAs<remove_cvref_t<U>, Expected> && !SameAs<remove_cvref_t<U>, OkTag> && !detail::is_ok_v<remove_cvref_t<U>> &&
-                 !detail::is_unexpected_v<remove_cvref_t<U>> && is_constructible_v<T, U> && is_assignable_v<T &, U>)
+                 !detail::is_unexpected_v<remove_cvref_t<U>> && is_constructible_v<T, U> && is_assignable_v<T &, U> &&
+                 (is_nothrow_constructible_v<T, U> || is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) )
     constexpr Expected &operator=(U &&val) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
         if (has_val_) {
             storage_.val_ = base::forward<U>(val);
@@ -354,7 +375,8 @@ public:
     }
 
     template <class U>
-        requires(is_constructible_v<T, const U &> && is_assignable_v<T &, const U &>)
+        requires(is_constructible_v<T, const U &> && is_assignable_v<T &, const U &> &&
+                 (is_nothrow_constructible_v<T, const U &> || is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) )
     constexpr Expected &operator=(const Ok<U> &o) noexcept(is_nothrow_constructible_v<T, const U &> &&
                                                            is_nothrow_assignable_v<T &, const U &>) {
         if (has_val_) {
@@ -366,7 +388,8 @@ public:
     }
 
     template <class U>
-        requires(is_constructible_v<T, U> && is_assignable_v<T &, U>)
+        requires(is_constructible_v<T, U> && is_assignable_v<T &, U> &&
+                 (is_nothrow_constructible_v<T, U> || is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) )
     constexpr Expected &operator=(Ok<U> &&o) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
         if (has_val_) {
             storage_.val_ = base::move(o.value());
@@ -377,7 +400,8 @@ public:
     }
 
     template <class G>
-        requires(is_constructible_v<E, const G &> && is_assignable_v<E &, const G &>)
+        requires(is_constructible_v<E, const G &> && is_assignable_v<E &, const G &> &&
+                 (is_nothrow_constructible_v<E, const G &> || is_nothrow_move_constructible_v<E> || is_nothrow_move_constructible_v<T>) )
     constexpr Expected &operator=(const Unexpected<G> &u) noexcept(is_nothrow_constructible_v<E, const G &> &&
                                                                    is_nothrow_assignable_v<E &, const G &>) {
         if (has_val_) {
@@ -389,7 +413,8 @@ public:
     }
 
     template <class G>
-        requires(is_constructible_v<E, G> && is_assignable_v<E &, G>)
+        requires(is_constructible_v<E, G> && is_assignable_v<E &, G> &&
+                 (is_nothrow_constructible_v<E, G> || is_nothrow_move_constructible_v<E> || is_nothrow_move_constructible_v<T>) )
     constexpr Expected &operator=(Unexpected<G> &&u) noexcept(is_nothrow_constructible_v<E, G> && is_nothrow_assignable_v<E &, G>) {
         if (has_val_) {
             reinit_err(base::move(u.error()));
@@ -400,9 +425,9 @@ public:
     }
 
     template <class... Args>
-        requires(is_constructible_v<T, Args...>)
+        requires(is_constructible_v<T, Args...> && (is_nothrow_constructible_v<T, Args...> || is_nothrow_move_constructible_v<T>) )
     constexpr T &emplace(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
-        if constexpr (is_nothrow_constructible_v<T, Args...> || !is_move_constructible_v<T>) {
+        if constexpr (is_nothrow_constructible_v<T, Args...>) {
             destroy_active();
             construct_val(base::forward<Args>(args)...);
             has_val_ = true;
@@ -419,6 +444,7 @@ public:
                                                   noexcept(detail::adl_swap_impl::adl_swap(storage_.val_, other.storage_.val_)) &&
                                                   noexcept(detail::adl_swap_impl::adl_swap(storage_.err_, other.storage_.err_)))
         requires(is_move_constructible_v<T> && is_move_constructible_v<E> &&
+                 (is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) &&
                  requires(T &a, T &b, E &c, E &d) {
                      detail::adl_swap_impl::adl_swap(a, b);
                      detail::adl_swap_impl::adl_swap(c, d);
@@ -440,7 +466,7 @@ public:
                 construct_err(base::move(tmp));
                 has_val_ = false;
                 other.has_val_ = true;
-            } else if constexpr (is_nothrow_move_constructible_v<T>) {
+            } else {
                 T tmp(base::move(storage_.val_));
                 base::destroy_at(base::addressof(storage_.val_));
                 auto restore = base::make_defer([&]() noexcept { construct_val(base::move(tmp)); });
@@ -448,14 +474,6 @@ public:
                 restore.dismiss();
                 base::destroy_at(base::addressof(other.storage_.err_));
                 other.construct_val(base::move(tmp));
-                has_val_ = false;
-                other.has_val_ = true;
-            } else {
-                E tmp(base::move(other.storage_.err_));
-                base::destroy_at(base::addressof(other.storage_.err_));
-                other.construct_val(base::move(storage_.val_));
-                base::destroy_at(base::addressof(storage_.val_));
-                construct_err(base::move(tmp));
                 has_val_ = false;
                 other.has_val_ = true;
             }
@@ -703,32 +721,28 @@ public:
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, E &>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
-                      "Expected::or_else callback must return Expected<T, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T>, "Expected::or_else callback must return Expected<T, G>");
         return has_val_ ? Result(in_place, storage_.val_) : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const E &>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
-                      "Expected::or_else callback must return Expected<T, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T>, "Expected::or_else callback must return Expected<T, G>");
         return has_val_ ? Result(in_place, storage_.val_) : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, E &&>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
-                      "Expected::or_else callback must return Expected<T, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T>, "Expected::or_else callback must return Expected<T, G>");
         return has_val_ ? Result(in_place, base::move(storage_.val_)) : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const E &&>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T>,
-                      "Expected::or_else callback must return Expected<T, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T>, "Expected::or_else callback must return Expected<T, G>");
         return has_val_ ? Result(in_place, base::move(storage_.val_)) : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
@@ -844,28 +858,42 @@ private:
 
     template <class... Args>
     constexpr void reinit_val(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
-        if constexpr (is_nothrow_constructible_v<T, Args...> || !is_move_constructible_v<T>) {
+        if constexpr (is_nothrow_constructible_v<T, Args...>) {
             base::destroy_at(base::addressof(storage_.err_));
             construct_val(base::forward<Args>(args)...);
             has_val_ = true;
-        } else {
+        } else if constexpr (is_nothrow_move_constructible_v<T>) {
             T tmp(base::forward<Args>(args)...);
             base::destroy_at(base::addressof(storage_.err_));
             construct_val(base::move(tmp));
+            has_val_ = true;
+        } else {
+            E old_err(base::move(storage_.err_));
+            base::destroy_at(base::addressof(storage_.err_));
+            auto restore = base::make_defer([&]() noexcept { construct_err(base::move(old_err)); });
+            construct_val(base::forward<Args>(args)...);
+            restore.dismiss();
             has_val_ = true;
         }
     }
 
     template <class... Args>
     constexpr void reinit_err(Args &&...args) noexcept(is_nothrow_constructible_v<E, Args...>) {
-        if constexpr (is_nothrow_constructible_v<E, Args...> || !is_move_constructible_v<E>) {
+        if constexpr (is_nothrow_constructible_v<E, Args...>) {
             base::destroy_at(base::addressof(storage_.val_));
             construct_err(base::forward<Args>(args)...);
             has_val_ = false;
-        } else {
+        } else if constexpr (is_nothrow_move_constructible_v<E>) {
             E tmp(base::forward<Args>(args)...);
             base::destroy_at(base::addressof(storage_.val_));
             construct_err(base::move(tmp));
+            has_val_ = false;
+        } else {
+            T old_val(base::move(storage_.val_));
+            base::destroy_at(base::addressof(storage_.val_));
+            auto restore = base::make_defer([&]() noexcept { construct_val(base::move(old_val)); });
+            construct_err(base::forward<Args>(args)...);
+            restore.dismiss();
             has_val_ = false;
         }
     }
@@ -1209,32 +1237,28 @@ public:
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, E &>>;
-        static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
-                      "Expected<void, E>::or_else callback must return Expected<void, G>");
+        static_assert(detail::is_expected_of_t_v<Result, void>, "Expected<void, E>::or_else callback must return Expected<void, G>");
         return has_val_ ? Result{} : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const E &>>;
-        static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
-                      "Expected<void, E>::or_else callback must return Expected<void, G>");
+        static_assert(detail::is_expected_of_t_v<Result, void>, "Expected<void, E>::or_else callback must return Expected<void, G>");
         return has_val_ ? Result{} : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, E &&>>;
-        static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
-                      "Expected<void, E>::or_else callback must return Expected<void, G>");
+        static_assert(detail::is_expected_of_t_v<Result, void>, "Expected<void, E>::or_else callback must return Expected<void, G>");
         return has_val_ ? Result{} : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const E &&>>;
-        static_assert(detail::is_expected_v<Result> && is_void_v<typename Result::value_type>,
-                      "Expected<void, E>::or_else callback must return Expected<void, G>");
+        static_assert(detail::is_expected_of_t_v<Result, void>, "Expected<void, E>::or_else callback must return Expected<void, G>");
         return has_val_ ? Result{} : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
@@ -1335,7 +1359,7 @@ class [[nodiscard]] Expected<T &, E> {
     friend class Expected;
 
 public:
-    using value_type = T &;
+    using value_type = remove_cv_t<T>;
     using error_type = E;
     using unexpected_type = Unexpected<E>;
 
@@ -1402,8 +1426,8 @@ public:
 
     template <class U>
         requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
-    constexpr explicit Expected(InPlaceT, U &&ref [[clang::lifetimebound]]) noexcept
-        : storage_(in_place, base::addressof(static_cast<T &>(ref))), has_val_(true) {}
+    constexpr explicit Expected(InPlaceT, U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>())))
+        : storage_(in_place, base::addressof(static_cast<T &>(base::forward<U>(u)))), has_val_(true) {}
 
     template <class U>
         requires(!is_lvalue_reference_v<U> || reference_converts_from_temporary_v<T &, U>)
@@ -1429,8 +1453,8 @@ public:
                  !SameAs<remove_cvref_t<U>, OkTag> && !detail::is_ok_v<remove_cvref_t<U>> && !detail::is_unexpected_v<remove_cvref_t<U>> &&
                  !detail::is_expected_v<remove_cvref_t<U>> && is_lvalue_reference_v<U> && is_convertible_v<U, T &> &&
                  !reference_converts_from_temporary_v<T &, U>)
-    constexpr Expected(U &&ref [[clang::lifetimebound]]) noexcept
-        : storage_(in_place, base::addressof(static_cast<T &>(ref))), has_val_(true) {}
+    constexpr Expected(U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>())))
+        : storage_(in_place, base::addressof(static_cast<T &>(base::forward<U>(u)))), has_val_(true) {}
 
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, Expected> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, UnexpectT> &&
@@ -1541,9 +1565,10 @@ public:
 
     template <class U>
         requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
-    constexpr T &emplace(U &&ref [[clang::lifetimebound]]) noexcept {
+    constexpr T &emplace(U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>()))) {
+        T &ref = static_cast<T &>(base::forward<U>(u));
         destroy_err();
-        set_ptr(base::addressof(static_cast<T &>(ref)));
+        set_ptr(base::addressof(ref));
         has_val_ = true;
         return *storage_.ptr_;
     }
@@ -1769,32 +1794,28 @@ public:
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, E &>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T &>,
-                      "Expected<T &, E>::or_else callback must return Expected<T &, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T &>, "Expected<T &, E>::or_else callback must return Expected<T &, G>");
         return has_val_ ? Result(*storage_.ptr_) : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const E &>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T &>,
-                      "Expected<T &, E>::or_else callback must return Expected<T &, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T &>, "Expected<T &, E>::or_else callback must return Expected<T &, G>");
         return has_val_ ? Result(*storage_.ptr_) : base::invoke(base::forward<F>(f), storage_.err_);
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, E &&>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T &>,
-                      "Expected<T &, E>::or_else callback must return Expected<T &, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T &>, "Expected<T &, E>::or_else callback must return Expected<T &, G>");
         return has_val_ ? Result(*storage_.ptr_) : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
     template <class F>
     [[nodiscard]] constexpr auto or_else(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const E &&>>;
-        static_assert(detail::is_expected_v<Result> && SameAs<typename Result::value_type, T &>,
-                      "Expected<T &, E>::or_else callback must return Expected<T &, G>");
+        static_assert(detail::is_expected_of_t_v<Result, T &>, "Expected<T &, E>::or_else callback must return Expected<T &, G>");
         return has_val_ ? Result(*storage_.ptr_) : base::invoke(base::forward<F>(f), base::move(storage_.err_));
     }
 
@@ -1909,67 +1930,101 @@ private:
 };
 
 template <class T1, class E1, class T2, class E2>
-    requires(!is_void_v<T1> && !is_void_v<T2>)
+    requires(!is_void_v<T1> && !is_void_v<T2> &&
+             requires(const Expected<T1, E1> &a, const Expected<T2, E2> &b) {
+                 { *a == *b } -> ConvertibleTo<bool>;
+                 { a.error() == b.error() } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const Expected<T1, E1> &lhs, const Expected<T2, E2> &rhs) {
     if (lhs.has_value() != rhs.has_value()) return false;
-    return lhs.has_value() ? (*lhs == *rhs) : (lhs.error() == rhs.error());
+    return lhs.has_value() ? static_cast<bool>(*lhs == *rhs) : static_cast<bool>(lhs.error() == rhs.error());
 }
 
 template <class E1, class E2>
+    requires requires(const E1 &a, const E2 &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator==(const Expected<void, E1> &lhs, const Expected<void, E2> &rhs) {
     if (lhs.has_value() != rhs.has_value()) return false;
-    return lhs.has_value() || lhs.error() == rhs.error();
+    return lhs.has_value() || static_cast<bool>(lhs.error() == rhs.error());
 }
 
 template <class T1, class E1, class T2, class E2>
+    requires requires(const Expected<T1, E1> &a, const Expected<T2, E2> &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator!=(const Expected<T1, E1> &lhs, const Expected<T2, E2> &rhs) {
     return !(lhs == rhs);
 }
 
 template <class T, class E, class U>
-    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag>)
+    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag> &&
+             requires(const Expected<T, E> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const Expected<T, E> &lhs, const U &val) {
-    return lhs.has_value() && *lhs == val;
+    return lhs.has_value() && static_cast<bool>(*lhs == val);
 }
 
 template <class U, class T, class E>
-    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag>)
+    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag> &&
+             requires(const U &a, const Expected<T, E> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const U &val, const Expected<T, E> &rhs) {
-    return rhs.has_value() && val == *rhs;
+    return rhs.has_value() && static_cast<bool>(val == *rhs);
 }
 
 template <class T, class E, class U>
-    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag>)
+    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag> &&
+             requires(const Expected<T, E> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const Expected<T, E> &lhs, const U &val) {
     return !(lhs == val);
 }
 
 template <class U, class T, class E>
-    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag>)
+    requires(!is_void_v<T> && !detail::is_expected_v<U> && !detail::is_unexpected_v<U> && !detail::is_ok_v<U> && !SameAs<U, OkTag> &&
+             requires(const U &a, const Expected<T, E> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const U &val, const Expected<T, E> &rhs) {
     return !(val == rhs);
 }
 
 template <class T, class E, class U>
-    requires(!is_void_v<T>)
+    requires(!is_void_v<T> &&
+             requires(const Expected<T, E> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const Expected<T, E> &lhs, const Ok<U> &o) {
-    return lhs.has_value() && *lhs == o.value();
+    return lhs.has_value() && static_cast<bool>(*lhs == o.value());
 }
 
 template <class U, class T, class E>
-    requires(!is_void_v<T>)
+    requires(!is_void_v<T> &&
+             requires(const U &a, const Expected<T, E> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator==(const Ok<U> &o, const Expected<T, E> &rhs) {
-    return rhs.has_value() && o.value() == *rhs;
+    return rhs.has_value() && static_cast<bool>(o.value() == *rhs);
 }
 
 template <class T, class E, class U>
-    requires(!is_void_v<T>)
+    requires(!is_void_v<T> &&
+             requires(const Expected<T, E> &a, const U &b) {
+                 { *a == b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const Expected<T, E> &lhs, const Ok<U> &o) {
     return !(lhs == o);
 }
 
 template <class U, class T, class E>
-    requires(!is_void_v<T>)
+    requires(!is_void_v<T> &&
+             requires(const U &a, const Expected<T, E> &b) {
+                 { a == *b } -> ConvertibleTo<bool>;
+             })
 [[nodiscard]] constexpr bool operator!=(const Ok<U> &o, const Expected<T, E> &rhs) {
     return !(o == rhs);
 }
@@ -1995,21 +2050,33 @@ template <class E>
 }
 
 template <class T, class E, class G>
+    requires requires(const E &a, const G &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator==(const Expected<T, E> &lhs, const Unexpected<G> &u) {
-    return !lhs.has_value() && lhs.error() == u.error();
+    return !lhs.has_value() && static_cast<bool>(lhs.error() == u.error());
 }
 
 template <class G, class T, class E>
+    requires requires(const G &a, const E &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator==(const Unexpected<G> &u, const Expected<T, E> &rhs) {
-    return !rhs.has_value() && u.error() == rhs.error();
+    return !rhs.has_value() && static_cast<bool>(u.error() == rhs.error());
 }
 
 template <class T, class E, class G>
+    requires requires(const E &a, const G &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator!=(const Expected<T, E> &lhs, const Unexpected<G> &u) {
     return !(lhs == u);
 }
 
 template <class G, class T, class E>
+    requires requires(const G &a, const E &b) {
+        { a == b } -> ConvertibleTo<bool>;
+    }
 [[nodiscard]] constexpr bool operator!=(const Unexpected<G> &u, const Expected<T, E> &rhs) {
     return !(u == rhs);
 }

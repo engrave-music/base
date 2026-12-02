@@ -399,13 +399,16 @@ static_assert(!CanEqNullptr<base::Box<int>>);
 static_assert(!CanLvalueIntoRaw<base::Box<int>>);
 static_assert(CanRvalueIntoRaw<base::Box<int>>);
 
-// Deep-const accessors on Box<T>.
+// Deep-const accessors on Box<T> and Box<const T> support.
 static_assert(base::SameAs<decltype(base::declval<base::Box<int> &>().get()), int *>);
 static_assert(base::SameAs<decltype(base::declval<const base::Box<int> &>().get()), const int *>);
 static_assert(base::SameAs<decltype(*base::declval<base::Box<int> &>()), int &>);
 static_assert(base::SameAs<decltype(*base::declval<const base::Box<int> &>()), const int &>);
 static_assert(base::SameAs<decltype(base::declval<base::Box<int> &>().operator->()), int *>);
 static_assert(base::SameAs<decltype(base::declval<const base::Box<int> &>().operator->()), const int *>);
+static_assert(base::SameAs<decltype(base::declval<base::Box<const int> &>().get()), const int *>);
+static_assert(base::SameAs<decltype(*base::declval<base::Box<const int> &>()), const int &>);
+static_assert(sizeof(base::Optional<base::Box<const int>>) == sizeof(void *));
 
 // Value equality on Box<T> is constrained on element equality.
 static_assert(CanEqSelf<base::Box<int>>);
@@ -684,6 +687,30 @@ TEST(BoxTest, BasicLifecycleDeepConstValueEqAndIntoRaw) {
     const base::Box<int> &cx1 = x1;
     EXPECT_EQ(*cx1, 77);
     EXPECT_EQ(*cx1.get(), 77);
+
+    // Box<const T> allocates, moves, destroys, and frees cleanly.
+    {
+        auto bc1 = base::make_box<const int>(42);
+        auto bc2 = base::make_box<const int>(99);
+        EXPECT_EQ(*bc1, 42);
+        EXPECT_EQ(bc1, x2);
+        bc1 = base::move(bc2);
+        EXPECT_EQ(*bc1, 99);
+        const int *raw_c = base::move(bc1).into_raw();
+        auto bc3 = base::Box<const int>::from_raw(raw_c);
+        EXPECT_EQ(*bc3, 99);
+
+        base::Optional<base::Box<const int>> opt_bc = base::try_make_box<const int>(123);
+        ASSERT_TRUE(opt_bc.has_value());
+        EXPECT_EQ(**opt_bc, 123);
+        opt_bc.emplace(456);
+        EXPECT_EQ(**opt_bc, 456);
+
+        auto bc_life = base::make_box<const LifecycleCounter>(7, &alive);
+        EXPECT_EQ(bc_life->id, 7);
+        EXPECT_EQ(alive, 1);
+    }
+    EXPECT_EQ(alive, 0);
 }
 
 TEST(BoxTest, NicheOptionalBoxAndIncompleteType) {

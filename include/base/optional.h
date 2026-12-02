@@ -431,7 +431,7 @@ class Optional<T &> {
     friend class Optional;
 
 public:
-    using value_type = T;
+    using value_type = remove_cv_t<T>;
 
     constexpr Optional() noexcept = default;
 
@@ -449,7 +449,8 @@ public:
 
     template <class U>
         requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
-    constexpr explicit Optional(InPlaceT, U &&ref [[clang::lifetimebound]]) noexcept : ptr_(base::addressof(static_cast<T &>(ref))) {}
+    constexpr explicit Optional(InPlaceT, U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>())))
+        : ptr_(base::addressof(static_cast<T &>(base::forward<U>(u)))) {}
 
     template <class U>
         requires(!is_lvalue_reference_v<U> || reference_converts_from_temporary_v<T &, U>)
@@ -459,7 +460,8 @@ public:
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
                  !detail::is_optional_v<remove_cvref_t<U>> && is_lvalue_reference_v<U> && is_convertible_v<U, T &> &&
                  !reference_converts_from_temporary_v<T &, U>)
-    constexpr Optional(U &&ref [[clang::lifetimebound]]) noexcept : ptr_(base::addressof(static_cast<T &>(ref))) {}
+    constexpr Optional(U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>())))
+        : ptr_(base::addressof(static_cast<T &>(base::forward<U>(u)))) {}
 
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, InPlaceT> && !SameAs<remove_cvref_t<U>, NullOptT> &&
@@ -521,8 +523,9 @@ public:
 
     template <class U>
         requires(is_lvalue_reference_v<U> && is_convertible_v<U, T &> && !reference_converts_from_temporary_v<T &, U>)
-    constexpr T &emplace(U &&ref [[clang::lifetimebound]]) noexcept {
-        ptr_ = base::addressof(static_cast<T &>(ref));
+    constexpr T &emplace(U &&u [[clang::lifetimebound]]) noexcept(noexcept(static_cast<T &>(base::declval<U>()))) {
+        T &ref = static_cast<T &>(base::forward<U>(u));
+        ptr_ = base::addressof(ref);
         return *ptr_;
     }
 

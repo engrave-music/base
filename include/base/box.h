@@ -38,7 +38,7 @@ struct Box {
             T *old = base::exchange(ptr_, base::exchange(other.ptr_, nullptr));
             if (old != nullptr) {
                 base::destroy_at(old);
-                base::free_bytes(old, sizeof(T), alignof(T));
+                base::free_bytes(const_cast<void *>(static_cast<const void *>(old)), sizeof(T), alignof(T));
             }
         }
         return *this;
@@ -51,9 +51,15 @@ struct Box {
         return base::exchange(ptr_, nullptr);
     }
 
-    [[nodiscard]] constexpr T *get() noexcept { return ptr_; }
+    [[nodiscard]] constexpr T *get() noexcept {
+        detail::debug_assert(ptr_ != nullptr);
+        return ptr_;
+    }
 
-    [[nodiscard]] constexpr const T *get() const noexcept { return ptr_; }
+    [[nodiscard]] constexpr const T *get() const noexcept {
+        detail::debug_assert(ptr_ != nullptr);
+        return ptr_;
+    }
 
     [[nodiscard]] constexpr T &operator*() noexcept {
         detail::debug_assert(ptr_ != nullptr);
@@ -88,7 +94,7 @@ private:
         T *old = base::exchange(ptr_, nullptr);
         if (old != nullptr) {
             base::destroy_at(old);
-            base::free_bytes(old, sizeof(T), alignof(T));
+            base::free_bytes(const_cast<void *>(static_cast<const void *>(old)), sizeof(T), alignof(T));
         }
     }
 

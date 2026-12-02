@@ -25,13 +25,22 @@ public:
 
     constexpr StrView(const char *s [[clang::lifetimebound]]) noexcept : data_(s), size_(s ? cstr_len(s) : 0) {}
 
-    // Zero-header interop with std::string, std::string_view, Span<char>, etc.
+    // Zero-header interop with owning string/buffer types (std::string, std::vector<char>, etc.).
     template <class S>
         requires(!SameAs<remove_cvref_t<S>, StrView> && !is_pointer_v<remove_cvref_t<S>> && !is_array_v<remove_cvref_t<S>> &&
                  requires(const S &s) {
                      requires(SameAs<decltype(s.data()), const char *> || SameAs<decltype(s.data()), char *>);
                      { s.size() } -> Integral;
-                 })
+                 } && detail::OwningContiguousRange<S>)
+    constexpr StrView(const S &s [[clang::lifetimebound]]) noexcept : data_(s.data()), size_(static_cast<usize>(s.size())) {}
+
+    // Zero-header interop with non-owning views (std::string_view, Span<char>, etc.).
+    template <class S>
+        requires(!SameAs<remove_cvref_t<S>, StrView> && !is_pointer_v<remove_cvref_t<S>> && !is_array_v<remove_cvref_t<S>> &&
+                 requires(const S &s) {
+                     requires(SameAs<decltype(s.data()), const char *> || SameAs<decltype(s.data()), char *>);
+                     { s.size() } -> Integral;
+                 } && !detail::OwningContiguousRange<S>)
     constexpr StrView(const S &s) noexcept : data_(s.data()), size_(static_cast<usize>(s.size())) {}
 
     [[nodiscard]] constexpr const char *data() const noexcept { return data_; }

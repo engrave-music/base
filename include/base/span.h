@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/optional.h"
 #include "base/traits.h"
 #include "base/utility.h"
 
@@ -38,6 +39,11 @@ concept ContiguousRangeFor =
         requires SpanQualificationConvertible<remove_pointer_t<decltype(r.data())>, T>;
         { r.size() } -> Integral;
     };
+
+// Owning containers expose .clear() (Vec, SmallVec, String, std::vector, std::string) or
+// .fill() (std::array); non-owning views (StrView, std::string_view, std::span) have neither.
+template <class R>
+concept OwningContiguousRange = requires(remove_cvref_t<R> &r) { r.clear(); } || requires(remove_cvref_t<R> &r) { r.fill(*r.data()); };
 
 template <class T, usize Extent>
 struct SpanStorage {
@@ -118,9 +124,21 @@ public:
     }
 
     template <class R>
-        requires(detail::ContiguousRangeFor<R, T> && (is_const_v<T> || is_lvalue_reference_v<R>) )
+        requires(detail::ContiguousRangeFor<R, T> && detail::OwningContiguousRange<R> && (is_const_v<T> || is_lvalue_reference_v<R>) )
     constexpr explicit(Extent != dynamic_extent) Span(R &&r [[clang::lifetimebound]]) noexcept
         : storage_(r.data(), static_cast<usize>(r.size())) {
+        if constexpr (Extent != dynamic_extent) {
+            if constexpr (is_signed_v<remove_cvref_t<decltype(r.size())>>) {
+                detail::debug_assert(r.size() >= 0 && static_cast<usize>(r.size()) == Extent);
+            } else {
+                detail::debug_assert(static_cast<usize>(r.size()) == Extent);
+            }
+        }
+    }
+
+    template <class R>
+        requires(detail::ContiguousRangeFor<R, T> && !detail::OwningContiguousRange<R> && (is_const_v<T> || is_lvalue_reference_v<R>) )
+    constexpr explicit(Extent != dynamic_extent) Span(R &&r) noexcept : storage_(r.data(), static_cast<usize>(r.size())) {
         if constexpr (Extent != dynamic_extent) {
             if constexpr (is_signed_v<remove_cvref_t<decltype(r.size())>>) {
                 detail::debug_assert(r.size() >= 0 && static_cast<usize>(r.size()) == Extent);
@@ -167,6 +185,15 @@ public:
             detail::debug_assert(i < storage_.size_);
         }
         return storage_.data_[i];
+    }
+
+    [[nodiscard]] constexpr Optional<T &> get(usize i) const noexcept {
+        if constexpr (Extent == 0) {
+            return nullopt;
+        } else {
+            if (i >= storage_.size_) return nullopt;
+            return storage_.data_[i];
+        }
     }
 
     template <usize Count>

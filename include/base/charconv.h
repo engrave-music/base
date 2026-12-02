@@ -11,6 +11,7 @@ namespace base {
 
 inline constexpr usize kMaxIntChars = 21;
 inline constexpr usize kMaxBinChars = 65;
+// Sized for shortest round-trip float formatting only (not arbitrary FloatFormat::Fixed / high precision).
 inline constexpr usize kMaxFloatChars = 32;
 
 // Error classification for numeric parsing:

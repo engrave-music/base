@@ -5401,8 +5401,19 @@ inline bool decode_dom_string(JsonRef ref, String &out, JsonDecodeError &err) {
 }
 
 template <class T, class ReadFn>
-inline bool decode_dom_opt(JsonRef ref, Optional<T> &opt, bool reject_null, ReadFn &&read_elem) {
-    if (ref.is_missing() || (!reject_null && ref.is_null())) {
+inline bool decode_dom_opt(JsonRef ref, Optional<T> &opt, bool reject_null, JsonErrorCode null_code, StrView null_msg, JsonDecodeError &err,
+                           ReadFn &&read_elem) {
+    if (ref.is_missing()) {
+        opt.reset();
+        return true;
+    }
+    if (ref.is_null()) {
+        if (reject_null) {
+            err.code = null_code;
+            err.offset = 0;
+            err.detail.assign(null_msg);
+            return false;
+        }
         opt.reset();
         return true;
     }
@@ -5446,29 +5457,29 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
         case JsonFieldKind::F64: return decode_dom_f64(ref, *reinterpret_cast<f64 *>(member), err);
         case JsonFieldKind::BaseString: return decode_dom_string(ref, *reinterpret_cast<String *>(member), err);
         case JsonFieldKind::OptBool:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<bool> *>(member), reject_null,
-                                  [&](bool &v) { return decode_dom_bool(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<bool> *>(member), reject_null, JsonErrorCode::ExpectedBool,
+                                  "expected boolean", err, [&](bool &v) { return decode_dom_bool(ref, v, err); });
         case JsonFieldKind::OptI32:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<i32> *>(member), reject_null,
-                                  [&](i32 &v) { return decode_dom_int(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<i32> *>(member), reject_null, JsonErrorCode::ExpectedInt,
+                                  "expected integer", err, [&](i32 &v) { return decode_dom_int(ref, v, err); });
         case JsonFieldKind::OptI64:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<i64> *>(member), reject_null,
-                                  [&](i64 &v) { return decode_dom_int(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<i64> *>(member), reject_null, JsonErrorCode::ExpectedInt,
+                                  "expected integer", err, [&](i64 &v) { return decode_dom_int(ref, v, err); });
         case JsonFieldKind::OptU32:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<u32> *>(member), reject_null,
-                                  [&](u32 &v) { return decode_dom_int(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<u32> *>(member), reject_null, JsonErrorCode::ExpectedInt,
+                                  "expected integer", err, [&](u32 &v) { return decode_dom_int(ref, v, err); });
         case JsonFieldKind::OptU64:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<u64> *>(member), reject_null,
-                                  [&](u64 &v) { return decode_dom_int(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<u64> *>(member), reject_null, JsonErrorCode::ExpectedInt,
+                                  "expected integer", err, [&](u64 &v) { return decode_dom_int(ref, v, err); });
         case JsonFieldKind::OptF32:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<f32> *>(member), reject_null,
-                                  [&](f32 &v) { return decode_dom_f32(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<f32> *>(member), reject_null, JsonErrorCode::ExpectedNumber,
+                                  "expected number", err, [&](f32 &v) { return decode_dom_f32(ref, v, err); });
         case JsonFieldKind::OptF64:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<f64> *>(member), reject_null,
-                                  [&](f64 &v) { return decode_dom_f64(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<f64> *>(member), reject_null, JsonErrorCode::ExpectedNumber,
+                                  "expected number", err, [&](f64 &v) { return decode_dom_f64(ref, v, err); });
         case JsonFieldKind::OptBaseString:
-            return decode_dom_opt(ref, *reinterpret_cast<Optional<String> *>(member), reject_null,
-                                  [&](String &v) { return decode_dom_string(ref, v, err); });
+            return decode_dom_opt(ref, *reinterpret_cast<Optional<String> *>(member), reject_null, JsonErrorCode::ExpectedString,
+                                  "expected string", err, [&](String &v) { return decode_dom_string(ref, v, err); });
         case JsonFieldKind::VecI32:
             return decode_dom_vec(ref, *reinterpret_cast<Vec<i32> *>(member), err,
                                   [&](JsonRef er, i32 &v) { return decode_dom_int(er, v, err); });
@@ -5483,7 +5494,17 @@ bool decode_direct_dom_field(JsonRef ref, const JsonFieldDesc &f, void *obj, Jso
                                   [&](JsonRef er, String &v) { return decode_dom_string(er, v, err); });
         case JsonFieldKind::NestedObject: return JsonFastAccess::decode_object_dom_impl(ref, *f.sub.ptr, member, err);
         case JsonFieldKind::OptNestedObject: {
-            if (ref.is_missing() || (!reject_null && ref.is_null())) {
+            if (ref.is_missing()) {
+                f.mutate_fn(member, true);
+                return true;
+            }
+            if (ref.is_null()) {
+                if (reject_null) {
+                    err.code = JsonErrorCode::ExpectedObject;
+                    err.offset = 0;
+                    err.detail.assign("expected JSON object");
+                    return false;
+                }
                 f.mutate_fn(member, true);
                 return true;
             }
@@ -5677,7 +5698,37 @@ bool JsonFastAccess::decode_vec_nested_text(JsonReader &r, const char *&cur_io, 
 bool JsonFastAccess::decode_direct_text_opt_field(JsonReader &r, const JsonFieldDesc &f, unsigned char *member, JsonDecodeError &err) {
     skip_ws_fast(r);
     const StrView in = r.input();
-    if ((f.flags & kFieldRejectNull) == 0 && r.offset() < in.size() && in[r.offset()] == 'n') {
+    if (r.offset() < in.size() && in[r.offset()] == 'n') {
+        if ((f.flags & kFieldRejectNull) != 0) {
+            err.offset = r.offset();
+            switch (f.kind) {
+                case JsonFieldKind::OptBool:
+                    err.code = JsonErrorCode::ExpectedBool;
+                    err.detail.assign("expected boolean");
+                    return false;
+                case JsonFieldKind::OptI32:
+                case JsonFieldKind::OptI64:
+                case JsonFieldKind::OptU32:
+                case JsonFieldKind::OptU64:
+                    err.code = JsonErrorCode::ExpectedInt;
+                    err.detail.assign("expected integer");
+                    return false;
+                case JsonFieldKind::OptF32:
+                case JsonFieldKind::OptF64:
+                    err.code = JsonErrorCode::ExpectedNumber;
+                    err.detail.assign("expected number");
+                    return false;
+                case JsonFieldKind::OptBaseString:
+                    err.code = JsonErrorCode::ExpectedString;
+                    err.detail.assign("expected string");
+                    return false;
+                case JsonFieldKind::OptNestedObject:
+                    err.code = JsonErrorCode::ExpectedObject;
+                    err.detail.assign("expected JSON object");
+                    return false;
+                default: base::unreachable();
+            }
+        }
         if (!r.read_null()) return false;
         switch (f.kind) {
             case JsonFieldKind::OptBool: reinterpret_cast<Optional<bool> *>(member)->reset(); return true;

@@ -36,6 +36,11 @@ inline constexpr bool is_non_borrowing_fn_ref_target_v =
     is_fn_ref_v<remove_cvref_t<F>> || RefWrapper<F> || is_function_v<remove_reference_t<F>> ||
     (is_pointer_v<decay_t<F>> && is_function_v<remove_pointer_t<decay_t<F>>>);
 
+template <class R, class Sig>
+inline constexpr bool is_safe_fn_ref_fallback_v =
+    is_convertible_v<R, FnRef<Sig>> && (is_fn_ref_v<remove_cvref_t<R>> || is_lvalue_reference_v<R> ||
+                                        (is_pointer_v<remove_cvref_t<R>> && is_function_v<remove_pointer_t<remove_cvref_t<R>>>) );
+
 template <class F>
 concept NullableCallable = is_pointer_v<remove_cvref_t<F>> || is_member_pointer_v<remove_cvref_t<F>> ||
                            requires { typename remove_cvref_t<F>::is_nullable_callable; };
@@ -633,13 +638,13 @@ public:
     }
 
     template <class U>
-        requires(is_convertible_v<U &&, FnRef<Sig>>)
+        requires(detail::is_safe_fn_ref_fallback_v<U &&, Sig>)
     [[nodiscard]] constexpr FnRef<Sig> value_or(U &&default_val) const {
         return has_value() ? fn_ : static_cast<FnRef<Sig>>(base::forward<U>(default_val));
     }
 
     template <class F>
-        requires(Invocable<F> && is_convertible_v<invoke_result_t<F>, FnRef<Sig>>)
+        requires(Invocable<F> && detail::is_safe_fn_ref_fallback_v<invoke_result_t<F>, Sig>)
     [[nodiscard]] constexpr FnRef<Sig> value_or_else(F &&f) const {
         return has_value() ? fn_ : static_cast<FnRef<Sig>>(base::invoke(base::forward<F>(f)));
     }

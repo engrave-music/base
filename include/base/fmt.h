@@ -24,7 +24,9 @@ struct StrBuf {
 
     void append(const char *s, usize n) { buf_.append(s, n); }
 
-    void append(usize count, char ch) { buf_.append(count, ch); }
+    void append(usize, char) = delete;
+
+    void append_repeated(char ch, usize count) { buf_.append_repeated(ch, count); }
 
     void push_back(char ch) { buf_.push_back(ch); }
 
@@ -83,6 +85,7 @@ struct FormatArg {
         Char,
         I64,
         U64,
+        F32,
         F64,
         Str,
         Ptr,
@@ -94,20 +97,76 @@ struct FormatArg {
         void (*fn)(StrBuf &, const void *, const FormatSpec &);
     };
 
-    Kind kind = Kind::Ptr;
+    Kind kind;
 
     union {
         bool b;
         char c;
         i64 i;
         u64 u;
-        double f;
+        f32 f32_val;
+        f64 f64_val;
         StrView s;
         const void *p;
         CustomRef custom;
     };
 
     constexpr FormatArg() noexcept : kind(Kind::Ptr), p(nullptr) {}
+
+    [[nodiscard]] static constexpr FormatArg from_bool(bool v) noexcept { return FormatArg(BoolTag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_char(char v) noexcept { return FormatArg(CharTag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_i64(i64 v) noexcept { return FormatArg(I64Tag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_u64(u64 v) noexcept { return FormatArg(U64Tag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_f32(f32 v) noexcept { return FormatArg(F32Tag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_f64(f64 v) noexcept { return FormatArg(F64Tag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_str(StrView v) noexcept { return FormatArg(StrTag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_ptr(const void *v) noexcept { return FormatArg(PtrTag{}, v); }
+
+    [[nodiscard]] static constexpr FormatArg from_custom(CustomRef v) noexcept { return FormatArg(CustomTag{}, v); }
+
+private:
+    struct BoolTag {};
+
+    struct CharTag {};
+
+    struct I64Tag {};
+
+    struct U64Tag {};
+
+    struct F32Tag {};
+
+    struct F64Tag {};
+
+    struct StrTag {};
+
+    struct PtrTag {};
+
+    struct CustomTag {};
+
+    constexpr FormatArg(BoolTag, bool v) noexcept : kind(Kind::Bool), b(v) {}
+
+    constexpr FormatArg(CharTag, char v) noexcept : kind(Kind::Char), c(v) {}
+
+    constexpr FormatArg(I64Tag, i64 v) noexcept : kind(Kind::I64), i(v) {}
+
+    constexpr FormatArg(U64Tag, u64 v) noexcept : kind(Kind::U64), u(v) {}
+
+    constexpr FormatArg(F32Tag, f32 v) noexcept : kind(Kind::F32), f32_val(v) {}
+
+    constexpr FormatArg(F64Tag, f64 v) noexcept : kind(Kind::F64), f64_val(v) {}
+
+    constexpr FormatArg(StrTag, StrView v) noexcept : kind(Kind::Str), s(v) {}
+
+    constexpr FormatArg(PtrTag, const void *v) noexcept : kind(Kind::Ptr), p(v) {}
+
+    constexpr FormatArg(CustomTag, CustomRef v) noexcept : kind(Kind::Custom), custom(v) {}
 };
 
 template <class T>
@@ -125,6 +184,8 @@ consteval FormatArg::Kind classify_format_arg() noexcept {
         } else {
             return FormatArg::Kind::U64;
         }
+    } else if constexpr (SameAs<U, f32>) {
+        return FormatArg::Kind::F32;
     } else if constexpr (FloatingPoint<U>) {
         return FormatArg::Kind::F64;
     } else if constexpr (SameAs<U, nullptr_t>) {
@@ -262,6 +323,7 @@ constexpr const char *validate_spec_for_kind(const FormatSpec &spec, FormatArg::
                 default: return "invalid presentation type for integer argument";
             }
         }
+        case FormatArg::Kind::F32:
         case FormatArg::Kind::F64: {
             switch (spec.type) {
                 case '\0':
@@ -401,55 +463,43 @@ consteval bool is_valid_format_string(StrView fmt) noexcept {
 template <class T>
 [[nodiscard]] inline FormatArg make_format_arg(const T &val) noexcept {
     using U = remove_cv_t<T>;
-    FormatArg arg;
     if constexpr (HasCustomFormatter<U>) {
-        arg.kind = FormatArg::Kind::Custom;
-        arg.custom = {
+        return FormatArg::from_custom({
             static_cast<const void *>(base::addressof(val)),
             [](StrBuf &out, const void *ptr, const FormatSpec &spec) { Formatter<U>::format(out, *static_cast<const U *>(ptr), spec); },
-        };
+        });
     } else if constexpr (SameAs<U, bool>) {
-        arg.kind = FormatArg::Kind::Bool;
-        arg.b = val;
+        return FormatArg::from_bool(val);
     } else if constexpr (SameAs<U, char>) {
-        arg.kind = FormatArg::Kind::Char;
-        arg.c = val;
+        return FormatArg::from_char(val);
     } else if constexpr (Integral<U>) {
         if constexpr (is_signed_v<U>) {
-            arg.kind = FormatArg::Kind::I64;
-            arg.i = static_cast<i64>(val);
+            return FormatArg::from_i64(static_cast<i64>(val));
         } else {
-            arg.kind = FormatArg::Kind::U64;
-            arg.u = static_cast<u64>(val);
+            return FormatArg::from_u64(static_cast<u64>(val));
         }
+    } else if constexpr (SameAs<U, f32>) {
+        return FormatArg::from_f32(val);
     } else if constexpr (FloatingPoint<U>) {
-        arg.kind = FormatArg::Kind::F64;
-        arg.f = static_cast<double>(val);
+        return FormatArg::from_f64(static_cast<f64>(val));
     } else if constexpr (SameAs<U, nullptr_t>) {
-        arg.kind = FormatArg::Kind::Ptr;
-        arg.p = nullptr;
+        return FormatArg::from_ptr(nullptr);
     } else if constexpr (SameAs<U, const char *> || SameAs<U, char *>) {
-        arg.kind = FormatArg::Kind::Str;
-        arg.s = StrView(val);
+        return FormatArg::from_str(StrView(val));
     } else if constexpr (is_bounded_array_v<U> && SameAs<remove_cv_t<remove_extent_t<U>>, char>) {
-        arg.kind = FormatArg::Kind::Str;
-        arg.s = StrView(static_cast<const char *>(val));
+        return FormatArg::from_str(StrView(static_cast<const char *>(val)));
     } else if constexpr (SameAs<U, StrView>) {
-        arg.kind = FormatArg::Kind::Str;
-        arg.s = val;
+        return FormatArg::from_str(val);
     } else if constexpr (SameAs<U, String>) {
-        arg.kind = FormatArg::Kind::Str;
-        arg.s = val.view();
+        return FormatArg::from_str(val.view());
     } else if constexpr (is_convertible_v<const U &, StrView>) {
-        arg.kind = FormatArg::Kind::Str;
-        arg.s = static_cast<StrView>(val);
+        return FormatArg::from_str(static_cast<StrView>(val));
     } else if constexpr (SameAs<U, const void *> || SameAs<U, void *>) {
-        arg.kind = FormatArg::Kind::Ptr;
-        arg.p = val;
+        return FormatArg::from_ptr(val);
     } else {
         static_assert(always_false_v<U>, "Type is not formattable; specialize base::Formatter<T>");
+        return FormatArg{};
     }
-    return arg;
 }
 
 void vformat_to(StrBuf &out, StrView fmt, Span<const FormatArg> args);
