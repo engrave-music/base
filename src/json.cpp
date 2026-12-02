@@ -782,10 +782,17 @@ usize JsonArray::grow_capacity(usize min_cap) const noexcept {
 
 void JsonArray::reallocate_to(usize new_cap) {
     if (new_cap == 0 || new_cap > max_size()) base::oom_abort();
-    static_assert(TriviallyRelocatable<Json>, "JsonArray relocation assumes trivially relocatable Json");
-    void *mem = base::realloc_bytes(data_, cap_ * sizeof(Json), new_cap * sizeof(Json), alignof(Json));
+    void *mem = base::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
     if (!mem) base::oom_abort();
-    data_ = static_cast<Json *>(mem);
+    Json *new_data = static_cast<Json *>(mem);
+    for (usize i = 0; i < size_; ++i) {
+        base::construct_at(new_data + i, base::move(data_[i]));
+        base::destroy_at(data_ + i);
+    }
+    if (data_) {
+        base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));
+    }
+    data_ = new_data;
     cap_ = new_cap;
 }
 
@@ -4799,26 +4806,28 @@ void JsonWriter::write_u64(u64 v) {
 }
 
 void JsonWriter::write_int(int v) {
-    if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
-        String &buf = detail::StrBufAccess::buffer(*out_);
-        if (buf.is_long()) [[likely]] {
-            char *const base_p = buf.data();
-            const usize len = buf.size();
-            const usize cap = buf.capacity();
-            if (cap - len >= 16) [[likely]] {
-                char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
-                u32 uv = static_cast<u32>(v);
-                if (v < 0) {
-                    *dst++ = '-';
-                    uv = 0u - uv;
-                }
-                if (uv < 10000u) [[likely]] {
-                    dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, uv);
-                    detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+    if constexpr (sizeof(int) == 4) {
+        if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
+            String &buf = detail::StrBufAccess::buffer(*out_);
+            if (buf.is_long()) [[likely]] {
+                char *const base_p = buf.data();
+                const usize len = buf.size();
+                const usize cap = buf.capacity();
+                if (cap - len >= 16) [[likely]] {
+                    char *dst = detail::JsonFastAccess::before_value_compact(*this, base_p + len);
+                    u32 uv = static_cast<u32>(v);
+                    if (v < 0) {
+                        *dst++ = '-';
+                        uv = 0u - uv;
+                    }
+                    if (uv < 10000u) [[likely]] {
+                        dst = detail::JsonFastAccess::write_u32_lt10000_to(dst, uv);
+                        detail::JsonFastAccess::sync_known_long(buf, base_p, dst);
+                        return;
+                    }
+                    detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, static_cast<u64>(uv));
                     return;
                 }
-                detail::JsonFastAccess::finish_u64_large(buf, base_p, dst, static_cast<u64>(uv));
-                return;
             }
         }
     }

@@ -810,9 +810,9 @@ template <class... Args>
     auto guard = base::make_defer([new_data, new_cap]() noexcept { base::free_bytes(new_data, new_cap * sizeof(Json), alignof(Json)); });
     Json *slot = base::construct_at(new_data + size_, base::forward<Args>(args)...);
     guard.dismiss();
-    if (size_ > 0) {
-        static_assert(TriviallyRelocatable<Json>, "JsonArray relocation assumes trivially relocatable Json");
-        __builtin_memcpy(static_cast<void *>(new_data), static_cast<const void *>(data_), size_ * sizeof(Json));
+    for (usize i = 0; i < size_; ++i) {
+        base::construct_at(new_data + i, base::move(data_[i]));
+        base::destroy_at(data_ + i);
     }
     if (data_) {
         base::free_bytes(data_, cap_ * sizeof(Json), alignof(Json));

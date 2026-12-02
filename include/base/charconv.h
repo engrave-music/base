@@ -91,7 +91,7 @@ template <CharconvInt T>
 
 // Whole-slice integer parse in radix [2, 36] (case-insensitive digits, no leading '+' or whitespace, no trailing chars).
 template <CharconvInt T>
-[[nodiscard]] inline Expected<T, ParseNumError> from_chars(StrView s, int radix = 10) noexcept {
+[[nodiscard]] inline Expected<remove_cv_t<T>, ParseNumError> from_chars(StrView s, int radix = 10) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (is_signed_v<U>) {
         auto res = detail::from_chars_i64(s, radix);
@@ -116,7 +116,7 @@ template <CharconvInt T>
 
 // Whole-slice finite decimal/scientific float parse (correctly rounded IEEE-754, rounding-mode independent).
 template <CharconvFloat T>
-[[nodiscard]] inline Expected<T, ParseNumError> from_chars(StrView s) noexcept {
+[[nodiscard]] inline Expected<remove_cv_t<T>, ParseNumError> from_chars(StrView s) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (SameAs<U, f32>) {
         auto res = detail::from_chars_f32(s);
@@ -131,7 +131,7 @@ template <CharconvFloat T>
 
 // Prefix integer parse in radix [2, 36]; returns parsed value and unconsumed suffix.
 template <CharconvInt T>
-[[nodiscard]] inline Expected<Parsed<T>, ParseNumError> from_chars_prefix(StrView s, int radix = 10) noexcept {
+[[nodiscard]] inline Expected<Parsed<remove_cv_t<T>>, ParseNumError> from_chars_prefix(StrView s, int radix = 10) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (is_signed_v<U>) {
         auto res = detail::from_chars_i64_prefix(s, radix);
@@ -141,7 +141,7 @@ template <CharconvInt T>
                 return Unexpected(ParseNumError::Overflow);
             }
         }
-        return Parsed<T>{static_cast<U>(res->value), res->rest};
+        return Parsed<U>{static_cast<U>(res->value), res->rest};
     } else {
         auto res = detail::from_chars_u64_prefix(s, radix);
         if (!res) return Unexpected(res.error());
@@ -150,22 +150,22 @@ template <CharconvInt T>
                 return Unexpected(ParseNumError::Overflow);
             }
         }
-        return Parsed<T>{static_cast<U>(res->value), res->rest};
+        return Parsed<U>{static_cast<U>(res->value), res->rest};
     }
 }
 
 // Prefix finite decimal/scientific float parse; returns parsed value and unconsumed suffix.
 template <CharconvFloat T>
-[[nodiscard]] inline Expected<Parsed<T>, ParseNumError> from_chars_prefix(StrView s) noexcept {
+[[nodiscard]] inline Expected<Parsed<remove_cv_t<T>>, ParseNumError> from_chars_prefix(StrView s) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (SameAs<U, f32>) {
         auto res = detail::from_chars_f32_prefix(s);
         if (!res) return Unexpected(res.error());
-        return Parsed<T>{res->value, res->rest};
+        return Parsed<U>{res->value, res->rest};
     } else {
         auto res = detail::from_chars_f64_prefix(s);
         if (!res) return Unexpected(res.error());
-        return Parsed<T>{res->value, res->rest};
+        return Parsed<U>{res->value, res->rest};
     }
 }
 

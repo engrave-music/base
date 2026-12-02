@@ -187,8 +187,11 @@ std::to_chars_result to_chars_float(char *first, char *last, double abs_val, con
             return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
         }
         default: {
-            const int prec = spec.precision <= 0 ? 1 : static_cast<int>(spec.precision);
-            return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
+            if (spec.precision >= 0) {
+                const int prec = spec.precision == 0 ? 1 : static_cast<int>(spec.precision);
+                return std::to_chars(first, last, abs_val, std::chars_format::general, prec);
+            }
+            return std::to_chars(first, last, abs_val);
         }
     }
 }
@@ -227,7 +230,9 @@ void format_f64(StrBuf &out, double val, const FormatSpec &spec) {
     char *begin_ptr = stack_buf;
     usize len = 0;
 
-    if (spec.type == '\0' && spec.precision < 0) {
+    const bool has_float_type =
+        spec.type == 'f' || spec.type == 'F' || spec.type == 'e' || spec.type == 'E' || spec.type == 'g' || spec.type == 'G';
+    if (!has_float_type && spec.precision < 0) {
         char *end_written = detail::charconv::write_f64_to(stack_buf, abs_val);
         len = static_cast<usize>(end_written - stack_buf);
     } else {

@@ -1067,4 +1067,28 @@ TEST(CharconvFloatParseTest, RandomDecimalStrings50kParity) {
     }
 }
 
+TEST(CharconvApiTest, CvQualifiedTypeArgumentsReturnUnqualified) {
+    auto a = base::from_chars<const base::i32>("42");
+    static_assert(base::SameAs<decltype(a), base::Expected<base::i32, base::ParseNumError>>);
+    ASSERT_TRUE(a.has_value());
+    EXPECT_EQ(*a, 42);
+
+    auto b = base::from_chars<volatile base::u16>("65535");
+    static_assert(base::SameAs<decltype(b), base::Expected<base::u16, base::ParseNumError>>);
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(*b, 65535u);
+
+    auto c = base::from_chars_prefix<const base::f32>("1.5px");
+    static_assert(base::SameAs<decltype(c), base::Expected<base::Parsed<base::f32>, base::ParseNumError>>);
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(c->value, 1.5f);
+    EXPECT_EQ(c->rest, "px");
+
+    auto d = base::from_chars_prefix<volatile base::f64>("-2.25!");
+    static_assert(base::SameAs<decltype(d), base::Expected<base::Parsed<base::f64>, base::ParseNumError>>);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(d->value, -2.25);
+    EXPECT_EQ(d->rest, "!");
+}
+
 } // namespace

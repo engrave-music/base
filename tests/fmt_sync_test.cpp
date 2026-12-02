@@ -135,6 +135,7 @@ TEST(FmtTest, FloatingPointAndSpecialValues) {
     EXPECT_EQ(base::format("{:.2E}", 1234.5), "1.23E+03");
     EXPECT_EQ(base::format("{:.4g}", 12.3456), "12.35");
     EXPECT_EQ(base::format("{}", 0.5), "0.5");
+    EXPECT_EQ(base::format("{:d}", 3.14159), "3.14159");
 
     const double pos_inf = std::numeric_limits<double>::infinity();
     const double neg_inf = -pos_inf;
