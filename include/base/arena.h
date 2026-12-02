@@ -268,8 +268,9 @@ public:
             DtorNode *run_node = nullptr;
             for (usize i = 0; i < count; ++i) {
                 DtorNode *const head_before = dtor_head_;
+                const u64 epoch_before = mark_epoch_;
                 base::construct_at(arr + i);
-                if (run_node != nullptr && dtor_head_ == head_before) {
+                if (run_node != nullptr && dtor_head_ == head_before && mark_epoch_ == epoch_before) {
                     ++run_node->count;
                 } else {
                     void *node_mem =
@@ -333,8 +334,9 @@ public:
             DtorNode *run_node = nullptr;
             for (usize i = 0; i < count; ++i) {
                 DtorNode *const head_before = dtor_head_;
+                const u64 epoch_before = mark_epoch_;
                 base::construct_at(arr + i, src[i]);
-                if (run_node != nullptr && dtor_head_ == head_before) {
+                if (run_node != nullptr && dtor_head_ == head_before && mark_epoch_ == epoch_before) {
                     ++run_node->count;
                 } else {
                     void *node_mem =
@@ -366,7 +368,10 @@ public:
         return dst;
     }
 
-    [[nodiscard]] Mark mark() const noexcept { return Mark{this, reset_gen_, head_, head_ ? head_->offset : 0, dtor_head_, bytes_used_}; }
+    [[nodiscard]] Mark mark() const noexcept {
+        ++mark_epoch_;
+        return Mark{this, reset_gen_, head_, head_ ? head_->offset : 0, dtor_head_, bytes_used_};
+    }
 
     void rewind(Mark m) noexcept {
         detail::debug_assert(m.arena == this);
@@ -545,6 +550,7 @@ private:
     usize max_block_bytes_ = k_default_max_block_bytes;
     usize next_block_bytes_ = k_default_initial_block_bytes;
     u64 reset_gen_ = 0;
+    mutable u64 mark_epoch_ = 0;
 };
 
 inline void swap(Arena &lhs, Arena &rhs) noexcept { lhs.swap(rhs); }

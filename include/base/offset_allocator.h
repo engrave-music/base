@@ -117,7 +117,8 @@ public:
 
     template <class U>
         requires(is_convertible_v<U &&, OffsetAlloc>)
-    [[nodiscard]] constexpr OffsetAlloc value_or(U &&default_val) const noexcept {
+    [[nodiscard]] constexpr OffsetAlloc value_or(U &&default_val) const
+        noexcept(noexcept(static_cast<OffsetAlloc>(base::forward<U>(default_val)))) {
         return has_value() ? val_ : static_cast<OffsetAlloc>(base::forward<U>(default_val));
     }
 

@@ -551,10 +551,16 @@ struct Vec {
         } else {
             usize read = write + 1;
             auto guard = base::make_defer([this, n, &write, &read]() noexcept {
-                for (; read < n; ++read) {
-                    base::construct_at(data_ + write, base::move(data_[read]));
-                    base::destroy_at(data_ + read);
-                    ++write;
+                if constexpr (is_nothrow_move_constructible_v<T>) {
+                    for (; read < n; ++read) {
+                        base::construct_at(data_ + write, base::move(data_[read]));
+                        base::destroy_at(data_ + read);
+                        ++write;
+                    }
+                } else {
+                    for (; read < n; ++read) {
+                        base::destroy_at(data_ + read);
+                    }
                 }
                 size_ = write;
             });

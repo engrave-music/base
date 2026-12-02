@@ -946,11 +946,9 @@ TEST(ThreadTest, AutoJoinStopTokenAndIds) {
     base::Mutex<DetachedState> det_mtx;
     base::CondVar det_cv;
     ASSERT_TRUE(base::Thread::spawn_detached([&] {
-        {
-            auto g = det_mtx.lock();
-            g->tid = base::this_thread::id();
-            g->done = true;
-        }
+        auto g = det_mtx.lock();
+        g->tid = base::this_thread::id();
+        g->done = true;
         det_cv.notify_one();
     }));
     {

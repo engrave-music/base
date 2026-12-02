@@ -89,14 +89,14 @@ bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept 
 
 void CondVar::notify_one() noexcept {
     inner_mu_.lock();
-    inner_mu_.unlock();
     WakeConditionVariable(as_cv(storage_));
+    inner_mu_.unlock();
 }
 
 void CondVar::notify_all() noexcept {
     inner_mu_.lock();
-    inner_mu_.unlock();
     WakeAllConditionVariable(as_cv(storage_));
+    inner_mu_.unlock();
 }
 
 void CondVar::notify_all_raw() noexcept { WakeAllConditionVariable(as_cv(storage_)); }
@@ -173,14 +173,14 @@ bool CondVar::wait_until_raw(detail::RawMutex &mu, TimePoint deadline) noexcept 
 
 void CondVar::notify_one() noexcept {
     inner_mu_.lock();
-    inner_mu_.unlock();
     pthread_cond_signal(as_pc(storage_));
+    inner_mu_.unlock();
 }
 
 void CondVar::notify_all() noexcept {
     inner_mu_.lock();
-    inner_mu_.unlock();
     pthread_cond_broadcast(as_pc(storage_));
+    inner_mu_.unlock();
 }
 
 void CondVar::notify_all_raw() noexcept { pthread_cond_broadcast(as_pc(storage_)); }
@@ -286,8 +286,8 @@ bool stop_state_request_stop(StopState *state) noexcept {
         // Synchronize via CondVar's leaf inner_mu (never any user mutex!) to eliminate lost wakeups
         // and self-deadlock/ABBA when request_stop() is called while holding a user mutex.
         inner_mu->lock();
-        inner_mu->unlock();
         cv->notify_all_raw();
+        inner_mu->unlock();
 
         state->mu.lock();
         w->notifying = false;

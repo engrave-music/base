@@ -364,12 +364,16 @@ public:
     template <class U = remove_cv_t<T>>
         requires(!SameAs<remove_cvref_t<U>, Expected> && !SameAs<remove_cvref_t<U>, OkTag> && !detail::is_ok_v<remove_cvref_t<U>> &&
                  !detail::is_unexpected_v<remove_cvref_t<U>> && is_constructible_v<T, U> && is_assignable_v<T &, U> &&
-                 (is_nothrow_constructible_v<T, U> || is_nothrow_move_constructible_v<T> || is_nothrow_move_constructible_v<E>) )
+                 is_nothrow_move_constructible_v<T>)
     constexpr Expected &operator=(U &&val) noexcept(is_nothrow_constructible_v<T, U> && is_nothrow_assignable_v<T &, U>) {
         if (has_val_) {
             storage_.val_ = base::forward<U>(val);
         } else {
-            reinit_val(base::forward<U>(val));
+            // Stage tmp before destroying storage_.err_ so aliased arguments like `x = x.error()` remain alive.
+            T tmp(base::forward<U>(val));
+            base::destroy_at(base::addressof(storage_.err_));
+            construct_val(base::move(tmp));
+            has_val_ = true;
         }
         return *this;
     }

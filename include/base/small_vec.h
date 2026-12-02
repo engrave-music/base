@@ -669,10 +669,16 @@ struct SmallVec {
         } else {
             usize read = write + 1;
             auto guard = base::make_defer([this, ptr, n, &write, &read]() noexcept {
-                for (; read < n; ++read) {
-                    base::construct_at(ptr + write, base::move(ptr[read]));
-                    base::destroy_at(ptr + read);
-                    ++write;
+                if constexpr (is_nothrow_move_constructible_v<T>) {
+                    for (; read < n; ++read) {
+                        base::construct_at(ptr + write, base::move(ptr[read]));
+                        base::destroy_at(ptr + read);
+                        ++write;
+                    }
+                } else {
+                    for (; read < n; ++read) {
+                        base::destroy_at(ptr + read);
+                    }
                 }
                 size_ = write;
             });
