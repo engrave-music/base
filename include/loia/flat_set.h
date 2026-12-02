@@ -3,6 +3,7 @@
 #include "loia/algo.h"
 #include "loia/optional.h"
 #include "loia/span.h"
+#include "loia/str_view.h"
 #include "loia/traits.h"
 #include "loia/utility.h"
 #include "loia/vec.h"
@@ -13,6 +14,62 @@ namespace detail::flat_detail {
 
 template <class C>
 concept IsTransparent = requires { typename C::is_transparent; };
+
+template <class C, class K, class Key>
+concept TransparentComparable = IsTransparent<C> && !SameAs<remove_cvref_t<Key>, K> && requires(const C &c, const K &k, const Key &key) {
+    { c(k, key) } -> ConvertibleTo<bool>;
+    { c(key, k) } -> ConvertibleTo<bool>;
+};
+
+template <class K, class Key>
+inline constexpr bool NeedsArithmeticKeyMaterialization =
+    is_arithmetic_v<remove_cvref_t<K>> && is_arithmetic_v<remove_cvref_t<Key>> && !SameAs<remove_cvref_t<Key>, remove_cvref_t<K>>;
+
+template <class S>
+concept CharStringLike = !is_pointer_v<remove_cvref_t<S>> && !is_array_v<remove_cvref_t<S>> && requires(const remove_cvref_t<S> &s) {
+    requires(SameAs<decltype(s.data()), const char *> || SameAs<decltype(s.data()), char *>);
+    { s.size() } -> Integral;
+};
+
+template <class S>
+concept TransparentStrArg =
+    SameAs<remove_cvref_t<S>, StrView> || SameAs<decay_t<S>, const char *> || SameAs<decay_t<S>, char *> || CharStringLike<S>;
+
+[[nodiscard]] constexpr StrView to_str_view(StrView sv) noexcept { return sv; }
+
+[[nodiscard]] constexpr StrView to_str_view(const char *s) noexcept { return s ? StrView(s) : StrView(); }
+
+template <CharStringLike S>
+    requires(!SameAs<remove_cvref_t<S>, StrView>)
+[[nodiscard]] constexpr StrView to_str_view(const S &s) noexcept {
+    return StrView(s.data(), static_cast<usize>(s.size()));
+}
+
+struct TransparentStrLess {
+    using is_transparent = void;
+
+    template <class A, class B>
+        requires(TransparentStrArg<A> && TransparentStrArg<B>)
+    [[nodiscard]] constexpr bool operator()(const A &a, const B &b) const noexcept {
+        return to_str_view(a) < to_str_view(b);
+    }
+};
+
+template <class K>
+struct KeyLess {
+    [[nodiscard]] constexpr bool operator()(const K &a, const K &b) const noexcept(noexcept(Less{}(a, b))) { return Less{}(a, b); }
+};
+
+template <class K>
+using DefaultLess = conditional_t<CharStringLike<K>, TransparentStrLess, KeyLess<K>>;
+
+template <class P, class K, class V>
+concept PairLikeFor = !SameAs<remove_cvref_t<P>, Pair<K, V>> && requires(P &&p) {
+    loia::forward<P>(p).first;
+    loia::forward<P>(p).second;
+    requires is_constructible_v<K, decltype((loia::forward<P>(p).first))>;
+    requires is_constructible_v<V, decltype((loia::forward<P>(p).second))>;
+};
 
 template <class It>
 concept InputIterLike = requires(It &it, const It &a, const It &b) {
@@ -139,7 +196,7 @@ template <class It1, class It2>
 
 } // namespace detail::flat_detail
 
-template <class K, class Compare = Less>
+template <class K, class Compare = detail::flat_detail::DefaultLess<K>>
 class FlatSet {
 public:
     using key_type = K;
@@ -194,13 +251,14 @@ public:
         return *this;
     }
 
-    FlatSet(FlatSet &&other) noexcept(is_nothrow_move_constructible_v<Compare>)
-        : data_(loia::move(other.data_)), comp_(loia::move(other.comp_)) {}
+    FlatSet(FlatSet &&other) noexcept(is_nothrow_move_constructible_v<Compare>) : comp_(loia::move(other.comp_)) {
+        data_ = loia::move(other.data_);
+    }
 
-    FlatSet &operator=(FlatSet &&other) noexcept(is_nothrow_move_assignable_v<Compare>) {
+    FlatSet &operator=(FlatSet &&other) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) {
         if (this == loia::addressof(other)) return *this;
-        Vec<K> new_data = loia::move(other.data_);
         Compare new_comp = loia::move(other.comp_);
+        Vec<K> new_data = loia::move(other.data_);
         data_ = loia::move(new_data);
         comp_ = loia::move(new_comp);
         return *this;
@@ -259,7 +317,7 @@ public:
     [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return lower_bound_impl(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
         return lower_bound_impl(k);
     }
@@ -267,7 +325,7 @@ public:
     [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return upper_bound_impl(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
         return upper_bound_impl(k);
     }
@@ -277,7 +335,7 @@ public:
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
         return equal_range_impl(k);
     }
@@ -285,7 +343,7 @@ public:
     [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
         return find_impl(k);
     }
@@ -293,7 +351,7 @@ public:
     [[nodiscard]] bool contains(const K &k) const { return find_impl(k) != end(); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] bool contains(const Key &k) const {
         return find_impl(k) != end();
     }
@@ -301,7 +359,7 @@ public:
     [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] usize count(const Key &k) const {
         return contains(k) ? 1 : 0;
     }
@@ -335,15 +393,18 @@ public:
     void insert(InputIt first, InputIt last) {
         if constexpr (Movable<K>) {
             if (data_.empty()) {
+                Vec<K> tmp;
                 for (; first != last; ++first) {
-                    data_.emplace_back(*first);
+                    tmp.emplace_back(*first);
                 }
-                if (data_.size() <= 1) return;
-                loia::stable_sort(data_.begin(), data_.end(), [this](const K &a, const K &b) { return static_cast<bool>(comp_(a, b)); });
-                K *new_end = loia::unique(data_.begin(), data_.end(), [this](const K &a, const K &b) {
-                    return !static_cast<bool>(comp_(a, b)) && !static_cast<bool>(comp_(b, a));
-                });
-                loia::ignore = data_.erase(new_end, data_.end());
+                if (tmp.size() > 1) {
+                    loia::stable_sort(tmp.begin(), tmp.end(), [this](const K &a, const K &b) { return static_cast<bool>(comp_(a, b)); });
+                    K *new_end = loia::unique(tmp.begin(), tmp.end(), [this](const K &a, const K &b) {
+                        return !static_cast<bool>(comp_(a, b)) && !static_cast<bool>(comp_(b, a));
+                    });
+                    loia::ignore = tmp.erase(new_end, tmp.end());
+                }
+                data_.swap(tmp);
                 return;
             }
         }
@@ -375,7 +436,7 @@ public:
     usize erase(const K &k) { return erase_key_impl(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare> && !is_convertible_v<Key &&, const_iterator>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, const_iterator>)
     usize erase(const Key &k) {
         return erase_key_impl(k);
     }
@@ -458,86 +519,6 @@ private:
         return insert_val_impl(loia::move(val)).first;
     }
 
-    template <class KeyArg, class... Args>
-    iterator try_emplace_hint_impl(const_iterator hint, KeyArg &&k, Args &&...args) {
-        detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
-        if (after_prev && before_next) {
-            value_type staged{loia::forward<KeyArg>(k), V(loia::forward<Args>(args)...)};
-            return data_.insert(hint, loia::move(staged));
-        }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
-            return data_.begin() + (hint - data_.begin());
-        }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
-            return data_.begin() + ((hint - 1) - data_.begin());
-        }
-        return try_emplace_impl(loia::forward<KeyArg>(k), loia::forward<Args>(args)...).first;
-    }
-
-    template <class Key, class... Args>
-    iterator try_emplace_hint_transparent_impl(const_iterator hint, Key &&k, Args &&...args) {
-        detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
-        if (after_prev && before_next) {
-            value_type staged{K(loia::forward<Key>(k)), V(loia::forward<Args>(args)...)};
-            return data_.insert(hint, loia::move(staged));
-        }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
-            return data_.begin() + (hint - data_.begin());
-        }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
-            return data_.begin() + ((hint - 1) - data_.begin());
-        }
-        return try_emplace_transparent_impl(loia::forward<Key>(k), loia::forward<Args>(args)...).first;
-    }
-
-    template <class KeyArg, class M>
-    iterator insert_or_assign_hint_impl(const_iterator hint, KeyArg &&k, M &&v) {
-        detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
-        if (after_prev && before_next) {
-            value_type staged{loia::forward<KeyArg>(k), V(loia::forward<M>(v))};
-            return data_.insert(hint, loia::move(staged));
-        }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
-            iterator it = data_.begin() + (hint - data_.begin());
-            it->second = loia::forward<M>(v);
-            return it;
-        }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
-            iterator it = data_.begin() + ((hint - 1) - data_.begin());
-            it->second = loia::forward<M>(v);
-            return it;
-        }
-        return insert_or_assign_impl(loia::forward<KeyArg>(k), loia::forward<M>(v)).first;
-    }
-
-    template <class Key, class M>
-    iterator insert_or_assign_hint_transparent_impl(const_iterator hint, Key &&k, M &&v) {
-        detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
-        if (after_prev && before_next) {
-            value_type staged{K(loia::forward<Key>(k)), V(loia::forward<M>(v))};
-            return data_.insert(hint, loia::move(staged));
-        }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
-            iterator it = data_.begin() + (hint - data_.begin());
-            it->second = loia::forward<M>(v);
-            return it;
-        }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
-            iterator it = data_.begin() + ((hint - 1) - data_.begin());
-            it->second = loia::forward<M>(v);
-            return it;
-        }
-        return insert_or_assign_transparent_impl(loia::forward<Key>(k), loia::forward<M>(v)).first;
-    }
-
     template <class Key>
     usize erase_key_impl(const Key &k) {
         const_iterator it = find_impl(k);
@@ -562,7 +543,7 @@ inline void swap(FlatSet<K, Compare> &lhs, FlatSet<K, Compare> &rhs) noexcept(no
 template <class K, class Compare>
 struct IsTriviallyRelocatable<FlatSet<K, Compare>> : bool_constant<is_trivially_relocatable_v<Compare>> {};
 
-template <class K, class V, class Compare = Less>
+template <class K, class V, class Compare = detail::flat_detail::DefaultLess<K>>
 class FlatMap {
 public:
     using key_type = K;
@@ -623,13 +604,14 @@ public:
         return *this;
     }
 
-    FlatMap(FlatMap &&other) noexcept(is_nothrow_move_constructible_v<Compare>)
-        : data_(loia::move(other.data_)), comp_(loia::move(other.comp_)) {}
+    FlatMap(FlatMap &&other) noexcept(is_nothrow_move_constructible_v<Compare>) : comp_(loia::move(other.comp_)) {
+        data_ = loia::move(other.data_);
+    }
 
-    FlatMap &operator=(FlatMap &&other) noexcept(is_nothrow_move_assignable_v<Compare>) {
+    FlatMap &operator=(FlatMap &&other) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) {
         if (this == loia::addressof(other)) return *this;
-        Vec<value_type> new_data = loia::move(other.data_);
         Compare new_comp = loia::move(other.comp_);
+        Vec<value_type> new_data = loia::move(other.data_);
         data_ = loia::move(new_data);
         comp_ = loia::move(new_comp);
         return *this;
@@ -710,13 +692,13 @@ public:
     [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return lower_bound_const(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] iterator lower_bound(const Key &k) [[clang::lifetimebound]] {
         return lower_bound_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
         return lower_bound_const(k);
     }
@@ -726,13 +708,13 @@ public:
     [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return upper_bound_const(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] iterator upper_bound(const Key &k) [[clang::lifetimebound]] {
         return upper_bound_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
         return upper_bound_const(k);
     }
@@ -744,13 +726,13 @@ public:
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) [[clang::lifetimebound]] {
         return equal_range_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
         return equal_range_const(k);
     }
@@ -760,13 +742,13 @@ public:
     [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_const(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] iterator find(const Key &k) [[clang::lifetimebound]] {
         return find_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
         return find_const(k);
     }
@@ -774,7 +756,7 @@ public:
     [[nodiscard]] bool contains(const K &k) const { return find_const(k) != end(); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] bool contains(const Key &k) const {
         return find_const(k) != end();
     }
@@ -782,7 +764,7 @@ public:
     [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] usize count(const Key &k) const {
         return contains(k) ? 1 : 0;
     }
@@ -792,13 +774,13 @@ public:
     [[nodiscard]] const V &at(const K &k) const [[clang::lifetimebound]] { return at_const(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] V &at(const Key &k) [[clang::lifetimebound]] {
         return at_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] const V &at(const Key &k) const [[clang::lifetimebound]] {
         return at_const(k);
     }
@@ -808,13 +790,13 @@ public:
     [[nodiscard]] Optional<const V &> get(const K &k) const [[clang::lifetimebound]] { return get_const(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] Optional<V &> get(const Key &k) [[clang::lifetimebound]] {
         return get_mut(k);
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare>)
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
     [[nodiscard]] Optional<const V &> get(const Key &k) const [[clang::lifetimebound]] {
         return get_const(k);
     }
@@ -828,10 +810,14 @@ public:
     }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare> && !SameAs<remove_cvref_t<Key>, K> && is_constructible_v<K, Key &&> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && is_constructible_v<K, Key &&> &&
                  is_default_constructible_v<V>)
     V &operator[](Key &&k) [[clang::lifetimebound]] {
-        return try_emplace_transparent_impl(loia::forward<Key>(k)).first->second;
+        if constexpr (detail::flat_detail::NeedsArithmeticKeyMaterialization<K, Key>) {
+            return try_emplace(K(loia::forward<Key>(k))).first->second;
+        } else {
+            return try_emplace_transparent_impl(loia::forward<Key>(k)).first->second;
+        }
     }
 
     Pair<iterator, bool> insert(const value_type &val)
@@ -846,17 +832,10 @@ public:
         return insert_val_impl(loia::move(val));
     }
 
-    template <class U1, class U2>
-        requires(is_constructible_v<K, const U1 &> && is_constructible_v<V, const U2 &>)
-    Pair<iterator, bool> insert(const Pair<U1, U2> &p) {
-        value_type staged{K(p.first), V(p.second)};
-        return insert_val_impl(loia::move(staged));
-    }
-
-    template <class U1, class U2>
-        requires(is_constructible_v<K, U1 &&> && is_constructible_v<V, U2 &&>)
-    Pair<iterator, bool> insert(Pair<U1, U2> &&p) {
-        value_type staged{K(loia::forward<U1>(p.first)), V(loia::forward<U2>(p.second))};
+    template <class P>
+        requires(detail::flat_detail::PairLikeFor<P, K, V>)
+    Pair<iterator, bool> insert(P &&p) {
+        value_type staged{K(loia::forward<P>(p).first), V(loia::forward<P>(p).second)};
         return insert_val_impl(loia::move(staged));
     }
 
@@ -872,28 +851,40 @@ public:
         return emplace_hint(hint, loia::move(val));
     }
 
+    template <class P>
+        requires(detail::flat_detail::PairLikeFor<P, K, V>)
+    iterator insert(const_iterator hint, P &&p) {
+        value_type staged{K(loia::forward<P>(p).first), V(loia::forward<P>(p).second)};
+        return insert_hint_impl(hint, loia::move(staged));
+    }
+
     template <class InputIt>
         requires(detail::flat_detail::InputIterLike<InputIt>)
     void insert(InputIt first, InputIt last) {
         if constexpr (Movable<value_type>) {
             if (data_.empty()) {
+                Vec<value_type> tmp;
                 for (; first != last; ++first) {
-                    const auto &elem = *first;
-                    data_.emplace_back(value_type{K(elem.first), V(elem.second)});
+                    auto &&elem = *first;
+                    tmp.emplace_back(
+                        value_type{K(loia::forward<decltype(elem)>(elem).first), V(loia::forward<decltype(elem)>(elem).second)});
                 }
-                if (data_.size() <= 1) return;
-                loia::stable_sort(data_.begin(), data_.end(),
-                                  [this](const value_type &a, const value_type &b) { return static_cast<bool>(comp_(a.first, b.first)); });
-                value_type *new_end = loia::unique(data_.begin(), data_.end(), [this](const value_type &a, const value_type &b) {
-                    return !static_cast<bool>(comp_(a.first, b.first)) && !static_cast<bool>(comp_(b.first, a.first));
-                });
-                loia::ignore = data_.erase(new_end, data_.end());
+                if (tmp.size() > 1) {
+                    loia::stable_sort(tmp.begin(), tmp.end(), [this](const value_type &a, const value_type &b) {
+                        return static_cast<bool>(comp_(a.first, b.first));
+                    });
+                    value_type *new_end = loia::unique(tmp.begin(), tmp.end(), [this](const value_type &a, const value_type &b) {
+                        return !static_cast<bool>(comp_(a.first, b.first)) && !static_cast<bool>(comp_(b.first, a.first));
+                    });
+                    loia::ignore = tmp.erase(new_end, tmp.end());
+                }
+                data_.swap(tmp);
                 return;
             }
         }
         for (; first != last; ++first) {
-            const auto &elem = *first;
-            loia::ignore = emplace(K(elem.first), V(elem.second));
+            auto &&elem = *first;
+            loia::ignore = emplace(K(loia::forward<decltype(elem)>(elem).first), V(loia::forward<decltype(elem)>(elem).second));
         }
     }
 
@@ -904,8 +895,16 @@ public:
         return insert_val_impl(loia::move(staged));
     }
 
+    template <class P>
+        requires(detail::flat_detail::PairLikeFor<P, K, V>)
+    Pair<iterator, bool> emplace(P &&p) {
+        value_type staged{K(loia::forward<P>(p).first), V(loia::forward<P>(p).second)};
+        return insert_val_impl(loia::move(staged));
+    }
+
     template <class... Args>
-        requires(sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
+        requires(sizeof...(Args) != 2 && !(sizeof...(Args) == 1 && (detail::flat_detail::PairLikeFor<Args, K, V> && ...)) &&
+                 is_constructible_v<value_type, Args &&...>)
     Pair<iterator, bool> emplace(Args &&...args) {
         value_type staged(loia::forward<Args>(args)...);
         return insert_val_impl(loia::move(staged));
@@ -918,8 +917,16 @@ public:
         return insert_hint_impl(hint, loia::move(staged));
     }
 
+    template <class P>
+        requires(detail::flat_detail::PairLikeFor<P, K, V>)
+    iterator emplace_hint(const_iterator hint, P &&p) {
+        value_type staged{K(loia::forward<P>(p).first), V(loia::forward<P>(p).second)};
+        return insert_hint_impl(hint, loia::move(staged));
+    }
+
     template <class... Args>
-        requires(sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
+        requires(sizeof...(Args) != 2 && !(sizeof...(Args) == 1 && (detail::flat_detail::PairLikeFor<Args, K, V> && ...)) &&
+                 is_constructible_v<value_type, Args &&...>)
     iterator emplace_hint(const_iterator hint, Args &&...args) {
         value_type staged(loia::forward<Args>(args)...);
         return insert_hint_impl(hint, loia::move(staged));
@@ -938,10 +945,14 @@ public:
     }
 
     template <class Key, class... Args>
-        requires(detail::flat_detail::IsTransparent<Compare> && !SameAs<remove_cvref_t<Key>, K> && !is_convertible_v<Key &&, iterator> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, iterator> &&
                  !is_convertible_v<Key &&, const_iterator> && is_constructible_v<K, Key &&> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(Key &&k, Args &&...args) {
-        return try_emplace_transparent_impl(loia::forward<Key>(k), loia::forward<Args>(args)...);
+        if constexpr (detail::flat_detail::NeedsArithmeticKeyMaterialization<K, Key>) {
+            return try_emplace(K(loia::forward<Key>(k)), loia::forward<Args>(args)...);
+        } else {
+            return try_emplace_transparent_impl(loia::forward<Key>(k), loia::forward<Args>(args)...);
+        }
     }
 
     template <class... Args>
@@ -957,10 +968,14 @@ public:
     }
 
     template <class Key, class... Args>
-        requires(detail::flat_detail::IsTransparent<Compare> && !SameAs<remove_cvref_t<Key>, K> && is_constructible_v<K, Key &&> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && is_constructible_v<K, Key &&> &&
                  is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator hint, Key &&k, Args &&...args) {
-        return try_emplace_hint_transparent_impl(hint, loia::forward<Key>(k), loia::forward<Args>(args)...);
+        if constexpr (detail::flat_detail::NeedsArithmeticKeyMaterialization<K, Key>) {
+            return try_emplace(hint, K(loia::forward<Key>(k)), loia::forward<Args>(args)...);
+        } else {
+            return try_emplace_hint_transparent_impl(hint, loia::forward<Key>(k), loia::forward<Args>(args)...);
+        }
     }
 
     template <class M>
@@ -976,10 +991,14 @@ public:
     }
 
     template <class Key, class M>
-        requires(detail::flat_detail::IsTransparent<Compare> && !SameAs<remove_cvref_t<Key>, K> && is_constructible_v<K, Key &&> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && is_constructible_v<K, Key &&> &&
                  is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(Key &&k, M &&v) {
-        return insert_or_assign_transparent_impl(loia::forward<Key>(k), loia::forward<M>(v));
+        if constexpr (detail::flat_detail::NeedsArithmeticKeyMaterialization<K, Key>) {
+            return insert_or_assign(K(loia::forward<Key>(k)), loia::forward<M>(v));
+        } else {
+            return insert_or_assign_transparent_impl(loia::forward<Key>(k), loia::forward<M>(v));
+        }
     }
 
     template <class M>
@@ -995,10 +1014,14 @@ public:
     }
 
     template <class Key, class M>
-        requires(detail::flat_detail::IsTransparent<Compare> && !SameAs<remove_cvref_t<Key>, K> && is_constructible_v<K, Key &&> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && is_constructible_v<K, Key &&> &&
                  is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     iterator insert_or_assign(const_iterator hint, Key &&k, M &&v) {
-        return insert_or_assign_hint_transparent_impl(hint, loia::forward<Key>(k), loia::forward<M>(v));
+        if constexpr (detail::flat_detail::NeedsArithmeticKeyMaterialization<K, Key>) {
+            return insert_or_assign(hint, K(loia::forward<Key>(k)), loia::forward<M>(v));
+        } else {
+            return insert_or_assign_hint_transparent_impl(hint, loia::forward<Key>(k), loia::forward<M>(v));
+        }
     }
 
     iterator erase(iterator pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
@@ -1017,7 +1040,7 @@ public:
     usize erase(const K &k) { return erase_key_impl(k); }
 
     template <class Key>
-        requires(detail::flat_detail::IsTransparent<Compare> && !is_convertible_v<Key &&, iterator> &&
+        requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, iterator> &&
                  !is_convertible_v<Key &&, const_iterator>)
     usize erase(const Key &k) {
         return erase_key_impl(k);

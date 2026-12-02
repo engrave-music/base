@@ -25,11 +25,16 @@ struct HashBucket {
 inline constexpr usize kMinHashBuckets = 8;
 inline constexpr usize kMaxHashEntries = (usize(1) << 31);
 inline constexpr usize kHashNotFound = ~usize(0);
+inline constexpr f32 kMinLoadFactor = 0.05f;
+inline constexpr f32 kMaxLoadFactor = 0.95f;
 inline constexpr f32 kDefaultMaxLoadFactor = 0.8f;
 
 [[nodiscard]] constexpr f32 clamp_load_factor(f32 lf) noexcept {
-    if (lf < 0.05f) return 0.05f;
-    if (lf > 0.95f) return 0.95f;
+    if (!(lf >= kMinLoadFactor && lf <= kMaxLoadFactor)) {
+        if (lf != lf) return kDefaultMaxLoadFactor;
+        if (lf < kMinLoadFactor) return kMinLoadFactor;
+        return kMaxLoadFactor;
+    }
     return lf;
 }
 
@@ -47,7 +52,8 @@ inline constexpr f32 kDefaultMaxLoadFactor = 0.8f;
 
 [[nodiscard]] constexpr usize max_load_for_buckets(usize bucket_count, f32 max_lf) noexcept {
     if (bucket_count == 0) return 0;
-    const usize raw = static_cast<usize>(static_cast<f64>(bucket_count) * static_cast<f64>(max_lf));
+    const f32 safe_lf = clamp_load_factor(max_lf);
+    const usize raw = static_cast<usize>(static_cast<f64>(bucket_count) * static_cast<f64>(safe_lf));
     if (raw < 1) return 1;
     if (raw >= bucket_count) return bucket_count - 1;
     return raw;
@@ -73,8 +79,16 @@ inline constexpr f32 kDefaultMaxLoadFactor = 0.8f;
 }
 
 template <class T>
-constexpr void swap_hash_functor(T &a,
-                                 T &b) noexcept((__is_empty(T) && is_trivially_copyable_v<T>) || noexcept(adl_swap_impl::adl_swap(a, b))) {
+consteval bool is_nothrow_swap_hash_functor() noexcept {
+    if constexpr (__is_empty(T) && is_trivially_copyable_v<T>) {
+        return true;
+    } else {
+        return noexcept(adl_swap_impl::adl_swap(declval<T &>(), declval<T &>()));
+    }
+}
+
+template <class T>
+constexpr void swap_hash_functor(T &a, T &b) noexcept(is_nothrow_swap_hash_functor<T>()) {
     if constexpr (!(__is_empty(T) && is_trivially_copyable_v<T>) ) {
         adl_swap_impl::adl_swap(a, b);
     }
@@ -97,6 +111,7 @@ concept HashInputIterator = !Integral<remove_cvref_t<It>> && requires(It it) {
 };
 
 template <class K, class KArg>
+    requires(is_constructible_v<K, KArg &&>)
 [[nodiscard]] constexpr decltype(auto) forward_or_make_key(KArg &&k) {
     if constexpr (SameAs<remove_cvref_t<KArg>, K>) {
         return loia::forward<KArg>(k);
@@ -106,6 +121,7 @@ template <class K, class KArg>
 }
 
 template <class V, class... Args>
+    requires(is_constructible_v<V, Args &&...>)
 [[nodiscard]] constexpr decltype(auto) forward_or_make_mapped(Args &&...args) {
     if constexpr (sizeof...(Args) == 1 && (SameAs<remove_cvref_t<Args>, V> && ...)) {
         return loia::forward<Args...>(args...);
@@ -121,6 +137,13 @@ concept HashPairLike = requires(P &&p) {
     loia::forward<P>(p).first;
     loia::forward<P>(p).second;
 };
+
+template <class K, class V, class P>
+concept HashPairConstructible =
+    HashPairLike<P> && ((is_lvalue_reference_v<P> && is_constructible_v<K, decltype((declval<P>().first))> &&
+                         is_constructible_v<V, decltype((declval<P>().second))>) ||
+                        (!is_lvalue_reference_v<P> && is_constructible_v<K, decltype(loia::move(declval<P &>().first))> &&
+                         is_constructible_v<V, decltype(loia::move(declval<P &>().second))>) );
 
 template <class K, class ValueType, bool IsMap, class H, class Eq>
 struct DenseHashCore {
@@ -162,10 +185,15 @@ struct DenseHashCore {
     = delete;
 
     DenseHashCore(DenseHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq>)
-        : values_(loia::move(other.values_)), buckets_(loia::exchange(other.buckets_, nullptr)),
-          bucket_count_(loia::exchange(other.bucket_count_, 0)), bucket_mask_(loia::exchange(other.bucket_mask_, 0)),
-          max_bucket_load_(loia::exchange(other.max_bucket_load_, 0)), shift_(loia::exchange(other.shift_, 64U)),
-          max_load_factor_(other.max_load_factor_), hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {}
+        : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
+        values_ = loia::move(other.values_);
+        buckets_ = loia::exchange(other.buckets_, nullptr);
+        bucket_count_ = loia::exchange(other.bucket_count_, 0);
+        bucket_mask_ = loia::exchange(other.bucket_mask_, 0);
+        max_bucket_load_ = loia::exchange(other.max_bucket_load_, 0);
+        shift_ = loia::exchange(other.shift_, 64U);
+        max_load_factor_ = other.max_load_factor_;
+    }
 
     DenseHashCore &operator=(const DenseHashCore &other)
         requires(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>)
@@ -181,8 +209,7 @@ struct DenseHashCore {
     = delete;
 
     DenseHashCore &operator=(DenseHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq> &&
-                                                             noexcept(swap_hash_functor(hasher_, other.hasher_)) &&
-                                                             noexcept(swap_hash_functor(eq_, other.eq_))) {
+                                                             is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
         if (this == &other) return *this;
         DenseHashCore tmp(loia::move(other));
         swap(tmp);
@@ -384,17 +411,32 @@ struct DenseHashCore {
 
     void erase_at_bucket_and_value(usize bucket_idx, usize value_idx) {
         const usize last_idx = values_.size() - 1;
-        erase_bucket_at(bucket_idx);
-        values_.swap_remove(value_idx);
-        if (value_idx != last_idx) {
-            const u64 moved_h = mixed_hash(extract_key(values_[value_idx]));
-            usize idx = bucket_idx_from_hash(moved_h);
-            const u32 old_last = static_cast<u32>(last_idx);
-            while (buckets_[idx].value_idx != old_last) {
-                idx = (idx + 1) & bucket_mask_;
-            }
-            buckets_[idx].value_idx = static_cast<u32>(value_idx);
+        if (value_idx == last_idx) {
+            erase_bucket_at(bucket_idx);
+            values_.pop_back();
+            return;
         }
+        // Hash the moved-back element before mutating values_ or buckets_ so a throwing hasher leaves the table intact.
+        const u64 moved_h = mixed_hash(extract_key(values_[last_idx]));
+        if constexpr (TriviallyRelocatable<ValueType> || is_nothrow_move_constructible_v<ValueType>) {
+            values_.swap_remove(value_idx);
+        } else if constexpr (IsMap && is_nothrow_move_assignable_v<K> && is_move_assignable_v<ValueType>) {
+            values_[value_idx].second = loia::move(values_[last_idx].second);
+            values_[value_idx].first = loia::move(values_[last_idx].first);
+            values_.pop_back();
+        } else if constexpr (is_move_assignable_v<ValueType>) {
+            values_[value_idx] = loia::move(values_[last_idx]);
+            values_.pop_back();
+        } else {
+            values_.swap_remove(value_idx);
+        }
+        erase_bucket_at(bucket_idx);
+        usize idx = bucket_idx_from_hash(moved_h);
+        const u32 old_last = static_cast<u32>(last_idx);
+        while (buckets_[idx].dist_and_fingerprint == 0 || buckets_[idx].value_idx != old_last) {
+            idx = (idx + 1) & bucket_mask_;
+        }
+        buckets_[idx].value_idx = static_cast<u32>(value_idx);
     }
 
     void erase_at_value_idx(usize value_idx) {
@@ -402,7 +444,7 @@ struct DenseHashCore {
         const u64 h = mixed_hash(extract_key(values_[value_idx]));
         usize idx = bucket_idx_from_hash(h);
         const u32 target = static_cast<u32>(value_idx);
-        while (buckets_[idx].value_idx != target) {
+        while (buckets_[idx].dist_and_fingerprint == 0 || buckets_[idx].value_idx != target) {
             idx = (idx + 1) & bucket_mask_;
         }
         erase_at_bucket_and_value(idx, value_idx);
@@ -418,8 +460,9 @@ struct DenseHashCore {
         return 1;
     }
 
-    void swap(DenseHashCore &other) noexcept(noexcept(swap_hash_functor(hasher_, other.hasher_)) &&
-                                             noexcept(swap_hash_functor(eq_, other.eq_))) {
+    void swap(DenseHashCore &other) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
+        swap_hash_functor(hasher_, other.hasher_);
+        swap_hash_functor(eq_, other.eq_);
         values_.swap(other.values_);
         loia::swap(buckets_, other.buckets_);
         loia::swap(bucket_count_, other.bucket_count_);
@@ -427,8 +470,6 @@ struct DenseHashCore {
         loia::swap(max_bucket_load_, other.max_bucket_load_);
         loia::swap(shift_, other.shift_);
         loia::swap(max_load_factor_, other.max_load_factor_);
-        swap_hash_functor(hasher_, other.hasher_);
-        swap_hash_functor(eq_, other.eq_);
     }
 
     Vec<ValueType> values_{};
@@ -596,12 +637,18 @@ struct SegmentedHashCore {
     = delete;
 
     SegmentedHashCore(SegmentedHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq>)
-        : segments_(loia::move(other.segments_)), free_slots_(loia::move(other.free_slots_)),
-          buckets_(loia::exchange(other.buckets_, nullptr)), bucket_count_(loia::exchange(other.bucket_count_, 0)),
-          bucket_mask_(loia::exchange(other.bucket_mask_, 0)), max_bucket_load_(loia::exchange(other.max_bucket_load_, 0)),
-          size_(loia::exchange(other.size_, 0)), shift_(loia::exchange(other.shift_, 64U)),
-          next_fresh_slot_(loia::exchange(other.next_fresh_slot_, 0U)), max_load_factor_(other.max_load_factor_),
-          hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {}
+        : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
+        segments_ = loia::move(other.segments_);
+        free_slots_ = loia::move(other.free_slots_);
+        buckets_ = loia::exchange(other.buckets_, nullptr);
+        bucket_count_ = loia::exchange(other.bucket_count_, 0);
+        bucket_mask_ = loia::exchange(other.bucket_mask_, 0);
+        max_bucket_load_ = loia::exchange(other.max_bucket_load_, 0);
+        size_ = loia::exchange(other.size_, 0);
+        shift_ = loia::exchange(other.shift_, 64U);
+        next_fresh_slot_ = loia::exchange(other.next_fresh_slot_, 0U);
+        max_load_factor_ = other.max_load_factor_;
+    }
 
     SegmentedHashCore &operator=(const SegmentedHashCore &other)
         requires(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>)
@@ -618,8 +665,8 @@ struct SegmentedHashCore {
 
     SegmentedHashCore &operator=(SegmentedHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> &&
                                                                      is_nothrow_move_constructible_v<Eq> &&
-                                                                     noexcept(swap_hash_functor(hasher_, other.hasher_)) &&
-                                                                     noexcept(swap_hash_functor(eq_, other.eq_))) {
+                                                                     is_nothrow_swap_hash_functor<H>() &&
+                                                                     is_nothrow_swap_hash_functor<Eq>()) {
         if (this == &other) return *this;
         SegmentedHashCore tmp(loia::move(other));
         swap(tmp);
@@ -922,7 +969,7 @@ struct SegmentedHashCore {
         const u32 slot_idx = static_cast<u32>((pos.seg_idx_ << kBlockShift) | pos.slot_in_seg_);
         const u64 h = mixed_hash(extract_key(*segments_[pos.seg_idx_]->slot_ptr(pos.slot_in_seg_)));
         usize idx = bucket_idx_from_hash(h);
-        while (buckets_[idx].value_idx != slot_idx) {
+        while (buckets_[idx].dist_and_fingerprint == 0 || buckets_[idx].value_idx != slot_idx) {
             idx = (idx + 1) & bucket_mask_;
         }
         erase_at_bucket_and_slot(idx, slot_idx);
@@ -936,8 +983,9 @@ struct SegmentedHashCore {
         return iterator(this, first.seg_idx_, first.slot_in_seg_);
     }
 
-    void swap(SegmentedHashCore &other) noexcept(noexcept(swap_hash_functor(hasher_, other.hasher_)) &&
-                                                 noexcept(swap_hash_functor(eq_, other.eq_))) {
+    void swap(SegmentedHashCore &other) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
+        swap_hash_functor(hasher_, other.hasher_);
+        swap_hash_functor(eq_, other.eq_);
         segments_.swap(other.segments_);
         free_slots_.swap(other.free_slots_);
         loia::swap(buckets_, other.buckets_);
@@ -948,8 +996,6 @@ struct SegmentedHashCore {
         loia::swap(shift_, other.shift_);
         loia::swap(next_fresh_slot_, other.next_fresh_slot_);
         loia::swap(max_load_factor_, other.max_load_factor_);
-        swap_hash_functor(hasher_, other.hasher_);
-        swap_hash_functor(eq_, other.eq_);
     }
 
     void destroy_all() noexcept {
@@ -1154,26 +1200,47 @@ public:
         return get_impl(k);
     }
 
-    [[nodiscard]] V &operator[](const K &k) [[clang::lifetimebound]] { return try_emplace(k).first->second; }
+    V &operator[](const K &k) [[clang::lifetimebound]] requires(is_copy_constructible_v<K> &&is_default_constructible_v<V>) {
+        return try_emplace(k).first->second;
+    }
 
-    [[nodiscard]] V &operator[](K &&k) [[clang::lifetimebound]] { return try_emplace(loia::move(k)).first->second; }
+    V &operator[](K &&k) [[clang::lifetimebound]] requires(is_move_constructible_v<K> &&is_default_constructible_v<V>) {
+        return try_emplace(loia::move(k)).first->second;
+    }
 
     template <class KArg>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
-    [[nodiscard]] V &operator[](KArg &&k) [[clang::lifetimebound]] {
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_default_constructible_v<V>)
+    V &operator[](KArg &&k) [[clang::lifetimebound]] {
         return try_emplace(loia::forward<KArg>(k)).first->second;
     }
 
-    Pair<iterator, bool> insert(const value_type &val) { return try_emplace_impl(val.first, val.second); }
+    Pair<iterator, bool> insert(const value_type &val)
+        requires(is_copy_constructible_v<K> && is_copy_constructible_v<V>)
+    {
+        return try_emplace_impl(val.first, val.second);
+    }
 
-    Pair<iterator, bool> insert(value_type &&val) { return try_emplace_impl(loia::move(val.first), loia::move(val.second)); }
+    Pair<iterator, bool> insert(value_type &&val)
+        requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
+    {
+        return try_emplace_impl(loia::move(val.first), loia::move(val.second));
+    }
 
-    iterator insert(const_iterator, const value_type &val) { return insert(val).first; }
+    iterator insert(const_iterator, const value_type &val)
+        requires(is_copy_constructible_v<K> && is_copy_constructible_v<V>)
+    {
+        return insert(val).first;
+    }
 
-    iterator insert(const_iterator, value_type &&val) { return insert(loia::move(val)).first; }
+    iterator insert(const_iterator, value_type &&val)
+        requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
+    {
+        return insert(loia::move(val)).first;
+    }
 
     template <class P>
-        requires(!SameAs<remove_cvref_t<P>, value_type> && (detail::HashPairLike<P> || is_constructible_v<value_type, P &&>) )
+        requires(!SameAs<remove_cvref_t<P>, value_type> &&
+                 (detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>) )
     Pair<iterator, bool> insert(P &&val) {
         return emplace_single_arg(loia::forward<P>(val));
     }
@@ -1185,79 +1252,116 @@ public:
         }
     }
 
-    template <class... Args>
-    Pair<iterator, bool> emplace(Args &&...args) {
-        if constexpr (sizeof...(Args) == 2) {
-            return emplace_pair_args(loia::forward<Args>(args)...);
-        } else if constexpr (sizeof...(Args) == 1) {
-            return emplace_single_arg(loia::forward<Args>(args)...);
-        } else {
-            value_type tmp(loia::forward<Args>(args)...);
-            return insert(loia::move(tmp));
-        }
+    template <class KArg, class VArg>
+        requires(is_constructible_v<K, KArg &&> && is_constructible_v<V, VArg &&>)
+    Pair<iterator, bool> emplace(KArg &&k, VArg &&v) {
+        return emplace_pair_args(loia::forward<KArg>(k), loia::forward<VArg>(v));
+    }
+
+    template <class P>
+        requires(detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>)
+    Pair<iterator, bool> emplace(P &&p) {
+        return emplace_single_arg(loia::forward<P>(p));
     }
 
     template <class... Args>
+        requires(sizeof...(Args) != 1 && sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
+    Pair<iterator, bool> emplace(Args &&...args) {
+        value_type tmp(loia::forward<Args>(args)...);
+        return insert(loia::move(tmp));
+    }
+
+    template <class KArg, class VArg>
+        requires(is_constructible_v<K, KArg &&> && is_constructible_v<V, VArg &&>)
+    iterator emplace_hint(const_iterator, KArg &&k, VArg &&v) {
+        return emplace_pair_args(loia::forward<KArg>(k), loia::forward<VArg>(v)).first;
+    }
+
+    template <class P>
+        requires(detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>)
+    iterator emplace_hint(const_iterator, P &&p) {
+        return emplace_single_arg(loia::forward<P>(p)).first;
+    }
+
+    template <class... Args>
+        requires(sizeof...(Args) != 1 && sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
     iterator emplace_hint(const_iterator, Args &&...args) {
         return emplace(loia::forward<Args>(args)...).first;
     }
 
     template <class... Args>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(const K &k, Args &&...args) {
         return try_emplace_impl(k, loia::forward<Args>(args)...);
     }
 
     template <class... Args>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(K &&k, Args &&...args) {
         return try_emplace_impl(loia::move(k), loia::forward<Args>(args)...);
     }
 
     template <class KArg, class... Args>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, iterator> &&
+                 !is_convertible_v<KArg &&, const_iterator> && is_constructible_v<K, KArg &&> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(KArg &&k, Args &&...args) {
         return try_emplace_impl(loia::forward<KArg>(k), loia::forward<Args>(args)...);
     }
 
     template <class... Args>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, const K &k, Args &&...args) {
         return try_emplace(k, loia::forward<Args>(args)...).first;
     }
 
     template <class... Args>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, K &&k, Args &&...args) {
         return try_emplace(loia::move(k), loia::forward<Args>(args)...).first;
     }
 
     template <class KArg, class... Args>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, KArg &&k, Args &&...args) {
         return try_emplace(loia::forward<KArg>(k), loia::forward<Args>(args)...).first;
     }
 
     template <class M>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(const K &k, M &&val) {
         return insert_or_assign_impl(k, loia::forward<M>(val));
     }
 
     template <class M>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(K &&k, M &&val) {
         return insert_or_assign_impl(loia::move(k), loia::forward<M>(val));
     }
 
     template <class KArg, class M>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, M &&> &&
+                 is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(KArg &&k, M &&val) {
         return insert_or_assign_impl(loia::forward<KArg>(k), loia::forward<M>(val));
     }
 
     template <class M>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     iterator insert_or_assign(const_iterator, const K &k, M &&val) {
         return insert_or_assign(k, loia::forward<M>(val)).first;
     }
 
     template <class M>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     iterator insert_or_assign(const_iterator, K &&k, M &&val) {
         return insert_or_assign(loia::move(k), loia::forward<M>(val)).first;
+    }
+
+    template <class KArg, class M>
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, M &&> &&
+                 is_assignable_v<V &, M &&>)
+    iterator insert_or_assign(const_iterator, KArg &&k, M &&val) {
+        return insert_or_assign(loia::forward<KArg>(k), loia::forward<M>(val)).first;
     }
 
     usize erase(const K &k) { return core_.erase_by_key(k); }
@@ -1373,7 +1477,7 @@ private:
 
     template <class P>
     Pair<iterator, bool> emplace_single_arg(P &&p) {
-        if constexpr (detail::HashPairLike<P>) {
+        if constexpr (detail::HashPairConstructible<K, V, P>) {
             if constexpr (is_lvalue_reference_v<P>) {
                 return emplace_pair_args(p.first, p.second);
             } else {
@@ -1550,9 +1654,17 @@ public:
         return contains(k) ? 1 : 0;
     }
 
-    Pair<iterator, bool> insert(const K &k) { return insert_impl(k); }
+    Pair<iterator, bool> insert(const K &k)
+        requires(is_copy_constructible_v<K>)
+    {
+        return insert_impl(k);
+    }
 
-    Pair<iterator, bool> insert(K &&k) { return insert_impl(loia::move(k)); }
+    Pair<iterator, bool> insert(K &&k)
+        requires(is_move_constructible_v<K>)
+    {
+        return insert_impl(loia::move(k));
+    }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
@@ -1560,9 +1672,17 @@ public:
         return insert_impl(loia::forward<KArg>(k));
     }
 
-    iterator insert(const_iterator, const K &k) { return insert(k).first; }
+    iterator insert(const_iterator, const K &k)
+        requires(is_copy_constructible_v<K>)
+    {
+        return insert(k).first;
+    }
 
-    iterator insert(const_iterator, K &&k) { return insert(loia::move(k)).first; }
+    iterator insert(const_iterator, K &&k)
+        requires(is_move_constructible_v<K>)
+    {
+        return insert(loia::move(k)).first;
+    }
 
     template <detail::HashInputIterator InputIt>
     void insert(InputIt first, InputIt last) {
@@ -1572,6 +1692,7 @@ public:
     }
 
     template <class... Args>
+        requires(is_constructible_v<K, Args &&...>)
     Pair<iterator, bool> emplace(Args &&...args) {
         if constexpr (sizeof...(Args) == 1) {
             return emplace_single(loia::forward<Args>(args)...);
@@ -1582,6 +1703,7 @@ public:
     }
 
     template <class... Args>
+        requires(is_constructible_v<K, Args &&...>)
     iterator emplace_hint(const_iterator, Args &&...args) {
         return emplace(loia::forward<Args>(args)...).first;
     }
@@ -1842,26 +1964,47 @@ public:
         return get_impl(k);
     }
 
-    [[nodiscard]] V &operator[](const K &k) [[clang::lifetimebound]] { return try_emplace(k).first->second; }
+    V &operator[](const K &k) [[clang::lifetimebound]] requires(is_copy_constructible_v<K> &&is_default_constructible_v<V>) {
+        return try_emplace(k).first->second;
+    }
 
-    [[nodiscard]] V &operator[](K &&k) [[clang::lifetimebound]] { return try_emplace(loia::move(k)).first->second; }
+    V &operator[](K &&k) [[clang::lifetimebound]] requires(is_move_constructible_v<K> &&is_default_constructible_v<V>) {
+        return try_emplace(loia::move(k)).first->second;
+    }
 
     template <class KArg>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
-    [[nodiscard]] V &operator[](KArg &&k) [[clang::lifetimebound]] {
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_default_constructible_v<V>)
+    V &operator[](KArg &&k) [[clang::lifetimebound]] {
         return try_emplace(loia::forward<KArg>(k)).first->second;
     }
 
-    Pair<iterator, bool> insert(const value_type &val) { return try_emplace_impl(val.first, val.second); }
+    Pair<iterator, bool> insert(const value_type &val)
+        requires(is_copy_constructible_v<K> && is_copy_constructible_v<V>)
+    {
+        return try_emplace_impl(val.first, val.second);
+    }
 
-    Pair<iterator, bool> insert(value_type &&val) { return try_emplace_impl(loia::move(val.first), loia::move(val.second)); }
+    Pair<iterator, bool> insert(value_type &&val)
+        requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
+    {
+        return try_emplace_impl(loia::move(val.first), loia::move(val.second));
+    }
 
-    iterator insert(const_iterator, const value_type &val) { return insert(val).first; }
+    iterator insert(const_iterator, const value_type &val)
+        requires(is_copy_constructible_v<K> && is_copy_constructible_v<V>)
+    {
+        return insert(val).first;
+    }
 
-    iterator insert(const_iterator, value_type &&val) { return insert(loia::move(val)).first; }
+    iterator insert(const_iterator, value_type &&val)
+        requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
+    {
+        return insert(loia::move(val)).first;
+    }
 
     template <class P>
-        requires(!SameAs<remove_cvref_t<P>, value_type> && (detail::HashPairLike<P> || is_constructible_v<value_type, P &&>) )
+        requires(!SameAs<remove_cvref_t<P>, value_type> &&
+                 (detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>) )
     Pair<iterator, bool> insert(P &&val) {
         return emplace_single_arg(loia::forward<P>(val));
     }
@@ -1873,79 +2016,116 @@ public:
         }
     }
 
-    template <class... Args>
-    Pair<iterator, bool> emplace(Args &&...args) {
-        if constexpr (sizeof...(Args) == 2) {
-            return emplace_pair_args(loia::forward<Args>(args)...);
-        } else if constexpr (sizeof...(Args) == 1) {
-            return emplace_single_arg(loia::forward<Args>(args)...);
-        } else {
-            value_type tmp(loia::forward<Args>(args)...);
-            return insert(loia::move(tmp));
-        }
+    template <class KArg, class VArg>
+        requires(is_constructible_v<K, KArg &&> && is_constructible_v<V, VArg &&>)
+    Pair<iterator, bool> emplace(KArg &&k, VArg &&v) {
+        return emplace_pair_args(loia::forward<KArg>(k), loia::forward<VArg>(v));
+    }
+
+    template <class P>
+        requires(detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>)
+    Pair<iterator, bool> emplace(P &&p) {
+        return emplace_single_arg(loia::forward<P>(p));
     }
 
     template <class... Args>
+        requires(sizeof...(Args) != 1 && sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
+    Pair<iterator, bool> emplace(Args &&...args) {
+        value_type tmp(loia::forward<Args>(args)...);
+        return insert(loia::move(tmp));
+    }
+
+    template <class KArg, class VArg>
+        requires(is_constructible_v<K, KArg &&> && is_constructible_v<V, VArg &&>)
+    iterator emplace_hint(const_iterator, KArg &&k, VArg &&v) {
+        return emplace_pair_args(loia::forward<KArg>(k), loia::forward<VArg>(v)).first;
+    }
+
+    template <class P>
+        requires(detail::HashPairConstructible<K, V, P> || is_constructible_v<value_type, P &&>)
+    iterator emplace_hint(const_iterator, P &&p) {
+        return emplace_single_arg(loia::forward<P>(p)).first;
+    }
+
+    template <class... Args>
+        requires(sizeof...(Args) != 1 && sizeof...(Args) != 2 && is_constructible_v<value_type, Args &&...>)
     iterator emplace_hint(const_iterator, Args &&...args) {
         return emplace(loia::forward<Args>(args)...).first;
     }
 
     template <class... Args>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(const K &k, Args &&...args) {
         return try_emplace_impl(k, loia::forward<Args>(args)...);
     }
 
     template <class... Args>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(K &&k, Args &&...args) {
         return try_emplace_impl(loia::move(k), loia::forward<Args>(args)...);
     }
 
     template <class KArg, class... Args>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, iterator> &&
+                 !is_convertible_v<KArg &&, const_iterator> && is_constructible_v<K, KArg &&> && is_constructible_v<V, Args &&...>)
     Pair<iterator, bool> try_emplace(KArg &&k, Args &&...args) {
         return try_emplace_impl(loia::forward<KArg>(k), loia::forward<Args>(args)...);
     }
 
     template <class... Args>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, const K &k, Args &&...args) {
         return try_emplace(k, loia::forward<Args>(args)...).first;
     }
 
     template <class... Args>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, K &&k, Args &&...args) {
         return try_emplace(loia::move(k), loia::forward<Args>(args)...).first;
     }
 
     template <class KArg, class... Args>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, Args &&...>)
     iterator try_emplace(const_iterator, KArg &&k, Args &&...args) {
         return try_emplace(loia::forward<KArg>(k), loia::forward<Args>(args)...).first;
     }
 
     template <class M>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(const K &k, M &&val) {
         return insert_or_assign_impl(k, loia::forward<M>(val));
     }
 
     template <class M>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(K &&k, M &&val) {
         return insert_or_assign_impl(loia::move(k), loia::forward<M>(val));
     }
 
     template <class KArg, class M>
-        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, M &&> &&
+                 is_assignable_v<V &, M &&>)
     Pair<iterator, bool> insert_or_assign(KArg &&k, M &&val) {
         return insert_or_assign_impl(loia::forward<KArg>(k), loia::forward<M>(val));
     }
 
     template <class M>
+        requires(is_copy_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     iterator insert_or_assign(const_iterator, const K &k, M &&val) {
         return insert_or_assign(k, loia::forward<M>(val)).first;
     }
 
     template <class M>
+        requires(is_move_constructible_v<K> && is_constructible_v<V, M &&> && is_assignable_v<V &, M &&>)
     iterator insert_or_assign(const_iterator, K &&k, M &&val) {
         return insert_or_assign(loia::move(k), loia::forward<M>(val)).first;
+    }
+
+    template <class KArg, class M>
+        requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&> && is_constructible_v<V, M &&> &&
+                 is_assignable_v<V &, M &&>)
+    iterator insert_or_assign(const_iterator, KArg &&k, M &&val) {
+        return insert_or_assign(loia::forward<KArg>(k), loia::forward<M>(val)).first;
     }
 
     usize erase(const K &k) { return core_.erase_by_key(k); }
@@ -2043,7 +2223,7 @@ private:
 
     template <class P>
     Pair<iterator, bool> emplace_single_arg(P &&p) {
-        if constexpr (detail::HashPairLike<P>) {
+        if constexpr (detail::HashPairConstructible<K, V, P>) {
             if constexpr (is_lvalue_reference_v<P>) {
                 return emplace_pair_args(p.first, p.second);
             } else {
@@ -2218,9 +2398,17 @@ public:
         return contains(k) ? 1 : 0;
     }
 
-    Pair<iterator, bool> insert(const K &k) { return insert_impl(k); }
+    Pair<iterator, bool> insert(const K &k)
+        requires(is_copy_constructible_v<K>)
+    {
+        return insert_impl(k);
+    }
 
-    Pair<iterator, bool> insert(K &&k) { return insert_impl(loia::move(k)); }
+    Pair<iterator, bool> insert(K &&k)
+        requires(is_move_constructible_v<K>)
+    {
+        return insert_impl(loia::move(k));
+    }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && is_constructible_v<K, KArg &&>)
@@ -2228,9 +2416,17 @@ public:
         return insert_impl(loia::forward<KArg>(k));
     }
 
-    iterator insert(const_iterator, const K &k) { return insert(k).first; }
+    iterator insert(const_iterator, const K &k)
+        requires(is_copy_constructible_v<K>)
+    {
+        return insert(k).first;
+    }
 
-    iterator insert(const_iterator, K &&k) { return insert(loia::move(k)).first; }
+    iterator insert(const_iterator, K &&k)
+        requires(is_move_constructible_v<K>)
+    {
+        return insert(loia::move(k)).first;
+    }
 
     template <detail::HashInputIterator InputIt>
     void insert(InputIt first, InputIt last) {
@@ -2240,6 +2436,7 @@ public:
     }
 
     template <class... Args>
+        requires(is_constructible_v<K, Args &&...>)
     Pair<iterator, bool> emplace(Args &&...args) {
         if constexpr (sizeof...(Args) == 1) {
             return emplace_single(loia::forward<Args>(args)...);
@@ -2250,6 +2447,7 @@ public:
     }
 
     template <class... Args>
+        requires(is_constructible_v<K, Args &&...>)
     iterator emplace_hint(const_iterator, Args &&...args) {
         return emplace(loia::forward<Args>(args)...).first;
     }
