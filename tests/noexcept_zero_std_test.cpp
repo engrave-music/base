@@ -80,6 +80,10 @@ static_assert(sizeof(loia::Optional<loia::Arc<int>>) == sizeof(loia::Arc<int>));
 static_assert(loia::TriviallyRelocatable<loia::Variant<int, loia::String>>);
 static_assert(loia::TriviallyRelocatable<loia::Tuple<int, loia::String>>);
 static_assert(loia::TriviallyRelocatable<loia::Ring<int>>);
+static_assert(loia::TriviallyRelocatable<loia::HashMap<loia::String, int>>);
+static_assert(loia::TriviallyRelocatable<loia::SegmentedHashMap<loia::String, int>>);
+static_assert(loia::TriviallyRelocatable<loia::BTreeMap<int, loia::String>>);
+static_assert(loia::TriviallyRelocatable<loia::FlatSet<int>>);
 static_assert(loia::TriviallyRelocatable<loia::Optional<int &>>);
 static_assert(sizeof(loia::Optional<int &>) == sizeof(void *));
 static_assert(loia::TriviallyRelocatable<loia::Optional<loia::FnRef<int(int) noexcept>>>);
@@ -512,6 +516,38 @@ int main() {
         if (loia::abs(-7) != 7 || !loia::approx_eq(loia::sqrt(9.0), 3.0, 1e-12) ||
             !loia::approx_eq(loia::floor(2.9), 2.0, 1e-12))
             return 113;
+    }
+
+    // v0.8.0 M2: HashMap, SegmentedHashMap, BTreeMap/MultiMap, FlatSet/FlatMap under -fno-exceptions and zero std headers.
+    {
+        loia::HashMap<loia::String, int> hm;
+        hm.emplace(loia::String("alpha"), 1);
+        hm.insert_or_assign(loia::String("beta"), 2);
+        auto found = hm.get(loia::StrView("alpha"));
+        if (!found || *found != 1 || hm.size() != 2) return 114;
+
+        loia::SegmentedHashMap<loia::String, int> shm;
+        auto [it1, ok1] = shm.try_emplace(loia::String("stable"), 10);
+        int *ptr = &it1->second;
+        for (int i = 0; i < 200; ++i) shm.emplace(loia::format("k{}", i), i);
+        if (!ok1 || *ptr != 10 || shm.at(loia::StrView("stable")) != 10) return 115;
+
+        loia::BTreeMap<int, int> bt;
+        bt.insert_or_assign(3, 30);
+        bt.insert_or_assign(1, 10);
+        bt.insert_or_assign(2, 20);
+        if (bt.size() != 3 || bt.begin()->first != 1 || bt.rbegin()->first != 3) return 116;
+
+        loia::BTreeMultiMap<int, int> bmm;
+        bmm.emplace(5, 1);
+        bmm.emplace(5, 2);
+        if (bmm.count(5) != 2) return 117;
+
+        loia::FlatSet<int> fs;
+        fs.insert(9);
+        fs.insert(2);
+        fs.insert(9);
+        if (fs.size() != 2 || *fs.begin() != 2) return 118;
     }
 
     return 0;
