@@ -64,6 +64,11 @@ See [docs/contracts.md](docs/contracts.md) for the full value, comparison, hashi
 | `loia/io.h` | Unbuffered `write_stdout` / `write_stderr` and formatted `print` / `println` / `eprint` / `eprintln`. |
 | `loia/loia.h` | Umbrella header including the core `loia` headers. |
 
+## v0.10.0
+
+- **Sum-type upgrades**: balanced binary-tree `Variant<Ts...>` storage with direct switch visitation, `T &`/`void`/`Never` alternatives, single-live/pointer/all-empty niches, `Optional<void>`, `Expected<T, void|Never>`, and `ErrorSet<Es...>` with subset widening.
+- **Nothrow move/destroy, comparison, hashing & equality contracts** (see [docs/contracts.md](docs/contracts.md)): added public concepts (`NothrowConvertibleTo`, `NothrowMoveOrImmovable`, `NothrowRelocatable`, `NothrowEqComparable`, `NothrowLtComparable`, `NothrowBinaryPredicate`, `NothrowHasher`); removed `valueless_by_exception` and move/comparator/rehash rollback paths; promoted comparison operators, lookups, erasures, rehash/reserve, and fatal-OOM APIs to unconditional `noexcept`; enforced `-nostdinc -nostdinc++` on `noexcept_zero_std_test`.
+
 ## v0.7.1
 
 - Rebranded module, include directory (`<loia/...>`), umbrella header (`<loia/loia.h>`), and namespace (`loia::` / `loia::types`) from `base` to `loia`.

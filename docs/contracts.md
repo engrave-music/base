@@ -22,9 +22,10 @@
 
 - **Zero C++ standard library includes**: Headers under `include/loia/` and implementation files under `src/` never include C++ standard library headers. Type traits and primitives use compiler builtins directly; `src/` includes only minimal OS/C/SIMD headers.
 - **Zero public preprocessor macros**: Public headers define no macros so they can be wrapped cleanly in C++20/23 module units.
+- **Toolchain context**: `engrave-music` builds exclusively with hermetic `xclang` (Clang 23 + bundled `libc++` + `compiler-rt` + `lld`, targeting the MSVC ABI on Windows and glibc on Linux — neither MSVC STL nor GCC `libstdc++` is used), while progressively migrating away from `libc++` to `loia`.
 - **Why `loia` exposes `==`, `!=`, `<`, `<=`, `>`, `>=` and no `operator<=>`**:
-  1. Including `<compare>` pulls 82 standard headers, 1,896 preprocessed lines, and 1,660 macros (+60.7 ms per translation unit on Windows `xclang`/libc++, with MSVC STL and libstdc++ at 3,047–3,353 preprocessed lines).
-  2. Defining a fake `std::strong_ordering` inside `namespace std` fails in both include orders against standard headers and causes a hidden-`sret` vs `i8` ABI mismatch on Windows `xclang`/libc++.
+  1. Including `<compare>` in `xclang`'s bundled `libc++` pulls 82 headers, 1,896 preprocessed lines, and 1,660 macros (+60.7 ms/TU on Windows).
+  2. Defining a shadow `std::strong_ordering` inside `namespace std` fails in both include orders against `libc++`'s `std::__1::strong_ordering` and causes a hidden-`sret` vs direct `i8` ABI mismatch on Windows `xclang`/MSVC-ABI.
   3. Returning a custom `loia::Ordering` from `operator<=>` breaks consumer types that write `std::strong_ordering operator<=>(const S &) const = default;`.
 - **Consumer recipe for defaulted `operator<=>`**: When a consumer struct holds `loia::` members and wants a defaulted spaceship operator, always specify an explicit comparison category (never `auto`, because `loia` types provide `<` and `==` rather than `<=>`) and mark it `noexcept`:
 
