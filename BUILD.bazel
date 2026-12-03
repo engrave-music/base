@@ -72,6 +72,7 @@ cc_library(
         "src/sync.cpp",
         "src/thread.cpp",
         "src/time.cpp",
+        "src/utf8.cpp",
         "src/zmij_internal.h",
     ],
     hdrs = [
@@ -115,6 +116,7 @@ cc_library(
         "include/loia/time.h",
         "include/loia/tuple.h",
         "include/loia/unique_fn.h",
+        "include/loia/utf8.h",
         "include/loia/utility.h",
         "include/loia/variant.h",
         "include/loia/vec.h",
@@ -157,6 +159,7 @@ cc_test(
         "tests/ring_rng_math_test.cpp",
         "tests/test_main.cpp",
         "tests/traits_utility_test.cpp",
+        "tests/utf8_test.cpp",
         "tests/variant_tuple_test.cpp",
         "tests/views_array_test.cpp",
     ],

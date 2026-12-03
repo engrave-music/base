@@ -40,6 +40,7 @@
 #include "loia/tuple.h"
 #include "loia/types.h"
 #include "loia/unique_fn.h"
+#include "loia/utf8.h"
 #include "loia/utility.h"
 #include "loia/variant.h"
 #include "loia/vec.h"

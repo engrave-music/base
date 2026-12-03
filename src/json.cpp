@@ -15,6 +15,7 @@
 #include "charconv_internal.h"
 #include "loia/algo.h"
 #include "loia/alloc.h"
+#include "loia/utf8.h"
 #include "loia/vec.h"
 
 namespace loia {
@@ -45,7 +46,6 @@ constexpr bool is_integral_f64(f64 d) noexcept {
     return (abs_bits & ((u64{1} << frac_bits) - 1ULL)) == 0;
 }
 
-constexpr StrView kUtf8Replacement = "\xEF\xBF\xBD";
 constexpr char kLowerHex[] = "0123456789abcdef";
 
 constexpr i8 kHexTable[256] = {
@@ -111,118 +111,6 @@ constexpr u64 swar_string_stop(u64 w) noexcept {
     const u64 quote = swar_has_byte(w, kRepeatQuote);
     const u64 bslash = swar_has_byte(w, kRepeatBackslash);
     return high | ctrl | quote | bslash;
-}
-
-// Unrolled RFC 3629 UTF-8 step: returns byte length of a valid sequence starting at i,
-// or the length of the maximal ill-formed subpart to replace with a single U+FFFD.
-inline usize utf8_step_raw(const char *p, usize n, usize i, bool &valid) noexcept {
-    const u8 b0 = static_cast<u8>(p[i]);
-    if (b0 < 0x80u) {
-        valid = true;
-        return 1;
-    }
-    if (b0 >= 0xC2u && b0 <= 0xDFu) {
-        if (i + 1 < n && (static_cast<u8>(p[i + 1]) & 0xC0u) == 0x80u) {
-            valid = true;
-            return 2;
-        }
-        valid = false;
-        return 1;
-    }
-    if (b0 >= 0xE0u && b0 <= 0xEFu) {
-        if (i + 1 >= n) {
-            valid = false;
-            return 1;
-        }
-        const u8 b1 = static_cast<u8>(p[i + 1]);
-        const u8 lo1 = (b0 == 0xE0u) ? 0xA0u : 0x80u;
-        const u8 hi1 = (b0 == 0xEDu) ? 0x9Fu : 0xBFu;
-        if (b1 < lo1 || b1 > hi1) {
-            valid = false;
-            return 1;
-        }
-        if (i + 2 < n && (static_cast<u8>(p[i + 2]) & 0xC0u) == 0x80u) {
-            valid = true;
-            return 3;
-        }
-        valid = false;
-        return 2;
-    }
-    if (b0 >= 0xF0u && b0 <= 0xF4u) {
-        if (i + 1 >= n) {
-            valid = false;
-            return 1;
-        }
-        const u8 b1 = static_cast<u8>(p[i + 1]);
-        const u8 lo1 = (b0 == 0xF0u) ? 0x90u : 0x80u;
-        const u8 hi1 = (b0 == 0xF4u) ? 0x8Fu : 0xBFu;
-        if (b1 < lo1 || b1 > hi1) {
-            valid = false;
-            return 1;
-        }
-        if (i + 2 >= n || (static_cast<u8>(p[i + 2]) & 0xC0u) != 0x80u) {
-            valid = false;
-            return 2;
-        }
-        if (i + 3 >= n || (static_cast<u8>(p[i + 3]) & 0xC0u) != 0x80u) {
-            valid = false;
-            return 3;
-        }
-        valid = true;
-        return 4;
-    }
-    valid = false;
-    return 1;
-}
-
-inline usize utf8_step(StrView text, usize i, bool &valid) noexcept { return utf8_step_raw(text.data(), text.size(), i, valid); }
-
-inline char *write_utf8_codepoint_to(char *dst, u32 cp) noexcept {
-    if (cp <= 0x7Fu) {
-        *dst++ = static_cast<char>(cp);
-    } else if (cp <= 0x7FFu) {
-        dst[0] = static_cast<char>(0xC0u | (cp >> 6));
-        dst[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        dst += 2;
-    } else if (cp <= 0xFFFFu) {
-        dst[0] = static_cast<char>(0xE0u | (cp >> 12));
-        dst[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-        dst[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        dst += 3;
-    } else {
-        dst[0] = static_cast<char>(0xF0u | (cp >> 18));
-        dst[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
-        dst[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-        dst[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        dst += 4;
-    }
-    return dst;
-}
-
-Optional<usize> find_invalid_utf8(StrView text) noexcept {
-    const char *const p = text.data();
-    const usize n = text.size();
-    usize i = 0;
-    while (i < n) {
-        while (i + 8 <= n) {
-            const u64 hi = load_u64_unaligned(p + i) & kRepeat80;
-            if (hi != 0) {
-                i += static_cast<usize>(__builtin_ctzll(hi)) >> 3;
-                break;
-            }
-            i += 8;
-        }
-        if (i >= n) break;
-        if (static_cast<u8>(p[i]) < 0x80u) {
-            ++i;
-            continue;
-        }
-        bool valid = false;
-        const usize step = utf8_step(text, i, valid);
-        if (!valid) return i;
-        i += step;
-    }
-    return nullopt;
 }
 
 constexpr bool is_ws(char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
@@ -434,48 +322,9 @@ bool objects_equal(const JsonObject &oa, const JsonObject &ob, bool order_sensit
 
 } // namespace
 
-// --- UTF-8 helpers ---
+bool is_valid_utf8(StrView text) noexcept { return utf8::is_valid(text); }
 
-bool is_valid_utf8(StrView text) noexcept { return !find_invalid_utf8(text).has_value(); }
-
-String repair_utf8(StrView text) noexcept {
-    const char *const p = text.data();
-    const usize n = text.size();
-    String out;
-    out.reserve(n);
-    usize chunk_start = 0;
-    for (usize i = 0; i < n;) {
-        while (i + 8 <= n) {
-            const u64 hi = load_u64_unaligned(p + i) & kRepeat80;
-            if (hi != 0) {
-                i += static_cast<usize>(__builtin_ctzll(hi)) >> 3;
-                break;
-            }
-            i += 8;
-        }
-        if (i >= n) break;
-        if (static_cast<u8>(p[i]) < 0x80u) {
-            ++i;
-            continue;
-        }
-        bool valid = false;
-        const usize step = utf8_step(text, i, valid);
-        if (valid) {
-            i += step;
-        } else {
-            if (i > chunk_start) {
-                out.append(p + chunk_start, i - chunk_start);
-            }
-            out.append(kUtf8Replacement);
-            i += step;
-            chunk_start = i;
-        }
-    }
-    if (n > chunk_start) {
-        out.append(p + chunk_start, n - chunk_start);
-    }
-    return out;
-}
+String repair_utf8(StrView text) noexcept { return utf8::replace_invalid(text); }
 
 // --- Error diagnostics ---
 
@@ -2642,14 +2491,13 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
                 if (opts_.validate_utf8) {
                     // Tight consecutive UTF-8 run avoids bouncing back to SIMD per multibyte codepoint.
                     do {
-                        bool valid = false;
-                        const usize step = utf8_step_raw(p, n, i, valid);
-                        if (!valid) [[unlikely]] {
+                        const auto decoded = utf8::decode_next(input_, i);
+                        if (!decoded.valid) [[unlikely]] {
                             pos_ = i;
                             fail(JsonErrorCode::InvalidUtf8, i, "invalid UTF-8 in string");
                             return false;
                         }
-                        i += step;
+                        i += decoded.len;
                     } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
                 } else {
                     do {
@@ -2748,7 +2596,7 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
                 return false;
             }
             if (static_cast<usize>(stage_end - dst) < 4) flush_stage();
-            dst = write_utf8_codepoint_to(dst, cp);
+            dst += utf8::encode(cp, dst);
         } else {
             fail(JsonErrorCode::InvalidEscape, esc_pos, "unknown escape sequence");
             return false;
@@ -3947,37 +3795,25 @@ struct JsonFastAccess {
     static usize write_utf8_run_cur(JsonWriter &w, const char *p, usize n, usize i, char *dst) {
         char *cur_end = w.cur_.end;
         do {
-            bool valid = false;
-            const usize step = utf8_step_raw(p, n, i, valid);
-            if (valid) [[likely]] {
-                if (step == 3) {
-                    dst[0] = p[i];
-                    dst[1] = p[i + 1];
-                    dst[2] = p[i + 2];
-                } else if (step == 2) {
-                    dst[0] = p[i];
-                    dst[1] = p[i + 1];
-                } else {
-                    dst[0] = p[i];
-                    dst[1] = p[i + 1];
-                    dst[2] = p[i + 2];
-                    dst[3] = p[i + 3];
-                }
-                dst += step;
-                i += step;
+            const auto decoded = utf8::decode_next(StrView(p, n), i);
+            if (decoded.valid) [[likely]] {
+                if (decoded.len == 3)
+                    __builtin_memcpy(dst, p + i, 3);
+                else if (decoded.len == 2)
+                    __builtin_memcpy(dst, p + i, 2);
+                else
+                    __builtin_memcpy(dst, p + i, 4);
+                dst += decoded.len;
             } else {
-                if (static_cast<usize>(cur_end - dst) < (n - i - step) + 4) [[unlikely]] {
+                if (static_cast<usize>(cur_end - dst) < (n - i - decoded.len) + 4) [[unlikely]] {
                     w.cur_.pos = dst;
-                    ensure_space(w, (n - i - step) + 64);
+                    ensure_space(w, (n - i - decoded.len) + 64);
                     dst = w.cur_.pos;
                     cur_end = w.cur_.end;
                 }
-                dst[0] = '\xEF';
-                dst[1] = '\xBF';
-                dst[2] = '\xBD';
-                dst += 3;
-                i += step;
+                dst += utf8::encode(0xFFFD, dst);
             }
+            i += decoded.len;
         } while (i < n && static_cast<u8>(p[i]) >= 0x80u);
         w.cur_.pos = dst;
         return i;
@@ -4274,25 +4110,9 @@ struct JsonFastAccess {
                     ++i;
                     continue;
                 }
-                bool valid = false;
-                const usize step = utf8_step_raw(p, n, i, valid);
-                if (valid) {
-                    __builtin_memcpy(dst, p + i, step);
-                    dst += step;
-                    i += step;
-                } else {
-                    if (static_cast<usize>(cur_end - dst) < (n - i - step) + 4) {
-                        w.cur_.pos = dst;
-                        ensure_space(w, (n - i - step) + 64);
-                        dst = w.cur_.pos;
-                        cur_end = w.cur_.end;
-                    }
-                    dst[0] = '\xEF';
-                    dst[1] = '\xBF';
-                    dst[2] = '\xBD';
-                    dst += 3;
-                    i += step;
-                }
+                i = write_utf8_run_cur(w, p, n, i, dst);
+                dst = w.cur_.pos;
+                cur_end = w.cur_.end;
                 continue;
             }
             if (static_cast<usize>(cur_end - dst) < (n - i) + 7) {
