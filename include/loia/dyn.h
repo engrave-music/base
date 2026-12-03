@@ -27,14 +27,15 @@ inline constexpr bool is_dyn_v<Dyn<Trait>> = true;
 } // namespace detail
 
 // A trait defines a trivially destructible VTable struct (with `template <class T> static consteval VTable make() noexcept`)
-// and an empty, non-final Interface struct whose deducing-this methods forward through `self.vtable()` and `self.data()`.
+// and a stateless, trivially copyable/destructible, non-final Interface struct whose deducing-this methods forward through
+// `self.vtable()` and `self.data()`.
 template <class Trait>
 concept DynTrait = SingleObjectType<Trait> && !is_const_v<Trait> && !is_volatile_v<Trait> && !detail::is_dyn_v<Trait> &&
                    requires {
                        typename Trait::VTable;
                        typename Trait::Interface;
                    } && is_trivially_destructible_v<typename Trait::VTable> && is_class_v<typename Trait::Interface> &&
-                   !is_final_v<typename Trait::Interface> && is_empty_v<typename Trait::Interface>;
+                   !is_final_v<typename Trait::Interface> && detail::is_stateless_empty_v<typename Trait::Interface>;
 
 // Constraint for mutating methods on a Trait::Interface (`this DynMutable auto &&self`).
 template <class Self>
@@ -138,11 +139,11 @@ public:
     DynRef(const T &&) = delete;
 
     // Supports qualification conversion (DynRef<T> -> DynRef<const T>) and supertrait upcast
-    // whenever SubTrait::VTable inherits publicly from BaseTrait::VTable.
+    // whenever SubTrait::VTable inherits publicly and unambiguously from BaseTrait::VTable.
     template <class OtherTrait>
         requires(!SameAs<OtherTrait, Trait> && (is_const || !is_const_v<OtherTrait>) &&
                  (SameAs<trait_type, remove_const_t<OtherTrait>> ||
-                  is_base_of_v<vtable_type, typename remove_const_t<OtherTrait>::VTable>) )
+                  is_convertible_v<const typename remove_const_t<OtherTrait>::VTable *, const vtable_type *>) )
     constexpr DynRef(DynRef<OtherTrait> other) noexcept : data_(other.data()), vtable_(static_cast<const vtable_type *>(other.vtable())) {}
 
     [[nodiscard]] static constexpr DynRef from_raw(data_ptr_type data, const vtable_type *vtable) noexcept {
@@ -214,12 +215,14 @@ public:
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> && !SameAs<remove_cvref_t<U>, InPlaceT> &&
                  !SameAs<remove_cvref_t<U>, DynRef<Trait>> && is_convertible_v<U &&, DynRef<Trait>>)
-    constexpr Optional(U &&u [[clang::lifetimebound]]) noexcept : ref_(loia::forward<U>(u)) {}
+    constexpr Optional(U &&u [[clang::lifetimebound]]) noexcept(is_nothrow_constructible_v<DynRef<Trait>, U &&>)
+        : ref_(loia::forward<U>(u)) {}
 
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> && !SameAs<remove_cvref_t<U>, InPlaceT> &&
                  !SameAs<remove_cvref_t<U>, DynRef<Trait>> && is_constructible_v<DynRef<Trait>, U &&>)
-    constexpr explicit Optional(InPlaceT, U &&u [[clang::lifetimebound]]) noexcept : ref_(loia::forward<U>(u)) {}
+    constexpr explicit Optional(InPlaceT, U &&u [[clang::lifetimebound]]) noexcept(is_nothrow_constructible_v<DynRef<Trait>, U &&>)
+        : ref_(loia::forward<U>(u)) {}
 
     constexpr Optional &operator=(NullOptT) noexcept {
         reset();
@@ -234,7 +237,7 @@ public:
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, Optional> && !SameAs<remove_cvref_t<U>, NullOptT> &&
                  !SameAs<remove_cvref_t<U>, DynRef<Trait>> && is_convertible_v<U &&, DynRef<Trait>>)
-    constexpr Optional &operator=(U &&u [[clang::lifetimebound]]) noexcept {
+    constexpr Optional &operator=(U &&u [[clang::lifetimebound]]) noexcept(is_nothrow_constructible_v<DynRef<Trait>, U &&>) {
         ref_ = DynRef<Trait>(loia::forward<U>(u));
         return *this;
     }
@@ -318,7 +321,7 @@ public:
 
     template <class U>
         requires(!SameAs<remove_cvref_t<U>, DynRef<Trait>> && is_constructible_v<DynRef<Trait>, U &&>)
-    constexpr DynRef<Trait> &emplace(U &&u [[clang::lifetimebound]]) noexcept {
+    constexpr DynRef<Trait> &emplace(U &&u [[clang::lifetimebound]]) noexcept(is_nothrow_constructible_v<DynRef<Trait>, U &&>) {
         ref_ = DynRef<Trait>(loia::forward<U>(u));
         return ref_;
     }
@@ -649,15 +652,18 @@ public:
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return box_.vtable_ != nullptr; }
 
-    [[nodiscard]] constexpr Box<Dyn<Trait>> *operator->() noexcept {
+    [[nodiscard]] constexpr Box<Dyn<Trait>> *operator->() & noexcept [[clang::lifetimebound]] {
         detail::debug_assert(box_.vtable_ != nullptr);
         return loia::addressof(box_);
     }
 
-    [[nodiscard]] constexpr const Box<Dyn<Trait>> *operator->() const noexcept {
+    [[nodiscard]] constexpr const Box<Dyn<Trait>> *operator->() const & noexcept [[clang::lifetimebound]] {
         detail::debug_assert(box_.vtable_ != nullptr);
         return loia::addressof(box_);
     }
+
+    Box<Dyn<Trait>> *operator->() && = delete;
+    const Box<Dyn<Trait>> *operator->() const && = delete;
 
     [[nodiscard]] constexpr Box<Dyn<Trait>> &operator*() & noexcept {
         detail::debug_assert(box_.vtable_ != nullptr);

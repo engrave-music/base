@@ -151,13 +151,14 @@ Because proxy return types can have a `noexcept` conversion to `bool` paired wit
       bool operator==(const Node &) const noexcept = default;
   };
   ```
-- **Callables (`<loia/fn.h>`, `<loia/unique_fn.h>`)**: `FnRef<R(Args...) [const] [noexcept]>` and `UniqueFn<R(Args...) [const] [noexcept]>` distinguish `noexcept` call signatures from throwing ones; non-`noexcept` signatures remain open to throwing consumer callbacks.
+- **Callables (`<loia/fn.h>`, `<loia/unique_fn.h>`)**: `FnRef<R(Args...) [const] [noexcept]>` and `UniqueFn<R(Args...) [const | &&] [noexcept], InlineBytes>` distinguish `noexcept` call signatures from throwing ones; non-`noexcept` signatures remain open to throwing consumer callbacks. Consuming `&&` / `&& noexcept` `UniqueFn` signatures destroy their stored target before returning and reject reference return types.
+- **Fat-pointer traits (`<loia/dyn.h>`)**: `DynTrait` requires a trivially destructible `VTable` and a stateless, trivially copyable/destructible, non-final `Interface`; `Box<Dyn<Trait>>` requires `is_nothrow_destructible_v<T>`.
 
 ---
 
 ## Trivial Relocatability
 
-`loia::TriviallyRelocatable<T>` (`loia::is_trivially_relocatable_v<T>` in `<loia/traits.h>`) enables `realloc_array`, `mem_copy`, and `mem_move` fast paths in `Vec`, `SmallVec`, `Ring`, and `UniqueFn`.
+`loia::TriviallyRelocatable<T>` (`loia::is_trivially_relocatable_v<T>` in `<loia/traits.h>`) enables `realloc_array`, `mem_copy`, and `mem_move` fast paths in `Vec`, `SmallVec`, and `Ring`.
 
 A type qualifies if any of the following hold:
 

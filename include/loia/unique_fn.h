@@ -137,7 +137,8 @@ private:
 
     // Any nothrow-move-constructible target fitting within the inline buffer lives in SBO
     // (including move-only lambdas capturing Box, String, or Vec), relocated via typed move+destroy
-    // (or memcpy for trivially relocatable types) and destroyed via the vtable when non-trivial.
+    // Inline storage avoids heap allocation for callables with nothrow move; trivially copyable
+    // targets relocate via mem_copy, while non-trivial targets use typed move + destroy.
     template <class T>
     static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_nothrow_move_constructible_v<T>;
 
@@ -155,7 +156,7 @@ private:
 
     template <class T>
     static void relocate_inline(void *dst, void *src) noexcept {
-        if constexpr (is_trivially_relocatable_v<T>) {
+        if constexpr (is_trivially_copyable_v<T>) {
             loia::mem_copy(dst, src, sizeof(T));
         } else {
             T *src_obj = __builtin_launder(static_cast<T *>(src));
@@ -396,8 +397,10 @@ struct UniqueFn<R(Args...) const noexcept, InlineBytes> : detail::UniqueFnBase<R
     }
 };
 
+// Consuming call-once signatures destroy the target before returning, so reference
+// return types are rejected to prevent dangling references to captured members.
 template <class R, class... Args, usize InlineBytes>
-    requires(InlineBytes >= sizeof(void *))
+    requires(!is_reference_v<R> && InlineBytes >= sizeof(void *))
 struct UniqueFn<R(Args...) &&, InlineBytes> : detail::UniqueFnBase<R, false, true, false, InlineBytes, Args...> {
     using Base = detail::UniqueFnBase<R, false, true, false, InlineBytes, Args...>;
     using Base::Base;
@@ -438,7 +441,7 @@ struct UniqueFn<R(Args...) &&, InlineBytes> : detail::UniqueFnBase<R, false, tru
 };
 
 template <class R, class... Args, usize InlineBytes>
-    requires(InlineBytes >= sizeof(void *))
+    requires(!is_reference_v<R> && InlineBytes >= sizeof(void *))
 struct UniqueFn<R(Args...) && noexcept, InlineBytes> : detail::UniqueFnBase<R, false, true, true, InlineBytes, Args...> {
     using Base = detail::UniqueFnBase<R, false, true, true, InlineBytes, Args...>;
     using Base::Base;

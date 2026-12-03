@@ -132,10 +132,51 @@ struct BadTraitNonEmptyInterface {
     };
 };
 
+struct BadTraitThrowingInterface {
+    struct VTable {
+        template <class T>
+        static consteval VTable make() noexcept {
+            return {};
+        }
+    };
+
+    struct Interface {
+        Interface() noexcept(false) {}
+    };
+};
+
+struct BadTraitNonTrivialCopyInterface {
+    struct VTable {
+        template <class T>
+        static consteval VTable make() noexcept {
+            return {};
+        }
+    };
+
+    struct Interface {
+        Interface() = default;
+
+        Interface(const Interface &) noexcept {}
+    };
+};
+
+struct PrivateSubCounterTrait {
+    struct VTable : private CounterTrait::VTable {
+        template <class T>
+        static consteval VTable make() noexcept {
+            return {};
+        }
+    };
+
+    struct Interface {};
+};
+
 // Layout, triviality, relocatability, and concept contracts.
 static_assert(loia::DynTrait<CounterTrait>);
 static_assert(loia::DynTrait<ResettableCounterTrait>);
 static_assert(!loia::DynTrait<BadTraitNonEmptyInterface>);
+static_assert(!loia::DynTrait<BadTraitThrowingInterface>);
+static_assert(!loia::DynTrait<BadTraitNonTrivialCopyInterface>);
 static_assert(!loia::DynTrait<loia::Dyn<CounterTrait>>);
 static_assert(!loia::DynTrait<const CounterTrait>);
 
@@ -189,9 +230,19 @@ static_assert(!loia::is_constructible_v<loia::DynRef<CounterTrait>, loia::DynRef
 static_assert(loia::is_convertible_v<loia::DynRef<CounterTrait>, loia::DynRef<const CounterTrait>>);
 static_assert(loia::is_convertible_v<loia::DynRef<ResettableCounterTrait>, loia::DynRef<CounterTrait>>);
 static_assert(loia::is_convertible_v<loia::DynRef<ResettableCounterTrait>, loia::DynRef<const CounterTrait>>);
+static_assert(!loia::is_convertible_v<loia::DynRef<PrivateSubCounterTrait>, loia::DynRef<CounterTrait>>);
 static_assert(!loia::is_constructible_v<loia::DynRef<CounterTrait>, loia::DynRef<const ResettableCounterTrait>>);
 static_assert(!loia::is_constructible_v<loia::Box<loia::Dyn<CounterTrait>>, loia::Box<ThrowingDtorCounter> &&>);
 static_assert(!loia::is_constructible_v<loia::Box<loia::Dyn<CounterTrait>>, loia::Box<const SimpleCounter> &&>);
+
+// Rvalue Optional<Box<Dyn<Trait>>>::operator->() is deleted to prevent dangling DynRef borrows.
+template <class T>
+concept CanOptArrowAsRef = requires(T &&x) { loia::forward<T>(x)->as_ref(); };
+
+static_assert(CanOptArrowAsRef<loia::Optional<loia::Box<loia::Dyn<CounterTrait>>> &>);
+static_assert(CanOptArrowAsRef<const loia::Optional<loia::Box<loia::Dyn<CounterTrait>>> &>);
+static_assert(!CanOptArrowAsRef<loia::Optional<loia::Box<loia::Dyn<CounterTrait>>> &&>);
+static_assert(!CanOptArrowAsRef<const loia::Optional<loia::Box<loia::Dyn<CounterTrait>>> &&>);
 
 // UniqueFn call-once and configurable SBO static checks.
 static_assert(sizeof(loia::UniqueFn<void()>) == 32);
@@ -209,6 +260,16 @@ static_assert(!CanInvokeLvalue<loia::UniqueFn<void() &&>>);
 static_assert(CanInvokeRvalue<loia::UniqueFn<void() &&>>);
 static_assert(!CanInvokeLvalue<loia::UniqueFn<void() && noexcept, 32>>);
 static_assert(CanInvokeRvalue<loia::UniqueFn<void() && noexcept, 32>>);
+
+template <class Sig>
+concept ValidUniqueFnSig = requires { sizeof(loia::UniqueFn<Sig>); };
+
+static_assert(ValidUniqueFnSig<int &()>);
+static_assert(ValidUniqueFnSig<const int &() const>);
+static_assert(ValidUniqueFnSig<int() &&>);
+static_assert(ValidUniqueFnSig<void() && noexcept>);
+static_assert(!ValidUniqueFnSig<const int &() &&>);
+static_assert(!ValidUniqueFnSig < int &() && noexcept >);
 
 TEST(DynTest, RefConstAndSupertraitUpcast) {
     SimpleCounter c(10);
@@ -424,6 +485,82 @@ TEST(UniqueFnOnceTest, ReentrantAndThrowingOnceUnwind) {
     EXPECT_TRUE(caught);
     EXPECT_FALSE(static_cast<bool>(fn));
     EXPECT_GE(dtors, 1);
+}
+
+TEST(DynTest, OptionalDynRefThrowingConversionPropagates) {
+    struct ThrowingDynProxy {
+        SimpleCounter *target;
+        bool should_throw;
+
+        operator loia::DynRef<CounterTrait>() const {
+            if (should_throw) throw 77;
+            return loia::DynRef<CounterTrait>(*target);
+        }
+    };
+
+    static_assert(!loia::is_nothrow_constructible_v<loia::Optional<loia::DynRef<CounterTrait>>, const ThrowingDynProxy &>);
+
+    SimpleCounter c1(10);
+    SimpleCounter c2(20);
+    const ThrowingDynProxy throwing_proxy{&c2, true};
+    const ThrowingDynProxy ok_proxy{&c2, false};
+
+    EXPECT_THROW((void) loia::Optional<loia::DynRef<CounterTrait>>(throwing_proxy), int);
+    EXPECT_THROW((void) loia::Optional<loia::DynRef<CounterTrait>>(loia::in_place, throwing_proxy), int);
+
+    loia::Optional<loia::DynRef<CounterTrait>> opt(c1);
+    EXPECT_THROW(opt = throwing_proxy, int);
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->get(), 10);
+
+    EXPECT_THROW(opt.emplace(throwing_proxy), int);
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->get(), 10);
+
+    opt = ok_proxy;
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->get(), 20);
+}
+
+TEST(UniqueFnOnceTest, InlineRelocationUsesTypedMoveForNonTriviallyCopyableTarget) {
+    int moves = 0;
+    int dtors = 0;
+
+    struct RelocWitness {
+        using trivially_relocatable_self = RelocWitness;
+
+        loia::Box<int> payload;
+        int *moves;
+        int *dtors;
+
+        RelocWitness(int v, int *m, int *d) : payload(loia::make_box<int>(v)), moves(m), dtors(d) {}
+
+        RelocWitness(RelocWitness &&other) noexcept
+            : payload(loia::move(other.payload)), moves(other.moves), dtors(loia::exchange(other.dtors, nullptr)) {
+            if (moves) ++(*moves);
+        }
+
+        RelocWitness &operator=(RelocWitness &&) = delete;
+
+        ~RelocWitness() noexcept {
+            if (dtors) ++(*dtors);
+        }
+
+        int operator()() && noexcept { return *payload; }
+    };
+
+    static_assert(loia::TriviallyRelocatable<RelocWitness>);
+    static_assert(!loia::is_trivially_copyable_v<RelocWitness>);
+
+    {
+        loia::UniqueFn<int() && noexcept, 32> a = RelocWitness(123, &moves, &dtors);
+        ASSERT_TRUE(a.is_inline());
+        const int moves_before = moves;
+        loia::UniqueFn<int() && noexcept, 32> b = loia::move(a);
+        EXPECT_GT(moves, moves_before);
+        EXPECT_EQ(loia::move(b)(), 123);
+    }
+    EXPECT_EQ(dtors, 1);
 }
 
 } // namespace
