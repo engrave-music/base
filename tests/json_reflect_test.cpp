@@ -321,7 +321,14 @@ using ShortTagUnion = std::variant<ShortAltA, ShortAltB>;
 
 struct OpEnvelope {
     loia::Vec<AnyOp> ops{};
-    bool operator==(const OpEnvelope &) const = default;
+
+    bool operator==(const OpEnvelope &other) const {
+        if (ops.size() != other.ops.size()) return false;
+        for (loia::usize i = 0; i < ops.size(); ++i) {
+            if (!(ops[i] == other.ops[i])) return false;
+        }
+        return true;
+    }
 };
 
 // Custom JsonCodec leaf types.
@@ -414,7 +421,10 @@ struct StrictNullDoc {
 struct StrictNullParent {
     loia::Optional<StrictNullDoc> child{};
 
-    bool operator==(const StrictNullParent &) const = default;
+    bool operator==(const StrictNullParent &other) const {
+        if (child.has_value() != other.child.has_value()) return false;
+        return !child.has_value() || (*child == *other.child);
+    }
 };
 
 struct PerFieldNullDoc {

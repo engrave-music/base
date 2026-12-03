@@ -189,13 +189,14 @@ public:
     }
 
     constexpr ~Ring() noexcept {
+        static_assert(NothrowRelocatable<T>, "loia::Ring requires nothrow-movable, nothrow-destructible element types");
         if (data_) {
             destroy_elements();
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
         }
     }
 
-    [[nodiscard]] static Ring with_capacity(usize min_cap) {
+    [[nodiscard]] static Ring with_capacity(usize min_cap) noexcept {
         Ring r;
         if (min_cap > 0) r.reserve(min_cap);
         return r;
@@ -276,18 +277,18 @@ public:
         return data_[(head_ + i) & (cap_ - 1)];
     }
 
-    [[nodiscard]] bool try_reserve(usize min_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool try_reserve(usize min_cap) noexcept {
         if (min_cap <= cap_) return true;
         const usize new_cap = grow_capacity(min_cap);
         if (new_cap == 0) return false;
         return reallocate_to(new_cap);
     }
 
-    void reserve(usize min_cap) {
+    void reserve(usize min_cap) noexcept {
         if (!try_reserve(min_cap)) loia::oom_abort();
     }
 
-    void shrink_to_fit() noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void shrink_to_fit() noexcept {
         if (size_ == 0) {
             if (data_) {
                 loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
@@ -324,16 +325,11 @@ public:
         void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
         if (!mem) return nullptr;
         T *new_data = static_cast<T *>(mem);
-        bool slot_constructed = false;
-        auto guard = loia::make_defer([new_data, new_cap, &slot_constructed, old_size = size_]() noexcept {
-            if (slot_constructed) loia::destroy_at(new_data + old_size);
-            loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-        });
+        auto free_guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
         // Construct the new element before relocating old elements so aliasing args (e.g. ring.front()) remain valid.
         T *slot = loia::construct_at(new_data + size_, loia::forward<Args>(args)...);
-        slot_constructed = true;
+        free_guard.dismiss();
         relocate_elements_to(new_data);
-        guard.dismiss();
         if (data_) {
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
         }
@@ -355,7 +351,7 @@ public:
     [[nodiscard]] T *try_push_back(const T &val)
         [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return try_emplace_back(val); }
 
-    [[nodiscard]] T *try_push_back(T &&val)
+    [[nodiscard]] T *try_push_back(T &&val) noexcept
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return try_emplace_back(loia::move(val)); }
 
     void push_back(const T &val)
@@ -364,7 +360,7 @@ public:
         if (!try_push_back(val)) loia::oom_abort();
     }
 
-    void push_back(T &&val)
+    void push_back(T &&val) noexcept
         requires(is_move_constructible_v<T>)
     {
         if (!try_push_back(loia::move(val))) loia::oom_abort();
@@ -385,15 +381,10 @@ public:
         void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
         if (!mem) return nullptr;
         T *new_data = static_cast<T *>(mem);
-        bool slot_constructed = false;
-        auto guard = loia::make_defer([new_data, new_cap, &slot_constructed]() noexcept {
-            if (slot_constructed) loia::destroy_at(new_data);
-            loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-        });
+        auto free_guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
         T *slot = loia::construct_at(new_data, loia::forward<Args>(args)...);
-        slot_constructed = true;
+        free_guard.dismiss();
         relocate_elements_to(new_data + 1);
-        guard.dismiss();
         if (data_) {
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
         }
@@ -415,7 +406,7 @@ public:
     [[nodiscard]] T *try_push_front(const T &val)
         [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return try_emplace_front(val); }
 
-    [[nodiscard]] T *try_push_front(T &&val)
+    [[nodiscard]] T *try_push_front(T &&val) noexcept
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return try_emplace_front(loia::move(val)); }
 
     void push_front(const T &val)
@@ -424,7 +415,7 @@ public:
         if (!try_push_front(val)) loia::oom_abort();
     }
 
-    void push_front(T &&val)
+    void push_front(T &&val) noexcept
         requires(is_move_constructible_v<T>)
     {
         if (!try_push_front(loia::move(val))) loia::oom_abort();
@@ -443,7 +434,7 @@ public:
         loia::destroy_at(data_ + ((head_ + size_) & (cap_ - 1)));
     }
 
-    [[nodiscard]] Optional<T> try_pop_front() noexcept(is_nothrow_move_constructible_v<T>)
+    [[nodiscard]] Optional<T> try_pop_front() noexcept
         requires(is_move_constructible_v<T>)
     {
         if (size_ == 0) return nullopt;
@@ -455,7 +446,7 @@ public:
         return out;
     }
 
-    [[nodiscard]] Optional<T> try_pop_back() noexcept(is_nothrow_move_constructible_v<T>)
+    [[nodiscard]] Optional<T> try_pop_back() noexcept
         requires(is_move_constructible_v<T>)
     {
         if (size_ == 0) return nullopt;
@@ -474,15 +465,21 @@ public:
         loia::swap(cap_, other.cap_);
     }
 
-    friend bool operator==(const Ring &lhs, const Ring &rhs) {
+    friend bool operator==(const Ring &lhs, const Ring &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
         if (lhs.size_ != rhs.size_) return false;
         for (usize i = 0; i < lhs.size_; ++i) {
-            if (!(lhs[i] == rhs[i])) return false;
+            if (!static_cast<bool>(lhs[i] == rhs[i])) return false;
         }
         return true;
     }
 
-    friend bool operator!=(const Ring &lhs, const Ring &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const Ring &lhs, const Ring &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return !(lhs == rhs);
+    }
 
 private:
     void destroy_elements() noexcept {
@@ -494,33 +491,20 @@ private:
         }
     }
 
-    void relocate_elements_to(T *dst) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void relocate_elements_to(T *dst) noexcept {
         if (size_ == 0) return;
-        if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-            const usize first_len = (head_ + size_ <= cap_) ? size_ : (cap_ - head_);
-            loia::relocate_n(data_ + head_, first_len, dst);
-            if (first_len < size_) {
-                loia::relocate_n(data_, size_ - first_len, dst + first_len);
-            }
-        } else {
-            usize moved = 0;
-            auto guard = loia::make_defer([dst, &moved]() noexcept { loia::destroy_n(dst, moved); });
-            const usize mask = cap_ - 1;
-            for (; moved < size_; ++moved) {
-                loia::construct_at(dst + moved, loia::move(data_[(head_ + moved) & mask]));
-            }
-            guard.dismiss();
-            destroy_elements();
+        const usize first_len = (head_ + size_ <= cap_) ? size_ : (cap_ - head_);
+        loia::relocate_n(data_ + head_, first_len, dst);
+        if (first_len < size_) {
+            loia::relocate_n(data_, size_ - first_len, dst + first_len);
         }
     }
 
-    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept {
         void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
         if (!mem) return false;
         T *new_data = static_cast<T *>(mem);
-        auto free_guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
         relocate_elements_to(new_data);
-        free_guard.dismiss();
         if (data_) {
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
         }

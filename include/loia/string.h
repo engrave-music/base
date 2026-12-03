@@ -32,7 +32,7 @@ struct String {
     String(nullptr_t) = delete;
     String(usize, char) = delete;
 
-    constexpr String(const char *s) {
+    constexpr String(const char *s) noexcept {
         if (!s) {
             set_short_empty();
             return;
@@ -40,11 +40,11 @@ struct String {
         init_from_bytes(s, cstr_len(s));
     }
 
-    constexpr String(const char *s, usize n) { init_from_bytes(s, n); }
+    constexpr String(const char *s, usize n) noexcept { init_from_bytes(s, n); }
 
-    constexpr explicit String(StrView sv) { init_from_bytes(sv.data(), sv.size()); }
+    constexpr explicit String(StrView sv) noexcept { init_from_bytes(sv.data(), sv.size()); }
 
-    String(const String &other) {
+    String(const String &other) noexcept {
         if (!other.is_long()) {
             loia::mem_copy(&rep_, &other.rep_, sizeof(Rep));
         } else {
@@ -52,7 +52,7 @@ struct String {
         }
     }
 
-    String &operator=(const String &other) {
+    String &operator=(const String &other) noexcept {
         if (this == &other) return *this;
         assign(other.data(), other.size());
         return *this;
@@ -75,7 +75,7 @@ struct String {
 
     String &operator=(nullptr_t) = delete;
 
-    String &operator=(const char *s) {
+    String &operator=(const char *s) noexcept {
         if (!s) {
             clear();
             return *this;
@@ -83,7 +83,7 @@ struct String {
         return assign(s, __builtin_strlen(s));
     }
 
-    String &operator=(StrView sv) { return assign(sv.data(), sv.size()); }
+    String &operator=(StrView sv) noexcept { return assign(sv.data(), sv.size()); }
 
     constexpr ~String() noexcept {
         if (is_long()) {
@@ -91,13 +91,13 @@ struct String {
         }
     }
 
-    [[nodiscard]] static String with_capacity(usize cap) {
+    [[nodiscard]] static String with_capacity(usize cap) noexcept {
         String s;
         if (cap > sso_capacity) s.reserve(cap);
         return s;
     }
 
-    [[nodiscard]] static String repeated(char ch, usize count) {
+    [[nodiscard]] static String repeated(char ch, usize count) noexcept {
         String s;
         if (count == 0) return s;
         if (count <= sso_capacity) {
@@ -202,7 +202,7 @@ struct String {
         return reallocate_to(new_cap);
     }
 
-    void reserve(usize min_cap) {
+    void reserve(usize min_cap) noexcept {
         if (!try_reserve(min_cap)) loia::oom_abort();
     }
 
@@ -225,7 +225,7 @@ struct String {
         }
     }
 
-    void resize(usize n, char ch = '\0') {
+    void resize(usize n, char ch = '\0') noexcept {
         const usize cur_len = size();
         if (n <= cur_len) {
             set_len(n);
@@ -237,12 +237,12 @@ struct String {
         set_len(n);
     }
 
-    void resize_for_overwrite(usize n) {
+    void resize_for_overwrite(usize n) noexcept {
         if (n > capacity()) reserve(n);
         set_len(n);
     }
 
-    void push_back(char ch) {
+    void push_back(char ch) noexcept {
         const usize cur_len = size();
         if (cur_len == capacity()) {
             if (cur_len >= max_size()) loia::oom_abort();
@@ -259,7 +259,7 @@ struct String {
         set_len(cur_len - 1);
     }
 
-    String &append(const char *s, usize n) {
+    String &append(const char *s, usize n) noexcept {
         if (n == 0) return *this;
         const usize cur_len = size();
         if (n > max_size() - cur_len) loia::oom_abort();
@@ -275,11 +275,11 @@ struct String {
         return *this;
     }
 
-    String &append(StrView sv) { return append(sv.data(), sv.size()); }
+    String &append(StrView sv) noexcept { return append(sv.data(), sv.size()); }
 
     String &append(usize, char) = delete;
 
-    String &append_repeated(char ch, usize count) {
+    String &append_repeated(char ch, usize count) noexcept {
         if (count == 0) return *this;
         const usize cur_len = size();
         if (count > max_size() - cur_len) loia::oom_abort();
@@ -290,7 +290,7 @@ struct String {
         return *this;
     }
 
-    String &assign(const char *s, usize n) {
+    String &assign(const char *s, usize n) noexcept {
         if (n == 0) {
             clear();
             return *this;
@@ -314,11 +314,11 @@ struct String {
         return *this;
     }
 
-    String &assign(StrView sv) { return assign(sv.data(), sv.size()); }
+    String &assign(StrView sv) noexcept { return assign(sv.data(), sv.size()); }
 
     String &assign(usize, char) = delete;
 
-    String &assign_repeated(char ch, usize count) {
+    String &assign_repeated(char ch, usize count) noexcept {
         if (count == 0) {
             clear();
             return *this;
@@ -330,19 +330,19 @@ struct String {
         return *this;
     }
 
-    String &operator+=(StrView sv) { return append(sv.data(), sv.size()); }
+    String &operator+=(StrView sv) noexcept { return append(sv.data(), sv.size()); }
 
-    String &operator+=(char ch) {
+    String &operator+=(char ch) noexcept {
         push_back(ch);
         return *this;
     }
 
-    [[nodiscard]] String substr(usize pos) const {
+    [[nodiscard]] String substr(usize pos) const noexcept {
         const StrView sub = view().substr(pos);
         return String(sub.data(), sub.size());
     }
 
-    [[nodiscard]] String substr(usize pos, usize count) const {
+    [[nodiscard]] String substr(usize pos, usize count) const noexcept {
         const StrView sub = view().substr(pos, count);
         return String(sub.data(), sub.size());
     }
@@ -406,39 +406,39 @@ struct String {
         loia::mem_copy(&other.rep_, &tmp, sizeof(Rep));
     }
 
-    friend String operator+(const String &a, const String &b) { return concat(a.view(), b.view()); }
+    friend String operator+(const String &a, const String &b) noexcept { return concat(a.view(), b.view()); }
 
-    friend String operator+(String &&a, const String &b) {
+    friend String operator+(String &&a, const String &b) noexcept {
         a.append(b.view());
         return loia::move(a);
     }
 
-    friend String operator+(const String &a, StrView b) { return concat(a.view(), b); }
+    friend String operator+(const String &a, StrView b) noexcept { return concat(a.view(), b); }
 
-    friend String operator+(String &&a, StrView b) {
+    friend String operator+(String &&a, StrView b) noexcept {
         a.append(b);
         return loia::move(a);
     }
 
-    friend String operator+(StrView a, const String &b) { return concat(a, b.view()); }
+    friend String operator+(StrView a, const String &b) noexcept { return concat(a, b.view()); }
 
-    friend String operator+(const String &a, const char *b) { return concat(a.view(), StrView(b)); }
+    friend String operator+(const String &a, const char *b) noexcept { return concat(a.view(), StrView(b)); }
 
-    friend String operator+(String &&a, const char *b) {
+    friend String operator+(String &&a, const char *b) noexcept {
         a.append(StrView(b));
         return loia::move(a);
     }
 
-    friend String operator+(const char *a, const String &b) { return concat(StrView(a), b.view()); }
+    friend String operator+(const char *a, const String &b) noexcept { return concat(StrView(a), b.view()); }
 
-    friend String operator+(const String &a, char b) { return concat_char(a.view(), b); }
+    friend String operator+(const String &a, char b) noexcept { return concat_char(a.view(), b); }
 
-    friend String operator+(String &&a, char b) {
+    friend String operator+(String &&a, char b) noexcept {
         a.push_back(b);
         return loia::move(a);
     }
 
-    friend String operator+(char a, const String &b) { return concat_char_front(a, b.view()); }
+    friend String operator+(char a, const String &b) noexcept { return concat_char_front(a, b.view()); }
 
     friend constexpr bool operator==(const String &a, const String &b) noexcept { return a.view() == b.view(); }
 
@@ -570,7 +570,7 @@ private:
         }
     }
 
-    constexpr void init_from_bytes(const char *s, usize n) {
+    constexpr void init_from_bytes(const char *s, usize n) noexcept {
         if (n == 0) {
             set_short_empty();
             return;
@@ -589,7 +589,7 @@ private:
         init_long_from_bytes(s, n);
     }
 
-    void init_long_from_bytes(const char *s, usize n) {
+    void init_long_from_bytes(const char *s, usize n) noexcept {
         if (n > max_size()) loia::oom_abort();
         const usize cap = n > kMinHeapCap ? n : kMinHeapCap;
         char *p = static_cast<char *>(loia::alloc_bytes(cap + 1, 1));
@@ -627,7 +627,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] static String concat(StrView a, StrView b) {
+    [[nodiscard]] static String concat(StrView a, StrView b) noexcept {
         const usize total = a.size() + b.size();
         if (total < a.size() || total > max_size()) loia::oom_abort();
         String out;
@@ -647,9 +647,9 @@ private:
         return out;
     }
 
-    [[nodiscard]] static String concat_char(StrView a, char b) { return concat(a, StrView(&b, 1)); }
+    [[nodiscard]] static String concat_char(StrView a, char b) noexcept { return concat(a, StrView(&b, 1)); }
 
-    [[nodiscard]] static String concat_char_front(char a, StrView b) { return concat(StrView(&a, 1), b); }
+    [[nodiscard]] static String concat_char_front(char a, StrView b) noexcept { return concat(StrView(&a, 1), b); }
 
     friend struct detail::StringBufAccess;
     Rep rep_{};
@@ -679,7 +679,7 @@ struct StringBufAccess {
         }
     }
 
-    static inline void grow(String &s, Cursor &c, usize need) {
+    static inline void grow(String &s, Cursor &c, usize need) noexcept {
         const usize cur_len = static_cast<usize>(c.pos - c.base);
         s.set_len(cur_len);
         if (need > String::max_size() - cur_len) loia::oom_abort();

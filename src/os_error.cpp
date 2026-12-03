@@ -1,6 +1,5 @@
-#include "os_error_internal.h"
-
 #include "loia/fmt.h"
+#include "os_error_internal.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -75,16 +74,14 @@ IoErrorCode map_win32_error(u32 err) noexcept {
 String format_win32_message(u32 err) {
     wchar_t *buf = nullptr;
     const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
-    DWORD len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err),
-                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+    DWORD len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err), MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
                                reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
     if (len == 0 || buf == nullptr) {
         if (buf != nullptr) {
             LocalFree(buf);
             buf = nullptr;
         }
-        len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err),
-                             MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        len = FormatMessageW(flags, nullptr, static_cast<DWORD>(err), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
                              reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
     }
     if (len == 0 || buf == nullptr) {
@@ -99,8 +96,7 @@ String format_win32_message(u32 err) {
         const int needed = WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
         if (needed > 0) {
             out = String::repeated('\0', static_cast<usize>(needed));
-            const int written =
-                WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(wlen), out.data(), needed, nullptr, nullptr);
+            const int written = WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(wlen), out.data(), needed, nullptr, nullptr);
             if (written <= 0) {
                 out.clear();
             }
@@ -208,7 +204,7 @@ Unexpected<IoError> make_errno_error(int err, StrView context) {
 
 namespace loia {
 
-IoError io_error_from_os(i32 os_error, StrView context) {
+IoError io_error_from_os(i32 os_error, StrView context) noexcept {
 #if defined(_WIN32)
     return detail::make_win32_error(static_cast<u32>(os_error), context).error();
 #else

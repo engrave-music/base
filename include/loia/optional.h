@@ -127,6 +127,7 @@ class Optional {
     static_assert(!is_void_v<T>, "loia::Optional void must be unqualified void");
     static_assert(!SameAs<remove_cv_t<T>, NullOptT>, "loia::Optional cannot hold NullOptT");
     static_assert(!SameAs<remove_cv_t<T>, InPlaceT>, "loia::Optional cannot hold InPlaceT");
+    static_assert(NothrowMoveOrImmovable<T>, "loia::Optional forbids throwing destructors and throwing move operations");
 
     template <class U>
     friend class Optional;
@@ -162,7 +163,7 @@ public:
         requires(is_move_constructible_v<T> && is_trivially_move_constructible_v<T>)
     = default;
 
-    constexpr Optional(Optional &&other) noexcept(is_nothrow_move_constructible_v<T>)
+    constexpr Optional(Optional &&other) noexcept
         requires(is_move_constructible_v<T> && !is_trivially_move_constructible_v<T>)
         : engaged_(false) {
         if (other.engaged_) {
@@ -227,7 +228,7 @@ public:
                  is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T>)
     = default;
 
-    constexpr Optional &operator=(Optional &&other) noexcept(is_nothrow_move_constructible_v<T> && is_nothrow_move_assignable_v<T>)
+    constexpr Optional &operator=(Optional &&other) noexcept
         requires(is_move_constructible_v<T> && is_move_assignable_v<T> &&
                  !(is_trivially_move_constructible_v<T> && is_trivially_move_assignable_v<T> && is_trivially_destructible_v<T>) )
     {
@@ -342,7 +343,7 @@ public:
         return engaged_ ? loia::move(storage_.ref()) : static_cast<T>(loia::invoke(loia::forward<F>(f)));
     }
 
-    [[nodiscard]] constexpr Optional take() noexcept(is_nothrow_move_constructible_v<T>)
+    [[nodiscard]] constexpr Optional take() noexcept
         requires(is_move_constructible_v<T>)
     {
         if (!engaged_) return nullopt;
@@ -368,8 +369,7 @@ public:
         }
     }
 
-    constexpr void swap(Optional &other) noexcept(is_nothrow_move_constructible_v<T> &&
-                                                  noexcept(detail::adl_swap_impl::adl_swap(loia::declval<T &>(), loia::declval<T &>())))
+    constexpr void swap(Optional &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(loia::declval<T &>(), loia::declval<T &>())))
         requires(is_move_constructible_v<T>)
     {
         if constexpr (kEmptyOpt) {
@@ -905,8 +905,11 @@ public:
     using value_type = void;
 
     constexpr Optional() noexcept = default;
+
     constexpr Optional(NullOptT) noexcept {}
+
     constexpr explicit Optional(InPlaceT) noexcept : engaged_(true) {}
+
     constexpr Optional(Void) noexcept : engaged_(true) {}
 
     constexpr Optional(const Optional &) noexcept = default;
@@ -971,8 +974,7 @@ public:
     template <class F>
         requires(Invocable<F>)
     [[nodiscard]] constexpr Optional or_else(F &&f) const {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
-                      "Optional<void>::or_else callback must return Optional<void>");
+        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>, "Optional<void>::or_else callback must return Optional<void>");
         return engaged_ ? *this : loia::invoke(loia::forward<F>(f));
     }
 
@@ -1023,13 +1025,11 @@ template <class T>
 Optional(T) -> Optional<T>;
 
 template <class T, class U>
-    requires(!is_void_v<T> && !is_void_v<U> &&
-             requires(const Optional<T> &a, const Optional<U> &b) {
-                 { *a == *b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator==(const Optional<T> &lhs, const Optional<U> &rhs) {
+    requires(!is_void_v<T> && !is_void_v<U> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator==(const Optional<T> &lhs, const Optional<U> &rhs) noexcept {
     if (lhs.has_value() != rhs.has_value()) return false;
-    return !lhs.has_value() || static_cast<bool>(*lhs == *rhs);
+    return !lhs.has_value() ||
+           static_cast<bool>(static_cast<const remove_reference_t<T> &>(*lhs) == static_cast<const remove_reference_t<U> &>(*rhs));
 }
 
 [[nodiscard]] constexpr bool operator==(const Optional<void> &lhs, const Optional<void> &rhs) noexcept {
@@ -1041,11 +1041,8 @@ template <class T, class U>
 }
 
 template <class T, class U>
-    requires(!is_void_v<T> && !is_void_v<U> &&
-             requires(const Optional<T> &a, const Optional<U> &b) {
-                 { *a == *b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator!=(const Optional<T> &lhs, const Optional<U> &rhs) {
+    requires(!is_void_v<T> && !is_void_v<U> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator!=(const Optional<T> &lhs, const Optional<U> &rhs) noexcept {
     return !(lhs == rhs);
 }
 
@@ -1070,38 +1067,26 @@ template <class T>
 }
 
 template <class T, class U>
-    requires(!is_void_v<T> && !detail::is_optional_v<U> && !SameAs<U, NullOptT> &&
-             requires(const Optional<T> &a, const U &b) {
-                 { *a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator==(const Optional<T> &opt, const U &val) {
-    return opt.has_value() && static_cast<bool>(*opt == val);
+    requires(!is_void_v<T> && !detail::is_optional_v<U> && !SameAs<U, NullOptT> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator==(const Optional<T> &opt, const U &val) noexcept {
+    return opt.has_value() && static_cast<bool>(static_cast<const remove_reference_t<T> &>(*opt) == val);
 }
 
 template <class T, class U>
-    requires(!is_void_v<U> && !detail::is_optional_v<T> && !SameAs<T, NullOptT> &&
-             requires(const T &a, const Optional<U> &b) {
-                 { a == *b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator==(const T &val, const Optional<U> &opt) {
-    return opt.has_value() && static_cast<bool>(val == *opt);
+    requires(!is_void_v<U> && !detail::is_optional_v<T> && !SameAs<T, NullOptT> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator==(const T &val, const Optional<U> &opt) noexcept {
+    return opt.has_value() && static_cast<bool>(val == static_cast<const remove_reference_t<U> &>(*opt));
 }
 
 template <class T, class U>
-    requires(!is_void_v<T> && !detail::is_optional_v<U> && !SameAs<U, NullOptT> &&
-             requires(const Optional<T> &a, const U &b) {
-                 { *a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator!=(const Optional<T> &opt, const U &val) {
+    requires(!is_void_v<T> && !detail::is_optional_v<U> && !SameAs<U, NullOptT> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator!=(const Optional<T> &opt, const U &val) noexcept {
     return !(opt == val);
 }
 
 template <class T, class U>
-    requires(!is_void_v<U> && !detail::is_optional_v<T> && !SameAs<T, NullOptT> &&
-             requires(const T &a, const Optional<U> &b) {
-                 { a == *b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator!=(const T &val, const Optional<U> &opt) {
+    requires(!is_void_v<U> && !detail::is_optional_v<T> && !SameAs<T, NullOptT> && NothrowEqComparable<T, U>)
+[[nodiscard]] constexpr bool operator!=(const T &val, const Optional<U> &opt) noexcept {
     return !(val == opt);
 }
 

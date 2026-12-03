@@ -105,12 +105,13 @@ struct Vec {
     }
 
     constexpr ~Vec() noexcept {
+        static_assert(NothrowRelocatable<T>, "loia::Vec requires nothrow-movable, nothrow-destructible element types");
         if (data_) {
             destroy_nonempty();
         }
     }
 
-    [[nodiscard]] static Vec with_capacity(usize cap) {
+    [[nodiscard]] static Vec with_capacity(usize cap) noexcept {
         Vec v;
         if (cap > 0) v.reserve_exact(cap);
         return v;
@@ -226,28 +227,28 @@ struct Vec {
         return data_[size_ - 1];
     }
 
-    [[nodiscard]] bool try_reserve_exact(usize new_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool try_reserve_exact(usize new_cap) noexcept {
         if (new_cap <= cap_) return true;
         if (new_cap > max_size()) return false;
         return reallocate_to(new_cap);
     }
 
-    [[nodiscard]] bool try_reserve(usize min_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool try_reserve(usize min_cap) noexcept {
         if (min_cap <= cap_) return true;
         const usize new_cap = grow_capacity(min_cap);
         if (new_cap == 0) return false;
         return reallocate_to(new_cap);
     }
 
-    void reserve_exact(usize new_cap) {
+    void reserve_exact(usize new_cap) noexcept {
         if (!try_reserve_exact(new_cap)) loia::oom_abort();
     }
 
-    void reserve(usize min_cap) {
+    void reserve(usize min_cap) noexcept {
         if (!try_reserve(min_cap)) loia::oom_abort();
     }
 
-    void shrink_to_fit() noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void shrink_to_fit() noexcept {
         if (size_ == cap_) return;
         if (size_ == 0) {
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
@@ -283,26 +284,11 @@ struct Vec {
         void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
         if (!mem) return nullptr;
         T *new_data = static_cast<T *>(mem);
-        usize moved = 0;
-        bool slot_constructed = false;
-        auto guard = loia::make_defer([new_data, new_cap, &moved, &slot_constructed, old_size = size_]() noexcept {
-            loia::destroy_n(new_data, moved);
-            if (slot_constructed) loia::destroy_at(new_data + old_size);
-            loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-        });
+        auto free_guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
         T *slot = loia::construct_at(new_data + size_, loia::forward<Args>(args)...);
-        slot_constructed = true;
-        if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-            if (size_ > 0) {
-                loia::relocate_n(data_, size_, new_data);
-            }
-            guard.dismiss();
-        } else {
-            for (; moved < size_; ++moved) {
-                loia::construct_at(new_data + moved, loia::move(data_[moved]));
-            }
-            guard.dismiss();
-            loia::destroy_n(data_, size_);
+        free_guard.dismiss();
+        if (size_ > 0) {
+            loia::relocate_n(data_, size_, new_data);
         }
         if (data_) {
             loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
@@ -324,7 +310,7 @@ struct Vec {
     [[nodiscard]] T *try_push_back(const T &val)
         [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return try_emplace_back(val); }
 
-    [[nodiscard]] T *try_push_back(T &&val)
+    [[nodiscard]] T *try_push_back(T &&val) noexcept
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return try_emplace_back(loia::move(val)); }
 
     void push_back(const T &val)
@@ -333,7 +319,7 @@ struct Vec {
         if (!try_push_back(val)) loia::oom_abort();
     }
 
-    void push_back(T &&val)
+    void push_back(T &&val) noexcept
         requires(is_move_constructible_v<T>)
     {
         if (!try_push_back(loia::move(val))) loia::oom_abort();
@@ -345,7 +331,7 @@ struct Vec {
         loia::destroy_at(data_ + size_);
     }
 
-    void swap_remove(usize i) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void swap_remove(usize i) noexcept {
         detail::debug_assert(i < size_);
         const usize last = size_ - 1;
         loia::destroy_at(data_ + i);
@@ -464,7 +450,7 @@ struct Vec {
     T *insert(const T *pos, T &&val)
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return insert_impl(pos, loia::move(val)); }
 
-    T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) [[clang::lifetimebound]] {
+    T *erase(const T *pos) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(pos >= data_ && pos < data_ + size_);
         const usize idx = static_cast<usize>(pos - data_);
         loia::destroy_at(data_ + idx);
@@ -476,8 +462,7 @@ struct Vec {
         return data_ + idx;
     }
 
-    T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>)
-        [[clang::lifetimebound]] {
+    T *erase(const T *first, const T *last) noexcept [[clang::lifetimebound]] {
         detail::debug_assert(first >= data_ && first <= last && last <= data_ + size_);
         const usize idx = static_cast<usize>(first - data_);
         const usize count = static_cast<usize>(last - first);
@@ -519,31 +504,22 @@ struct Vec {
             size_ = write;
             return removed;
         } else if constexpr (is_move_assignable_v<T>) {
-            if constexpr (is_nothrow_move_assignable_v<T>) {
-                usize read = write + 1;
-                auto guard = loia::make_defer([this, n, &write, &read]() noexcept {
-                    for (; read < n; ++read) {
-                        data_[write] = loia::move(data_[read]);
-                        ++write;
-                    }
-                    loia::destroy_n(data_ + write, n - write);
-                    size_ = write;
-                });
+            usize read = write + 1;
+            auto guard = loia::make_defer([this, n, &write, &read]() noexcept {
                 for (; read < n; ++read) {
-                    if (!static_cast<bool>(pred(data_[read]))) {
-                        data_[write] = loia::move(data_[read]);
-                        ++write;
-                    }
+                    data_[write] = loia::move(data_[read]);
+                    ++write;
                 }
-                guard.dismiss();
-            } else {
-                for (usize read = write + 1; read < n; ++read) {
-                    if (!static_cast<bool>(pred(data_[read]))) {
-                        data_[write] = loia::move(data_[read]);
-                        ++write;
-                    }
+                loia::destroy_n(data_ + write, n - write);
+                size_ = write;
+            });
+            for (; read < n; ++read) {
+                if (!static_cast<bool>(pred(data_[read]))) {
+                    data_[write] = loia::move(data_[read]);
+                    ++write;
                 }
             }
+            guard.dismiss();
             const usize removed = n - write;
             loia::destroy_n(data_ + write, removed);
             size_ = write;
@@ -551,16 +527,10 @@ struct Vec {
         } else {
             usize read = write + 1;
             auto guard = loia::make_defer([this, n, &write, &read]() noexcept {
-                if constexpr (is_nothrow_move_constructible_v<T>) {
-                    for (; read < n; ++read) {
-                        loia::construct_at(data_ + write, loia::move(data_[read]));
-                        loia::destroy_at(data_ + read);
-                        ++write;
-                    }
-                } else {
-                    for (; read < n; ++read) {
-                        loia::destroy_at(data_ + read);
-                    }
+                for (; read < n; ++read) {
+                    loia::construct_at(data_ + write, loia::move(data_[read]));
+                    loia::destroy_at(data_ + read);
+                    ++write;
                 }
                 size_ = write;
             });
@@ -592,30 +562,54 @@ struct Vec {
         loia::swap(cap_, other.cap_);
     }
 
-    friend bool operator==(const Vec &lhs, const Vec &rhs) {
+    friend bool operator==(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
         if (lhs.size_ != rhs.size_) return false;
+        const T *a = lhs.data_;
+        const T *b = rhs.data_;
         for (usize i = 0; i < lhs.size_; ++i) {
-            if (!(lhs.data_[i] == rhs.data_[i])) return false;
+            if (!static_cast<bool>(a[i] == b[i])) return false;
         }
         return true;
     }
 
-    friend bool operator!=(const Vec &lhs, const Vec &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return !(lhs == rhs);
+    }
 
-    friend bool operator<(const Vec &lhs, const Vec &rhs) {
+    friend bool operator<(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        const T *a = lhs.data_;
+        const T *b = rhs.data_;
         const usize n = lhs.size_ < rhs.size_ ? lhs.size_ : rhs.size_;
         for (usize i = 0; i < n; ++i) {
-            if (lhs.data_[i] < rhs.data_[i]) return true;
-            if (rhs.data_[i] < lhs.data_[i]) return false;
+            if (static_cast<bool>(a[i] < b[i])) return true;
+            if (static_cast<bool>(b[i] < a[i])) return false;
         }
         return lhs.size_ < rhs.size_;
     }
 
-    friend bool operator<=(const Vec &lhs, const Vec &rhs) { return !(rhs < lhs); }
+    friend bool operator<=(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(rhs < lhs);
+    }
 
-    friend bool operator>(const Vec &lhs, const Vec &rhs) { return rhs < lhs; }
+    friend bool operator>(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return rhs < lhs;
+    }
 
-    friend bool operator>=(const Vec &lhs, const Vec &rhs) { return !(lhs < rhs); }
+    friend bool operator>=(const Vec &lhs, const Vec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(lhs < rhs);
+    }
 
 private:
     void destroy_nonempty() noexcept {
@@ -711,7 +705,7 @@ private:
         return grown;
     }
 
-    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept {
         if constexpr (TriviallyRelocatable<T>) {
             void *p = loia::realloc_bytes(data_, cap_ * sizeof(T), new_cap * sizeof(T), alignof(T));
             if (!p) return false;
@@ -722,21 +716,8 @@ private:
             void *p = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
             if (!p) return false;
             T *new_data = static_cast<T *>(p);
-            if constexpr (is_nothrow_move_constructible_v<T>) {
-                if (size_ > 0) {
-                    loia::relocate_n(data_, size_, new_data);
-                }
-            } else {
-                usize moved = 0;
-                auto guard = loia::make_defer([new_data, new_cap, &moved]() noexcept {
-                    loia::destroy_n(new_data, moved);
-                    loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-                });
-                for (; moved < size_; ++moved) {
-                    loia::construct_at(new_data + moved, loia::move(data_[moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(data_, size_);
+            if (size_ > 0) {
+                loia::relocate_n(data_, size_, new_data);
             }
             if (data_) {
                 loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));
@@ -758,43 +739,21 @@ private:
     T *insert_impl(const T *pos, U &&val) {
         detail::debug_assert(pos >= data_ && pos <= data_ + size_);
         const usize idx = static_cast<usize>(pos - data_);
-        constexpr bool kNothrowReloc = TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>;
-        constexpr bool kCanStageInPlace = kNothrowReloc && (is_nothrow_constructible_v<T, U &&> || is_nothrow_move_constructible_v<T>);
-        if (size_ == cap_ || (idx < size_ && !kCanStageInPlace)) {
-            const usize new_cap = (size_ == cap_) ? grow_capacity(size_ + 1) : cap_;
+        if (size_ == cap_) {
+            const usize new_cap = grow_capacity(size_ + 1);
             if (new_cap == 0) loia::oom_abort();
             void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
             if (!mem) loia::oom_abort();
             T *new_data = static_cast<T *>(mem);
-            usize prefix_moved = 0;
-            usize suffix_moved = 0;
-            bool slot_constructed = false;
-            auto guard = loia::make_defer([new_data, new_cap, idx, &prefix_moved, &suffix_moved, &slot_constructed]() noexcept {
-                loia::destroy_n(new_data, prefix_moved);
-                if (slot_constructed) loia::destroy_at(new_data + idx);
-                loia::destroy_n(new_data + idx + 1, suffix_moved);
-                loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-            });
+            auto free_guard =
+                loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
             loia::construct_at(new_data + idx, loia::forward<U>(val));
-            slot_constructed = true;
-            if constexpr (kNothrowReloc) {
-                if (idx > 0) {
-                    loia::relocate_n(data_, idx, new_data);
-                }
-                if (idx < size_) {
-                    loia::relocate_n(data_ + idx, size_ - idx, new_data + idx + 1);
-                }
-                guard.dismiss();
-            } else {
-                for (; prefix_moved < idx; ++prefix_moved) {
-                    loia::construct_at(new_data + prefix_moved, loia::move(data_[prefix_moved]));
-                }
-                const usize suffix_len = size_ - idx;
-                for (; suffix_moved < suffix_len; ++suffix_moved) {
-                    loia::construct_at(new_data + idx + 1 + suffix_moved, loia::move(data_[idx + suffix_moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(data_, size_);
+            free_guard.dismiss();
+            if (idx > 0) {
+                loia::relocate_n(data_, idx, new_data);
+            }
+            if (idx < size_) {
+                loia::relocate_n(data_ + idx, size_ - idx, new_data + idx + 1);
             }
             if (data_) {
                 loia::free_bytes(data_, cap_ * sizeof(T), alignof(T));

@@ -124,6 +124,153 @@ constexpr int zero_std_switch(int v) noexcept {
 
 static_assert(zero_std_switch(1) == 20);
 
+struct ThrowCmp {
+    int v = 0;
+
+    bool operator==(const ThrowCmp &b) const { return v == b.v; }
+
+    bool operator<(const ThrowCmp &b) const { return v < b.v; }
+};
+
+struct NoEq {
+    int v = 0;
+};
+
+struct ThrowingBoolProxy {
+    bool value = false;
+
+    operator bool() const { return value; }
+};
+
+struct ThrowingBoolCmp {
+    int v = 0;
+
+    ThrowingBoolProxy operator==(const ThrowingBoolCmp &b) const noexcept { return {v == b.v}; }
+
+    ThrowingBoolProxy operator<(const ThrowingBoolCmp &b) const noexcept { return {v < b.v}; }
+};
+
+struct ThrowHash {
+    loia::u64 operator()(int k) const { return loia::hash_u64(static_cast<loia::u64>(k)); }
+};
+
+struct ThrowingU64Proxy {
+    loia::u64 value = 0;
+
+    operator loia::u64() const { return value; }
+};
+
+struct ThrowingU64Hash {
+    ThrowingU64Proxy operator()(int k) const noexcept { return {loia::hash_u64(static_cast<loia::u64>(k))}; }
+};
+
+struct ThrowEq {
+    bool operator()(int a, int b) const { return a == b; }
+};
+
+struct ThrowLess {
+    bool operator()(int a, int b) const { return a < b; }
+};
+
+struct RecNode {
+    int value = 0;
+    loia::Vec<loia::Box<RecNode>> kids{};
+
+    bool operator==(const RecNode &) const noexcept = default;
+};
+
+struct IncompleteFwd;
+[[maybe_unused]] void takes_incomplete_containers(loia::Vec<IncompleteFwd> *, loia::Optional<IncompleteFwd> *,
+                                                  loia::BTreeMap<IncompleteFwd, IncompleteFwd> *, loia::HashMap<int, IncompleteFwd> *);
+
+template <class T>
+concept HasEq = requires(const T &a, const T &b) {
+    a == b;
+    a != b;
+};
+
+template <class T>
+concept HasLt = requires(const T &a, const T &b) {
+    a < b;
+    a <= b;
+    a > b;
+    a >= b;
+};
+
+template <class T>
+consteval bool eq_is_nothrow() {
+    return noexcept(loia::declval<const T &>() == loia::declval<const T &>()) &&
+           noexcept(loia::declval<const T &>() != loia::declval<const T &>());
+}
+
+template <class T>
+consteval bool ord_is_nothrow() {
+    return noexcept(loia::declval<const T &>() < loia::declval<const T &>()) &&
+           noexcept(loia::declval<const T &>() <= loia::declval<const T &>()) &&
+           noexcept(loia::declval<const T &>() > loia::declval<const T &>()) &&
+           noexcept(loia::declval<const T &>() >= loia::declval<const T &>());
+}
+
+template <class Comp>
+concept CanSortWith = requires(int *p, Comp c) { loia::sort(p, p, c); };
+
+template <class Comp>
+concept CanLowerBoundWith = requires(int *p, Comp c) { loia::lower_bound(p, p, 0, c); };
+
+template <class Eq>
+concept CanEqualWith = requires(int *p, Eq eq) { loia::equal(p, p, p, p, eq); };
+
+static_assert(eq_is_nothrow<loia::Pair<int, loia::String>>() && ord_is_nothrow<loia::Pair<int, loia::String>>());
+static_assert(!HasEq<loia::Pair<int, ThrowCmp>> && !HasLt<loia::Pair<int, ThrowCmp>>);
+static_assert(!HasEq<loia::Pair<int, NoEq>> && !HasLt<loia::Pair<int, NoEq>>);
+static_assert(!HasEq<loia::Pair<int, ThrowingBoolCmp>> && !HasLt<loia::Pair<int, ThrowingBoolCmp>>);
+static_assert(eq_is_nothrow<loia::Tuple<int, loia::String>>() && ord_is_nothrow<loia::Tuple<int, loia::String>>());
+static_assert(!HasEq<loia::Tuple<int, ThrowCmp>> && !HasLt<loia::Tuple<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::Optional<loia::String>>() && !HasEq<loia::Optional<ThrowCmp>> && !HasEq<loia::Optional<NoEq>>);
+static_assert(eq_is_nothrow<loia::Expected<int, loia::IoError>>() && !HasEq<loia::Expected<int, ThrowCmp>>);
+static_assert(!HasEq<loia::Expected<ThrowCmp, int>> && !HasEq<loia::Expected<NoEq, int>>);
+static_assert(eq_is_nothrow<loia::Variant<int, loia::String>>() && ord_is_nothrow<loia::Variant<int, loia::String>>());
+static_assert(!HasEq<loia::Variant<int, ThrowCmp>> && !HasLt<loia::Variant<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::ErrorSet<int, loia::IoError>>() && !HasEq<loia::ErrorSet<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::Box<int>>() && !HasEq<loia::Box<ThrowCmp>> && !HasEq<loia::Box<NoEq>>);
+static_assert(eq_is_nothrow<loia::Array<int, 4>>() && ord_is_nothrow<loia::Array<int, 4>>());
+static_assert(!HasEq<loia::Array<ThrowCmp, 4>> && !HasLt<loia::Array<ThrowCmp, 4>>);
+static_assert(!HasEq<loia::Array<NoEq, 4>> && !HasLt<loia::Array<NoEq, 4>>);
+static_assert(eq_is_nothrow<loia::Vec<loia::String>>() && ord_is_nothrow<loia::Vec<loia::String>>());
+static_assert(!HasEq<loia::Vec<ThrowCmp>> && !HasLt<loia::Vec<ThrowCmp>>);
+static_assert(!HasEq<loia::Vec<NoEq>> && !HasLt<loia::Vec<NoEq>>);
+static_assert(eq_is_nothrow<loia::SmallVec<loia::String, 4>>() && ord_is_nothrow<loia::SmallVec<loia::String, 4>>());
+static_assert(!HasEq<loia::SmallVec<ThrowCmp, 4>> && !HasLt<loia::SmallVec<ThrowCmp, 4>>);
+static_assert(eq_is_nothrow<loia::Ring<int>>() && !HasEq<loia::Ring<ThrowCmp>> && !HasEq<loia::Ring<NoEq>>);
+static_assert(eq_is_nothrow<loia::FlatSet<int>>() && ord_is_nothrow<loia::FlatSet<int>>());
+static_assert(eq_is_nothrow<loia::FlatMap<int, loia::String>>() && ord_is_nothrow<loia::FlatMap<int, loia::String>>());
+static_assert(!HasEq<loia::FlatMap<int, ThrowCmp>> && !HasLt<loia::FlatMap<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::BTreeMap<int, loia::String>>() && ord_is_nothrow<loia::BTreeMap<int, loia::String>>());
+static_assert(!HasEq<loia::BTreeMap<int, ThrowCmp>> && !HasLt<loia::BTreeMap<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::BTreeSet<loia::String>>() && ord_is_nothrow<loia::BTreeSet<loia::String>>());
+static_assert(eq_is_nothrow<loia::HashMap<loia::String, int>>() && !HasEq<loia::HashMap<int, ThrowCmp>>);
+static_assert(!HasEq<loia::HashMap<int, NoEq>>);
+static_assert(eq_is_nothrow<loia::HashSet<loia::String>>());
+static_assert(eq_is_nothrow<loia::SegmentedHashMap<loia::String, int>>() && !HasEq<loia::SegmentedHashMap<int, ThrowCmp>>);
+static_assert(eq_is_nothrow<loia::SegmentedHashSet<loia::String>>());
+static_assert(loia::NothrowEqComparable<RecNode> && eq_is_nothrow<RecNode>());
+
+static_assert(noexcept(loia::Less{}(1, 2)));
+static_assert(!loia::NothrowBinaryPredicate<const loia::Less, const ThrowCmp &>);
+static_assert(!loia::NothrowBinaryPredicate<const loia::EqualTo<ThrowCmp>, const ThrowCmp &>);
+static_assert(!loia::NothrowBinaryPredicate<const ThrowLess, const int &>);
+static_assert(!loia::NothrowBinaryPredicate<const ThrowEq, const int &>);
+static_assert(!loia::NothrowHasher<const ThrowHash, const int &>);
+static_assert(!loia::NothrowHasher<const ThrowingU64Hash, const int &>);
+static_assert(loia::NothrowHasher<const loia::Hash<int>, const int &>);
+
+static_assert(!CanSortWith<decltype([](int a, int b) { return a < b; })>);
+static_assert(CanSortWith<decltype([](int a, int b) noexcept { return a < b; })>);
+static_assert(!CanLowerBoundWith<decltype([](int a, int b) { return a < b; })>);
+static_assert(CanLowerBoundWith<decltype([](int a, int b) noexcept { return a < b; })>);
+static_assert(!CanEqualWith<decltype([](int a, int b) { return a == b; })>);
+static_assert(CanEqualWith<decltype([](int a, int b) noexcept { return a == b; })>);
+
 } // namespace
 
 int main() {
@@ -489,10 +636,9 @@ int main() {
 
         loia::Variant<loia::Monostate, int, loia::String> var(loia::String("hi"));
         if (!loia::holds_alternative<loia::String>(var)) return 104;
-        const int vres = loia::visit(
-            loia::Overloaded{[](loia::Monostate) noexcept { return 0; }, [](int v) noexcept { return v; },
-                             [](const loia::String &s) noexcept { return static_cast<int>(s.size()); }},
-            var);
+        const int vres = loia::visit(loia::Overloaded{[](loia::Monostate) noexcept { return 0; }, [](int v) noexcept { return v; },
+                                                      [](const loia::String &s) noexcept { return static_cast<int>(s.size()); }},
+                                     var);
         if (vres != 2) return 105;
 
         auto tup = loia::make_tuple(3, loia::String("ab"));
@@ -515,8 +661,7 @@ int main() {
         if (loia::Limits<loia::i32>::max() != 2147483647 || !loia::is_inf(loia::infinity<loia::f64>()) ||
             !loia::is_nan(loia::quiet_nan<loia::f64>()))
             return 112;
-        if (loia::abs(-7) != 7 || !loia::approx_eq(loia::sqrt(9.0), 3.0, 1e-12) ||
-            !loia::approx_eq(loia::floor(2.9), 2.0, 1e-12))
+        if (loia::abs(-7) != 7 || !loia::approx_eq(loia::sqrt(9.0), 3.0, 1e-12) || !loia::approx_eq(loia::floor(2.9), 2.0, 1e-12))
             return 113;
     }
 
@@ -575,17 +720,11 @@ int main() {
         struct E1 {
             constexpr bool operator==(E1) const noexcept { return true; }
         };
+
         struct E2 {
             constexpr bool operator==(E2) const noexcept { return true; }
         };
-        struct ThrowingMoveStub {
-            int v = 0;
-            ThrowingMoveStub() noexcept = default;
-            ThrowingMoveStub(const ThrowingMoveStub &) noexcept = default;
-            ThrowingMoveStub(ThrowingMoveStub &&o) noexcept(false) : v(o.v) {}
-        };
-        static_assert(!loia::Variant<ThrowingMoveStub>::kNeverValueless);
-        static_assert(sizeof(loia::Variant<ThrowingMoveStub>) == 8);
+
         static_assert(sizeof(loia::Variant<loia::Monostate, E1, E2>) == 1);
         static_assert(sizeof(loia::Variant<int &, loia::Monostate>) == sizeof(void *));
         static_assert(sizeof(loia::Variant<int, loia::Never>) == sizeof(int));

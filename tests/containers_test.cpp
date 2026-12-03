@@ -1365,68 +1365,14 @@ struct ThrowCopyNothrowMove {
     ~ThrowCopyNothrowMove() noexcept { --live; }
 };
 
-struct ThrowMove {
-    static inline int live = 0;
-    static inline int move_countdown = -1;
-    static inline int copy_countdown = -1;
-
-    static void reset(int move_cd = -1, int copy_cd = -1) {
-        live = 0;
-        move_countdown = move_cd;
-        copy_countdown = copy_cd;
-    }
-
-    int value = 0;
-    int *self = nullptr;
-
-    explicit ThrowMove(int v = 0) noexcept : value(v), self(&value) { ++live; }
-
-    ThrowMove(const ThrowMove &o) : value(o.value), self(&value) {
-        if (copy_countdown == 0) throw ThrowErr{};
-        if (copy_countdown > 0) --copy_countdown;
-        ++live;
-    }
-
-    ThrowMove &operator=(const ThrowMove &o) {
-        if (copy_countdown == 0) throw ThrowErr{};
-        if (copy_countdown > 0) --copy_countdown;
-        value = o.value;
-        self = &value;
-        return *this;
-    }
-
-    ThrowMove(ThrowMove &&o) : value(o.value), self(&value) {
-        if (move_countdown == 0) throw ThrowErr{};
-        if (move_countdown > 0) --move_countdown;
-        o.value = -1;
-        ++live;
-    }
-
-    ThrowMove &operator=(ThrowMove &&o) {
-        if (move_countdown == 0) throw ThrowErr{};
-        if (move_countdown > 0) --move_countdown;
-        value = o.value;
-        self = &value;
-        o.value = -1;
-        return *this;
-    }
-
-    ~ThrowMove() noexcept {
-        EXPECT_EQ(self, &value);
-        --live;
-    }
-
-    [[nodiscard]] bool valid() const noexcept { return self == &value; }
-};
-
 static_assert(noexcept(loia::declval<loia::Vec<int> &>().try_reserve(10)));
 static_assert(noexcept(loia::declval<loia::Vec<SelfRef> &>().try_reserve(10)));
-static_assert(!noexcept(loia::declval<loia::Vec<ThrowMove> &>().try_reserve(10)));
-static_assert(!noexcept(loia::declval<loia::Vec<ThrowMove> &>().try_reserve_exact(10)));
+static_assert(noexcept(loia::declval<loia::Vec<ThrowCopyNothrowMove> &>().try_reserve(10)));
+static_assert(noexcept(loia::declval<loia::Vec<ThrowCopyNothrowMove> &>().try_reserve_exact(10)));
 static_assert(noexcept(loia::declval<loia::SmallVec<int, 4> &>().try_reserve(10)));
 static_assert(noexcept(loia::declval<loia::SmallVec<SelfRef, 4> &>().try_reserve(10)));
-static_assert(!noexcept(loia::declval<loia::SmallVec<ThrowMove, 4> &>().try_reserve(10)));
-static_assert(!noexcept(loia::declval<loia::SmallVec<ThrowMove, 4> &>().try_reserve_exact(10)));
+static_assert(noexcept(loia::declval<loia::SmallVec<ThrowCopyNothrowMove, 4> &>().try_reserve(10)));
+static_assert(noexcept(loia::declval<loia::SmallVec<ThrowCopyNothrowMove, 4> &>().try_reserve_exact(10)));
 
 TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
     // 1. Default ctor (usize) throwing mid-way.
@@ -1473,35 +1419,6 @@ TEST(VecExceptionSafetyTest, ConstructorsGrowthAndMiddleInsert) {
         for (int i = 0; i < 4; ++i) EXPECT_EQ(v[static_cast<loia::usize>(i)].value, i * 10);
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
-
-    // 5. Throwing move ctor during growth & middle insert (both in-place and realloc).
-    ThrowMove::reset();
-    {
-        loia::Vec<ThrowMove> v;
-        v.reserve_exact(4);
-        for (int i = 0; i < 4; ++i) v.emplace_back(i + 1);
-        ThrowMove::move_countdown = 2;
-        EXPECT_THROW(loia::ignore = v.try_reserve(16), ThrowErr);
-        EXPECT_EQ(v.size(), 4u);
-        for (const auto &item : v) EXPECT_TRUE(item.valid());
-        EXPECT_EQ(ThrowMove::live, 4);
-
-        // Throwing move during middle insert (realloc).
-        ThrowMove extra(99);
-        ThrowMove::move_countdown = 1;
-        EXPECT_THROW(v.insert(v.begin() + 2, extra), ThrowErr);
-        EXPECT_EQ(v.size(), 4u);
-        for (const auto &item : v) EXPECT_TRUE(item.valid());
-
-        // Throwing move during middle insert (with spare capacity).
-        ThrowMove::move_countdown = -1;
-        v.reserve_exact(8);
-        ThrowMove::move_countdown = 2;
-        EXPECT_THROW(v.insert(v.begin() + 1, extra), ThrowErr);
-        EXPECT_EQ(v.size(), 4u);
-        for (const auto &item : v) EXPECT_TRUE(item.valid());
-    }
-    EXPECT_EQ(ThrowMove::live, 0);
 }
 
 TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
@@ -1556,81 +1473,7 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
     }
     EXPECT_EQ(ThrowCopyNothrowMove::live, 0);
 
-    // 5. Throwing move ctor during inline->heap growth, heap->heap growth, middle insert, and shrink_to_fit.
-    ThrowMove::reset();
-    {
-        loia::SmallVec<ThrowMove, 3> sv;
-        sv.emplace_back(10);
-        sv.emplace_back(20);
-        sv.emplace_back(30);
-        ASSERT_FALSE(sv.is_heap());
-
-        // Inline -> heap throw.
-        ThrowMove::move_countdown = 1;
-        EXPECT_THROW(loia::ignore = sv.try_reserve(10), ThrowErr);
-        EXPECT_FALSE(sv.is_heap());
-        EXPECT_EQ(sv.size(), 3u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-        EXPECT_EQ(ThrowMove::live, 3);
-
-        // Succeed inline -> heap, then throw on heap -> heap grow.
-        ThrowMove::move_countdown = -1;
-        ASSERT_TRUE(sv.try_reserve_exact(4));
-        ASSERT_TRUE(sv.is_heap());
-        sv.emplace_back(40);
-        ThrowMove::move_countdown = 2;
-        EXPECT_THROW(sv.push_back(ThrowMove(50)), ThrowErr);
-        EXPECT_EQ(sv.size(), 4u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-
-        // Throw on middle insert.
-        ThrowMove extra(99);
-        ThrowMove::move_countdown = 2;
-        EXPECT_THROW(sv.insert(sv.begin() + 1, extra), ThrowErr);
-        EXPECT_EQ(sv.size(), 4u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-
-        // Throw on heap -> inline shrink_to_fit.
-        ThrowMove::move_countdown = -1;
-        sv.pop_back();
-        ASSERT_EQ(sv.size(), 3u);
-        ThrowMove::move_countdown = 1;
-        EXPECT_THROW(sv.shrink_to_fit(), ThrowErr);
-        EXPECT_TRUE(sv.is_heap());
-        EXPECT_EQ(sv.size(), 3u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-
-        // Throw on heap <- inline move-assign restores heap storage without leak or UAF.
-        ThrowMove::move_countdown = -1;
-        loia::SmallVec<ThrowMove, 3> inline_src;
-        inline_src.emplace_back(100);
-        inline_src.emplace_back(200);
-        ASSERT_FALSE(inline_src.is_heap());
-        ThrowMove::move_countdown = 1;
-        EXPECT_THROW(sv = loia::move(inline_src), ThrowErr);
-        EXPECT_TRUE(sv.is_heap());
-        EXPECT_EQ(sv.size(), 3u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-
-        // Throw on heap <-> inline swap restores heap pointer and leaves both vectors valid.
-        ThrowMove::move_countdown = -1;
-        loia::SmallVec<ThrowMove, 3> inline_b;
-        inline_b.emplace_back(300);
-        inline_b.emplace_back(400);
-        ASSERT_TRUE(sv.is_heap());
-        ASSERT_FALSE(inline_b.is_heap());
-        ThrowMove::move_countdown = 1;
-        EXPECT_THROW(loia::swap(sv, inline_b), ThrowErr);
-        EXPECT_TRUE(sv.is_heap());
-        EXPECT_EQ(sv.size(), 3u);
-        for (const auto &item : sv) EXPECT_TRUE(item.valid());
-        EXPECT_FALSE(inline_b.is_heap());
-        EXPECT_EQ(inline_b.size(), 2u);
-        for (const auto &item : inline_b) EXPECT_TRUE(item.valid());
-    }
-    EXPECT_EQ(ThrowMove::live, 0);
-
-    // 6. Throwing predicate mid-erase_if on Vec & SmallVec (trivially copyable, Box<int>, move-assignable, placement-move).
+    // 5. Throwing predicate mid-erase_if on Vec & SmallVec (trivially copyable, Box<int>, move-assignable, placement-move).
     {
         loia::Vec<int> iv = loia::Vec<int>::of(0, 1, 2, 3, 4, 5);
         EXPECT_THROW(loia::ignore = iv.erase_if([](int x) {
@@ -1718,6 +1561,37 @@ TEST(SmallVecExceptionSafetyTest, ConstructorsGrowthShrinkAndMiddleInsert) {
         EXPECT_EQ(sv[3].value, 5);
     }
     EXPECT_EQ(RelocSentinel::dtors, 6);
+}
+
+TEST(VecTest, ComparisonsInvokeConstElementOperators) {
+    struct MutableThrowConstNothrowElem {
+        int v = 0;
+
+        bool operator==(MutableThrowConstNothrowElem &o) {
+            throw ThrowErr{};
+            return v == o.v;
+        }
+
+        bool operator==(const MutableThrowConstNothrowElem &o) const noexcept { return v == o.v; }
+
+        bool operator<(MutableThrowConstNothrowElem &o) {
+            throw ThrowErr{};
+            return v < o.v;
+        }
+
+        bool operator<(const MutableThrowConstNothrowElem &o) const noexcept { return v < o.v; }
+    };
+
+    loia::Vec<MutableThrowConstNothrowElem> a;
+    a.push_back(MutableThrowConstNothrowElem{1});
+    a.push_back(MutableThrowConstNothrowElem{2});
+    loia::Vec<MutableThrowConstNothrowElem> b;
+    b.push_back(MutableThrowConstNothrowElem{1});
+    b.push_back(MutableThrowConstNothrowElem{3});
+    EXPECT_TRUE(a == a);
+    EXPECT_FALSE(a == b);
+    EXPECT_TRUE(a < b);
+    EXPECT_FALSE(b < a);
 }
 
 #endif // defined(__cpp_exceptions)

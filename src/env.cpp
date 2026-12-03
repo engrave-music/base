@@ -112,7 +112,7 @@ bool to_cstr(StrView sv, SmallVec<char, 256> &out) noexcept {
 
 #if defined(_WIN32)
 
-Optional<String> get(StrView name) {
+Optional<String> get(StrView name) noexcept {
     if (!is_valid_env_name(name)) return nullopt;
 
     SmallVec<wchar_t, 128> wname;
@@ -163,7 +163,7 @@ bool has(StrView name) noexcept {
     return true;
 }
 
-IoResult<void> set(StrView name, StrView value) {
+IoResult<void> set(StrView name, StrView value) noexcept {
     if (!is_valid_env_name(name) || value.contains('\0')) {
         return detail::make_io_error(IoErrorCode::InvalidInput, "invalid environment variable name or value");
     }
@@ -209,7 +209,7 @@ IoResult<void> set(StrView name, StrView value) {
     return {};
 }
 
-IoResult<void> unset(StrView name) {
+IoResult<void> unset(StrView name) noexcept {
     if (!is_valid_env_name(name)) {
         return detail::make_io_error(IoErrorCode::InvalidInput, "invalid environment variable name");
     }
@@ -237,7 +237,7 @@ IoResult<void> unset(StrView name) {
     return {};
 }
 
-IoResult<String> exe_path() {
+IoResult<String> exe_path() noexcept {
     SmallVec<wchar_t, 512> buf;
     buf.resize_for_overwrite(512);
 
@@ -270,7 +270,7 @@ u64 current_pid() noexcept { return static_cast<u64>(GetCurrentProcessId()); }
 
 #else
 
-Optional<String> get(StrView name) {
+Optional<String> get(StrView name) noexcept {
     if (!is_valid_env_name(name)) return nullopt;
 
     SmallVec<char, 256> cname;
@@ -292,7 +292,7 @@ bool has(StrView name) noexcept {
     return ::getenv(cname.data()) != nullptr;
 }
 
-IoResult<void> set(StrView name, StrView value) {
+IoResult<void> set(StrView name, StrView value) noexcept {
     if (!is_valid_env_name(name) || value.contains('\0')) {
         return detail::make_io_error(IoErrorCode::InvalidInput, "invalid environment variable name or value");
     }
@@ -310,7 +310,7 @@ IoResult<void> set(StrView name, StrView value) {
     return {};
 }
 
-IoResult<void> unset(StrView name) {
+IoResult<void> unset(StrView name) noexcept {
     if (!is_valid_env_name(name)) {
         return detail::make_io_error(IoErrorCode::InvalidInput, "invalid environment variable name");
     }
@@ -327,7 +327,7 @@ IoResult<void> unset(StrView name) {
     return {};
 }
 
-IoResult<String> exe_path() {
+IoResult<String> exe_path() noexcept {
 #if defined(__linux__)
     SmallVec<char, 512> buf;
     buf.resize_for_overwrite(512);

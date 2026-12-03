@@ -17,7 +17,7 @@ namespace loia {
 [[nodiscard]] bool is_valid_utf8(StrView text) noexcept;
 
 // Replaces each maximal ill-formed UTF-8 subpart with a single U+FFFD ("\xEF\xBF\xBD").
-[[nodiscard]] String repair_utf8(StrView text);
+[[nodiscard]] String repair_utf8(StrView text) noexcept;
 
 enum class JsonErrorCode : u8 {
     None = 0,
@@ -58,9 +58,11 @@ struct JsonError {
     friend constexpr bool operator==(const JsonError &, const JsonError &) noexcept = default;
 };
 
-[[nodiscard]] String format_json_error(const JsonError &err, StrView input);
+[[nodiscard]] String format_json_error(const JsonError &err, StrView input) noexcept;
 
 struct JsonDecodeError {
+    using trivially_relocatable_self = JsonDecodeError;
+
     JsonErrorCode code = JsonErrorCode::None;
     usize offset = 0;
     String detail{};
@@ -68,13 +70,13 @@ struct JsonDecodeError {
 
     [[nodiscard]] explicit operator bool() const noexcept { return code != JsonErrorCode::None; }
 
-    void prepend_field(StrView name);
-    void prepend_index(usize index);
+    void prepend_field(StrView name) noexcept;
+    void prepend_index(usize index) noexcept;
 
     friend bool operator==(const JsonDecodeError &, const JsonDecodeError &) noexcept = default;
 };
 
-[[nodiscard]] String format_json_error(const JsonDecodeError &err, StrView input = {});
+[[nodiscard]] String format_json_error(const JsonDecodeError &err, StrView input = {}) noexcept;
 
 enum class JsonKind : u8 {
     Null = 0,
@@ -114,7 +116,7 @@ struct JsonArray {
     using const_iterator = const Json *;
 
     constexpr JsonArray() noexcept = default;
-    JsonArray(const JsonArray &other);
+    JsonArray(const JsonArray &other) noexcept;
 
     constexpr JsonArray(JsonArray &&other) noexcept
         : data_(loia::exchange(other.data_, nullptr)), size_(loia::exchange(other.size_, 0)), cap_(loia::exchange(other.cap_, 0)) {}
@@ -132,7 +134,7 @@ struct JsonArray {
     [[nodiscard]] constexpr usize capacity() const noexcept { return cap_; }
 
     void clear() noexcept;
-    void reserve(usize n);
+    void reserve(usize n) noexcept;
 
     [[nodiscard]] pointer data() noexcept { return data_; }
 
@@ -162,12 +164,12 @@ struct JsonArray {
     [[nodiscard]] pointer get(usize index) noexcept;
     [[nodiscard]] const_pointer get(usize index) const noexcept;
 
-    void push_back(const Json &value);
-    void push_back(Json &&value);
+    void push_back(const Json &value) noexcept;
+    void push_back(Json &&value) noexcept;
 
     template <class... Args>
         requires(is_constructible_v<Json, Args &&...>)
-    reference emplace_back(Args &&...args);
+    reference emplace_back(Args &&...args) noexcept(is_nothrow_constructible_v<Json, Args &&...>);
 
     void pop_back() noexcept;
 
@@ -184,11 +186,11 @@ struct JsonArray {
 private:
     template <class... Args>
         requires(is_constructible_v<Json, Args &&...>)
-    [[gnu::noinline]] reference emplace_back_slow(Args &&...args);
+    [[gnu::noinline]] reference emplace_back_slow(Args &&...args) noexcept(is_nothrow_constructible_v<Json, Args &&...>);
 
     [[nodiscard]] static constexpr usize max_size() noexcept;
     [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
-    void reallocate_to(usize new_cap);
+    void reallocate_to(usize new_cap) noexcept;
     void destroy_nonempty() noexcept;
 
     Json *data_ = nullptr;
@@ -225,7 +227,7 @@ struct JsonObject {
         return obj;
     }
 
-    JsonObject(const JsonObject &other);
+    JsonObject(const JsonObject &other) noexcept;
 
     constexpr JsonObject(JsonObject &&other) noexcept
         : data_(loia::exchange(other.data_, nullptr)), size_(loia::exchange(other.size_, 0)), cap_and_flags_(other.cap_and_flags_) {
@@ -247,7 +249,7 @@ struct JsonObject {
     [[nodiscard]] constexpr bool is_sorted() const noexcept { return (cap_and_flags_ & kSortedFlag) != 0; }
 
     void clear() noexcept;
-    void reserve(usize n);
+    void reserve(usize n) noexcept;
 
     [[nodiscard]] pointer data() noexcept { return data_; }
 
@@ -273,18 +275,18 @@ struct JsonObject {
 
     [[nodiscard]] bool contains(StrView key) const noexcept;
 
-    Json &operator[](StrView key);
-    Json &insert_or_assign(StrView key, Json value);
-    Json &set(StrView key, Json value);
+    Json &operator[](StrView key) noexcept;
+    Json &insert_or_assign(StrView key, Json value) noexcept;
+    Json &set(StrView key, Json value) noexcept;
 
     bool erase(StrView key) noexcept;
 
     // Appends without checking for duplicates and clears sorted state; call deduplicate() or sort_keys() to restore uniqueness.
-    void push_back(String key, Json value);
+    void push_back(String key, Json value) noexcept;
     // Sorts keys in ascending order, resolving duplicates last-wins, and marks the object sorted (unique keys).
-    void sort_keys();
+    void sort_keys() noexcept;
     // Collapses duplicate keys in place (last value kept at the key's first-seen position).
-    void deduplicate();
+    void deduplicate() noexcept;
 
     void swap(JsonObject &other) noexcept {
         loia::swap(data_, other.data_);
@@ -302,9 +304,9 @@ private:
 
     [[nodiscard]] static constexpr usize max_size() noexcept;
     [[nodiscard]] usize grow_capacity(usize min_cap) const noexcept;
-    void reallocate_to(usize new_cap);
+    void reallocate_to(usize new_cap) noexcept;
     void destroy_nonempty() noexcept;
-    value_type *insert_at(usize idx, String key, Json value);
+    value_type *insert_at(usize idx, String key, Json value) noexcept;
 
     value_type *data_ = nullptr;
     usize size_ = 0;
@@ -353,9 +355,9 @@ struct Json {
 
     Json(String s) noexcept : kind_(JsonKind::String) { loia::construct_at(&storage_.s, loia::move(s)); }
 
-    Json(StrView sv) : kind_(JsonKind::String) { loia::construct_at(&storage_.s, sv); }
+    Json(StrView sv) noexcept : kind_(JsonKind::String) { loia::construct_at(&storage_.s, sv); }
 
-    Json(const char *s) {
+    Json(const char *s) noexcept {
         if (!s) {
             kind_ = JsonKind::Null;
         } else {
@@ -367,7 +369,7 @@ struct Json {
     template <class S>
         requires(!SameAs<remove_cvref_t<S>, Json> && !SameAs<remove_cvref_t<S>, String> && !SameAs<remove_cvref_t<S>, StrView> &&
                  !is_pointer_v<remove_cvref_t<S>> && !is_array_v<remove_cvref_t<S>> && ConvertibleTo<const S &, StrView>)
-    Json(const S &s) : kind_(JsonKind::String) {
+    Json(const S &s) noexcept(noexcept(StrView(s))) : kind_(JsonKind::String) {
         loia::construct_at(&storage_.s, StrView(s));
     }
 
@@ -375,7 +377,7 @@ struct Json {
 
     Json(JsonObject obj) noexcept : kind_(JsonKind::Object) { loia::construct_at(&storage_.obj, loia::move(obj)); }
 
-    Json(const Json &other);
+    Json(const Json &other) noexcept;
     Json(Json &&other) noexcept;
 
     Json &operator=(Json other) noexcept {
@@ -790,7 +792,7 @@ inline JsonArray::const_pointer JsonArray::get(usize index) const noexcept { ret
 
 template <class... Args>
     requires(is_constructible_v<Json, Args &&...>)
-inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
+inline JsonArray::reference JsonArray::emplace_back(Args &&...args) noexcept(is_nothrow_constructible_v<Json, Args &&...>) {
     if (size_ < cap_) [[likely]] {
         Json *slot = loia::construct_at(data_ + size_, loia::forward<Args>(args)...);
         ++size_;
@@ -801,7 +803,7 @@ inline JsonArray::reference JsonArray::emplace_back(Args &&...args) {
 
 template <class... Args>
     requires(is_constructible_v<Json, Args &&...>)
-[[gnu::noinline]] JsonArray::reference JsonArray::emplace_back_slow(Args &&...args) {
+[[gnu::noinline]] JsonArray::reference JsonArray::emplace_back_slow(Args &&...args) noexcept(is_nothrow_constructible_v<Json, Args &&...>) {
     const usize new_cap = grow_capacity(size_ + 1);
     if (new_cap == 0) loia::oom_abort();
     void *mem = loia::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
@@ -848,7 +850,7 @@ inline const Json *JsonObject::find_value(StrView key) const noexcept {
 
 inline bool JsonObject::contains(StrView key) const noexcept { return find(key) != end(); }
 
-inline Json &JsonObject::set(StrView key, Json value) { return insert_or_assign(key, loia::move(value)); }
+inline Json &JsonObject::set(StrView key, Json value) noexcept { return insert_or_assign(key, loia::move(value)); }
 
 constexpr usize JsonObject::max_size() noexcept {
     constexpr usize by_bytes = static_cast<usize>(-1) / sizeof(value_type);
@@ -911,28 +913,28 @@ struct JsonReader {
     [[nodiscard]] bool read_u64(u64 &out) noexcept;
     [[nodiscard]] bool read_int(int &out) noexcept;
     [[nodiscard]] bool read_f64(f64 &out) noexcept;
-    [[nodiscard]] bool read_string(String &out);
+    [[nodiscard]] bool read_string(String &out) noexcept;
     // Zero-copy StrView into the input buffer when unescaped (leaving scratch untouched); unescapes into scratch when
     // escapes are present. Returned view is invalidated if either the input buffer or scratch is mutated or destroyed.
-    [[nodiscard]] bool read_string_view(StrView &out, String &scratch);
+    [[nodiscard]] bool read_string_view(StrView &out, String &scratch) noexcept;
 
     // Pass first = true on entry. next_* returns false on closing ']'/'}' OR parse error; check has_error() after the loop.
     [[nodiscard]] bool begin_array() noexcept;
     [[nodiscard]] bool next_array_elem(bool &first) noexcept;
 
     [[nodiscard]] bool begin_object() noexcept;
-    [[nodiscard]] bool next_object_key(bool &first, String &key);
+    [[nodiscard]] bool next_object_key(bool &first, String &key) noexcept;
     // Zero-copy StrView into the input buffer when unescaped (leaving scratch untouched); unescapes into scratch when
     // escapes are present. Returned view is invalidated if either the input buffer or scratch is mutated or destroyed.
-    [[nodiscard]] bool next_object_key_view(bool &first, StrView &key, String &scratch);
+    [[nodiscard]] bool next_object_key_view(bool &first, StrView &key, String &scratch) noexcept;
     // Sets key_start to the byte offset of the first character inside the key's opening quote.
-    [[nodiscard]] bool next_object_key_with_offset(bool &first, String &key, usize &key_start);
+    [[nodiscard]] bool next_object_key_with_offset(bool &first, String &key, usize &key_start) noexcept;
     // Zero-copy view variant of next_object_key_with_offset (same borrowing contract as next_object_key_view).
-    [[nodiscard]] bool next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch);
+    [[nodiscard]] bool next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch) noexcept;
 
     [[nodiscard]] bool skip_value() noexcept;
     [[nodiscard]] bool read_raw_value(StrView &out) noexcept;
-    [[nodiscard]] bool read_dom(Json &out);
+    [[nodiscard]] bool read_dom(Json &out) noexcept;
 
 private:
     friend struct detail::JsonFastAccess;
@@ -959,8 +961,8 @@ private:
     bool parse_f64_span(const NumberSpan &span, f64 &out) noexcept;
     bool parse_hex4(usize esc_pos, u32 &out) noexcept;
     bool scan_string_chunk(usize quote_pos) noexcept;
-    bool unescape_string_tail(usize quote_pos, usize content_start, String &out);
-    bool next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch);
+    bool unescape_string_tail(usize quote_pos, usize content_start, String &out) noexcept;
+    bool next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch) noexcept;
     bool skip_string() noexcept;
 
     StrView input_{};
@@ -980,7 +982,7 @@ struct JsonWriteOptions {
 
 struct JsonWriter {
     struct [[nodiscard]] ArrayScope {
-        explicit ArrayScope(JsonWriter &w) : w_(&w) { w_->begin_array(); }
+        explicit ArrayScope(JsonWriter &w) noexcept : w_(&w) { w_->begin_array(); }
 
         ArrayScope(const ArrayScope &) = delete;
         ArrayScope &operator=(const ArrayScope &) = delete;
@@ -989,7 +991,7 @@ struct JsonWriter {
 
         ArrayScope &operator=(ArrayScope &&) = delete;
 
-        ~ArrayScope() {
+        ~ArrayScope() noexcept {
             if (w_) w_->end_array();
         }
 
@@ -998,7 +1000,7 @@ struct JsonWriter {
     };
 
     struct [[nodiscard]] ObjectScope {
-        explicit ObjectScope(JsonWriter &w) : w_(&w) { w_->begin_object(); }
+        explicit ObjectScope(JsonWriter &w) noexcept : w_(&w) { w_->begin_object(); }
 
         ObjectScope(const ObjectScope &) = delete;
         ObjectScope &operator=(const ObjectScope &) = delete;
@@ -1007,7 +1009,7 @@ struct JsonWriter {
 
         ObjectScope &operator=(ObjectScope &&) = delete;
 
-        ~ObjectScope() {
+        ~ObjectScope() noexcept {
             if (w_) w_->end_object();
         }
 
@@ -1045,27 +1047,27 @@ struct JsonWriter {
 
     ~JsonWriter() noexcept = default;
 
-    void write_null();
-    void write_bool(bool v);
-    void write_i64(i64 v);
-    void write_u64(u64 v);
-    void write_int(int v);
-    void write_f64(f64 v);
-    void write_string(StrView s);
-    void write_raw(StrView raw_json);
+    void write_null() noexcept;
+    void write_bool(bool v) noexcept;
+    void write_i64(i64 v) noexcept;
+    void write_u64(u64 v) noexcept;
+    void write_int(int v) noexcept;
+    void write_f64(f64 v) noexcept;
+    void write_string(StrView s) noexcept;
+    void write_raw(StrView raw_json) noexcept;
 
-    void begin_array();
-    void end_array();
+    void begin_array() noexcept;
+    void end_array() noexcept;
 
-    void begin_object();
-    void key(StrView k);
-    void end_object();
+    void begin_object() noexcept;
+    void key(StrView k) noexcept;
+    void end_object() noexcept;
 
-    [[nodiscard]] ArrayScope array_scope() { return ArrayScope(*this); }
+    [[nodiscard]] ArrayScope array_scope() noexcept { return ArrayScope(*this); }
 
-    [[nodiscard]] ObjectScope object_scope() { return ObjectScope(*this); }
+    [[nodiscard]] ObjectScope object_scope() noexcept { return ObjectScope(*this); }
 
-    void write_dom(const Json &value);
+    void write_dom(const Json &value) noexcept;
 
     [[nodiscard]] JsonWriteOptions options() const noexcept { return opts_; }
 
@@ -1098,7 +1100,7 @@ private:
     }
 
     void attach_cursor() noexcept;
-    void grow_cursor(usize need);
+    void grow_cursor(usize need) noexcept;
 
     JsonWriteOptions opts_{};
     StrBuf owned_{};
@@ -1112,8 +1114,8 @@ private:
 template <>
 struct IsTriviallyRelocatable<JsonWriter> : false_type {};
 
-[[nodiscard]] Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts = {});
-[[nodiscard]] String dump_json(const Json &value, JsonWriteOptions opts = {});
+[[nodiscard]] Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts = {}) noexcept;
+[[nodiscard]] String dump_json(const Json &value, JsonWriteOptions opts = {}) noexcept;
 
 namespace detail {
 

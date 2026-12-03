@@ -34,6 +34,7 @@ struct Box {
     constexpr Box(Box &&other) noexcept : ptr_(loia::exchange(other.ptr_, nullptr)) {}
 
     Box &operator=(Box &&other) noexcept {
+        static_assert(is_nothrow_destructible_v<T>, "loia::Box forbids throwing destructors");
         if (this != loia::addressof(other)) {
             T *old = loia::exchange(ptr_, loia::exchange(other.ptr_, nullptr));
             if (old != nullptr) {
@@ -91,6 +92,7 @@ private:
     constexpr explicit Box(T *ptr) noexcept : ptr_(ptr) {}
 
     void destroy_owned() noexcept {
+        static_assert(is_nothrow_destructible_v<T>, "loia::Box forbids throwing destructors");
         T *old = loia::exchange(ptr_, nullptr);
         if (old != nullptr) {
             loia::destroy_at(old);
@@ -107,18 +109,14 @@ constexpr void swap(Box<T> &lhs, Box<T> &rhs) noexcept {
 }
 
 template <class T, class U>
-    requires requires(const T &a, const U &b) {
-        { a == b } -> ConvertibleTo<bool>;
-    }
-[[nodiscard]] constexpr bool operator==(const Box<T> &lhs, const Box<U> &rhs) noexcept(noexcept(static_cast<bool>(*lhs == *rhs))) {
+    requires NothrowEqComparable<T, U>
+[[nodiscard]] constexpr bool operator==(const Box<T> &lhs, const Box<U> &rhs) noexcept {
     return static_cast<bool>(*lhs == *rhs);
 }
 
 template <class T, class U>
-    requires requires(const T &a, const U &b) {
-        { a == b } -> ConvertibleTo<bool>;
-    }
-[[nodiscard]] constexpr bool operator!=(const Box<T> &lhs, const Box<U> &rhs) noexcept(noexcept(static_cast<bool>(*lhs == *rhs))) {
+    requires NothrowEqComparable<T, U>
+[[nodiscard]] constexpr bool operator!=(const Box<T> &lhs, const Box<U> &rhs) noexcept {
     return !(lhs == rhs);
 }
 

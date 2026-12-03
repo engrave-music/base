@@ -355,7 +355,7 @@ static_assert(loia::TriviallyRelocatable<loia::BTreeMultiMap<int, int>>);
 static_assert(loia::TriviallyRelocatable<loia::BTreeMultiSet<int>>);
 static_assert(loia::TriviallyRelocatable<loia::FlatSet<int>>);
 static_assert(loia::TriviallyRelocatable<loia::FlatMap<int, int>>);
-static_assert(loia::TriviallyRelocatable<loia::BTreeSet<int, bool (*)(int, int)>>);
+static_assert(loia::TriviallyRelocatable<loia::BTreeSet<int, bool (*)(int, int) noexcept>>);
 static_assert(!loia::TriviallyRelocatable<loia::BTreeSet<int, NonTrivRelocComp>>);
 static_assert(!loia::TriviallyRelocatable<loia::FlatSet<int, NonTrivRelocComp>>);
 
@@ -1045,8 +1045,12 @@ TEST(BTreeMapTest, HintsRangeOpsMergeInheritanceAndComparators) {
     EXPECT_EQ(pm.cbegin()->second, 1);
     EXPECT_EQ(pm.crbegin()->second, 2);
 
-    // Custom std::greater comparator.
-    loia::BTreeMap<double, int, std::greater<double>> gm;
+    // Custom descending noexcept comparator.
+    struct GreaterDouble {
+        constexpr bool operator()(double a, double b) const noexcept { return a > b; }
+    };
+
+    loia::BTreeMap<double, int, GreaterDouble> gm;
     gm.emplace(1.5, 1);
     gm.emplace(3.5, 3);
     gm.emplace(2.5, 2);
@@ -1074,7 +1078,7 @@ TEST(BTreeSetTest, DeepTreeAndFunctionPointerComparator) {
     EXPECT_EQ(diff, (std::vector<int>{1, 3, 5}));
 
     // Function-pointer comparator passed to ctor.
-    loia::BTreeSet<int, bool (*)(int, int)> desc(&rev_int_cmp);
+    loia::BTreeSet<int, bool (*)(int, int) noexcept> desc(&rev_int_cmp);
     for (int v : {3, 1, 4, 1, 5, 9, 2}) {
         desc.insert(v);
     }
@@ -1408,7 +1412,7 @@ TEST(FlatSetTest, SortedDeduplicationBoundsAndReverseIterators) {
     EXPECT_EQ(TrackedKey::live, 0);
 
     // Function-pointer comparator.
-    loia::FlatSet<int, bool (*)(int, int)> desc(&rev_int_cmp);
+    loia::FlatSet<int, bool (*)(int, int) noexcept> desc(&rev_int_cmp);
     int vals[] = {3, 1, 4, 1, 5};
     desc.insert(vals, vals + 5);
     EXPECT_EQ(std::vector<int>(desc.begin(), desc.end()), (std::vector<int>{5, 4, 3, 1}));
@@ -1624,216 +1628,34 @@ TEST(BTreeMapTest, ExceptionSafeDeepCopyUnwind) {
     EXPECT_EQ(ThrowOnCopy::live, 0);
 }
 
-struct ThrowOnMove {
-    static inline int live = 0;
-    static inline int moves_left = -1;
-    int value = 0;
-
-    explicit ThrowOnMove(int v = 0) noexcept : value(v) { ++live; }
-
-    ThrowOnMove(const ThrowOnMove &o) noexcept : value(o.value) { ++live; }
-
-    ThrowOnMove(ThrowOnMove &&o) : value(o.value) {
-        if (moves_left == 0) throw 2;
-        if (moves_left > 0) --moves_left;
-        ++live;
-    }
-
-    ThrowOnMove &operator=(const ThrowOnMove &o) noexcept {
-        value = o.value;
-        return *this;
-    }
-
-    ThrowOnMove &operator=(ThrowOnMove &&o) {
-        if (moves_left == 0) throw 2;
-        if (moves_left > 0) --moves_left;
-        value = o.value;
-        return *this;
-    }
-
-    ~ThrowOnMove() noexcept { --live; }
+struct ThrowingComp {
+    bool operator()(int a, int b) const { return a < b; }
 };
 
-struct ThrowingMoveComp {
-    static inline bool throw_on_move_ctor = false;
-    static inline int cmp_throws_left = -1;
+static_assert(!loia::NothrowBinaryPredicate<const ThrowingComp, const int &>);
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().find(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().lower_bound(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().upper_bound(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().equal_range(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().contains(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().count(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().at(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().get(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().erase(1)));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().merge(loia::declval<loia::BTreeMap<int, int> &>())));
+static_assert(noexcept(loia::declval<loia::BTreeMap<int, int> &>().insert(loia::Pair<int, int>{1, 2})));
+static_assert(noexcept(loia::declval<loia::BTreeSet<int> &>().insert(1)));
+static_assert(noexcept(loia::declval<loia::FlatSet<int> &>().find(1)));
+static_assert(noexcept(loia::declval<loia::FlatSet<int> &>().reserve(16)));
+static_assert(noexcept(loia::declval<loia::FlatSet<int> &>().erase(1)));
+static_assert(noexcept(loia::declval<loia::FlatSet<int> &>().insert(1)));
+static_assert(noexcept(loia::declval<loia::FlatMap<int, int> &>().find(1)));
+static_assert(noexcept(loia::declval<loia::FlatMap<int, int> &>().at(1)));
+static_assert(noexcept(loia::declval<loia::FlatMap<int, int> &>().get(1)));
+static_assert(noexcept(loia::declval<loia::FlatMap<int, int> &>().erase(1)));
+static_assert(noexcept(loia::declval<loia::FlatMap<int, int> &>().insert(loia::Pair<int, int>{1, 2})));
 
-    ThrowingMoveComp() noexcept = default;
-    ThrowingMoveComp(const ThrowingMoveComp &) noexcept = default;
-    ThrowingMoveComp &operator=(const ThrowingMoveComp &) noexcept = default;
-
-    ThrowingMoveComp(ThrowingMoveComp &&) {
-        if (throw_on_move_ctor) throw 3;
-    }
-
-    ThrowingMoveComp &operator=(ThrowingMoveComp &&) noexcept = default;
-
-    bool operator()(int a, int b) const {
-        if (cmp_throws_left == 0) throw 4;
-        if (cmp_throws_left > 0) --cmp_throws_left;
-        return a < b;
-    }
-};
-
-static_assert(!loia::is_nothrow_move_constructible_v<loia::BTreeMap<int, int, ThrowingMoveComp>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::BTreeMap<int, int, ThrowingMoveComp>>);
-static_assert(!loia::is_nothrow_move_constructible_v<loia::FlatMap<int, int, ThrowingMoveComp>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::FlatMap<int, int, ThrowingMoveComp>>);
-
-TEST(BTreeMapTest, ExceptionSafeMiddleInsertSplitsMoveAndMerge) {
-    // 1. Throwing move constructor during middle insert & multi-level splits: zero leaks, zero dead holes.
-    ThrowOnMove::live = 0;
-    ThrowOnMove::moves_left = -1;
-    for (int budget = 0; budget < 40; ++budget) {
-        {
-            loia::BTreeMap<int, ThrowOnMove> m;
-            ThrowOnMove::moves_left = -1;
-            for (int i = 0; i < 60; ++i) {
-                m.try_emplace(i * 2, i);
-            }
-            ThrowOnMove::moves_left = budget;
-            try {
-                for (int i = 0; i < 60; ++i) {
-                    m.try_emplace(i * 2 + 1, i + 1000);
-                }
-            } catch (int) {}
-            ThrowOnMove::moves_left = -1;
-            // Verify iterator count matches size() and destructor cleans everything with zero UB/leaks.
-            loia::usize walked = 0;
-            for (auto it = m.begin(); it != m.end(); ++it) {
-                ++walked;
-            }
-            EXPECT_EQ(walked, m.size());
-        }
-        EXPECT_EQ(ThrowOnMove::live, 0);
-    }
-    // Deep multi-level internal/root split throws with ThrowOnMove.
-    for (int budget = 0; budget < 50; ++budget) {
-        {
-            loia::BTreeMap<int, ThrowOnMove> m;
-            ThrowOnMove::moves_left = -1;
-            for (int i = 0; i < 300; ++i) {
-                m.try_emplace(i * 2, i);
-            }
-            ThrowOnMove::moves_left = budget;
-            try {
-                for (int i = 0; i < 200; ++i) {
-                    m.try_emplace(i * 2 + 1, i + 5000);
-                }
-            } catch (int) {}
-            ThrowOnMove::moves_left = -1;
-            loia::usize walked = 0;
-            for (auto it = m.begin(); it != m.end(); ++it) {
-                ++walked;
-            }
-            EXPECT_EQ(walked, m.size());
-        }
-        EXPECT_EQ(ThrowOnMove::live, 0);
-    }
-
-    // 2. Throwing comparator move ctor in BTree move constructor must not leak other's nodes!
-    ThrowOnMove::live = 0;
-    ThrowOnMove::moves_left = -1;
-    ThrowingMoveComp::cmp_throws_left = -1;
-    ThrowingMoveComp::throw_on_move_ctor = false;
-    {
-        loia::BTreeMap<int, ThrowOnMove, ThrowingMoveComp> src;
-        for (int i = 0; i < 50; ++i) {
-            src.try_emplace(i, i);
-        }
-        EXPECT_EQ(ThrowOnMove::live, 50);
-
-        ThrowingMoveComp::throw_on_move_ctor = true;
-        bool caught = false;
-        try {
-            loia::BTreeMap<int, ThrowOnMove, ThrowingMoveComp> dst(loia::move(src));
-            (void) dst;
-        } catch (int) {
-            caught = true;
-        }
-        ThrowingMoveComp::throw_on_move_ctor = false;
-        EXPECT_TRUE(caught);
-        EXPECT_EQ(src.size(), 50u);
-        EXPECT_EQ(ThrowOnMove::live, 50);
-    }
-    EXPECT_EQ(ThrowOnMove::live, 0);
-
-    // 3. Throwing comparator during BTreeMap::merge and BTreeMultiMap::merge must never lose entries!
-    ThrowingMoveComp::cmp_throws_left = -1;
-    ThrowingMoveComp::throw_on_move_ctor = false;
-    {
-        loia::BTreeMap<int, int, ThrowingMoveComp> dst;
-        loia::BTreeMap<int, int, ThrowingMoveComp> src;
-        for (int i = 0; i < 40; i += 2) dst.emplace(i, i * 10);
-        for (int i = 1; i < 40; i += 2) src.emplace(i, i * 10);
-
-        ThrowingMoveComp::cmp_throws_left = 15;
-        bool caught = false;
-        try {
-            dst.merge(src);
-        } catch (int) {
-            caught = true;
-        }
-        ThrowingMoveComp::cmp_throws_left = -1;
-        EXPECT_TRUE(caught);
-        EXPECT_EQ(dst.size() + src.size(), 40u);
-        for (int i = 0; i < 40; ++i) {
-            const bool in_dst = dst.contains(i);
-            const bool in_src = src.contains(i);
-            EXPECT_NE(in_dst, in_src);
-        }
-        loia::detail::BTreeDebugAccess::verify_invariants(dst);
-        loia::detail::BTreeDebugAccess::verify_invariants(src);
-    }
-    {
-        loia::BTreeMultiMap<int, int, ThrowingMoveComp> dst;
-        loia::BTreeMultiMap<int, int, ThrowingMoveComp> src;
-        for (int i = 0; i < 20; ++i) dst.emplace(i, i);
-        for (int i = 0; i < 20; ++i) src.emplace(i, i + 100);
-
-        ThrowingMoveComp::cmp_throws_left = 15;
-        bool caught = false;
-        try {
-            dst.merge(src);
-        } catch (int) {
-            caught = true;
-        }
-        ThrowingMoveComp::cmp_throws_left = -1;
-        EXPECT_TRUE(caught);
-        EXPECT_EQ(dst.size() + src.size(), 40u);
-        loia::detail::BTreeDebugAccess::verify_invariants(dst);
-        loia::detail::BTreeDebugAccess::verify_invariants(src);
-    }
-
-    // 4. FlatSet / FlatMap range insert strong exception safety on throwing comparator or copy.
-    {
-        loia::FlatSet<int, ThrowingMoveComp> fs;
-        int raw[] = {5, 1, 5, 3, 2, 4, 1};
-        ThrowingMoveComp::cmp_throws_left = 3;
-        bool caught = false;
-        try {
-            fs.insert(raw, raw + 7);
-        } catch (int) {
-            caught = true;
-        }
-        ThrowingMoveComp::cmp_throws_left = -1;
-        EXPECT_TRUE(caught);
-        EXPECT_TRUE(fs.empty());
-    }
-    {
-        loia::FlatMap<int, int, ThrowingMoveComp> fm;
-        loia::Pair<int, int> raw[] = {{5, 50}, {1, 10}, {5, 55}, {3, 30}, {2, 20}};
-        ThrowingMoveComp::cmp_throws_left = 3;
-        bool caught = false;
-        try {
-            fm.insert(raw, raw + 5);
-        } catch (int) {
-            caught = true;
-        }
-        ThrowingMoveComp::cmp_throws_left = -1;
-        EXPECT_TRUE(caught);
-        EXPECT_TRUE(fm.empty());
-    }
+TEST(BTreeMapTest, ExceptionSafeFlatMapRangeInsertOnThrowingCopy) {
     {
         ThrowOnCopy::live = 0;
         ThrowOnCopy::copies_left = -1;
@@ -1851,6 +1673,69 @@ TEST(BTreeMapTest, ExceptionSafeMiddleInsertSplitsMoveAndMerge) {
         EXPECT_TRUE(fm.empty());
     }
     EXPECT_EQ(ThrowOnCopy::live, 0);
+}
+
+struct ThrowingSwapOrderComp {
+    bool reversed = false;
+
+    constexpr bool operator()(int a, int b) const noexcept { return reversed ? (a > b) : (a < b); }
+
+    friend void swap(ThrowingSwapOrderComp &, ThrowingSwapOrderComp &) { throw 17; }
+};
+
+struct MutableThrowConstNothrowComp {
+    bool operator()(int a, int b) {
+        throw 23;
+        return a < b;
+    }
+
+    bool operator()(int a, int b) const noexcept { return a < b; }
+};
+
+TEST(BTreeMapTest, ThrowingComparatorSwapPreservesLookupAndConstCompInvocation) {
+    {
+        loia::FlatSet<int, ThrowingSwapOrderComp> asc(ThrowingSwapOrderComp{false});
+        loia::FlatSet<int, ThrowingSwapOrderComp> desc(ThrowingSwapOrderComp{true});
+        for (int v : {1, 2, 3, 4, 5}) {
+            asc.insert(v);
+            desc.insert(v + 10);
+        }
+        EXPECT_THROW(asc.swap(desc), int);
+        for (int v : {1, 2, 3, 4, 5}) {
+            EXPECT_TRUE(asc.contains(v));
+            EXPECT_FALSE(asc.contains(v + 10));
+            EXPECT_TRUE(desc.contains(v + 10));
+            EXPECT_FALSE(desc.contains(v));
+        }
+    }
+    {
+        loia::BTreeSet<int, ThrowingSwapOrderComp> asc(ThrowingSwapOrderComp{false});
+        loia::BTreeSet<int, ThrowingSwapOrderComp> desc(ThrowingSwapOrderComp{true});
+        for (int v : {1, 2, 3, 4, 5}) {
+            asc.insert(v);
+            desc.insert(v + 10);
+        }
+        EXPECT_THROW(asc.swap(desc), int);
+        for (int v : {1, 2, 3, 4, 5}) {
+            EXPECT_TRUE(asc.contains(v));
+            EXPECT_FALSE(asc.contains(v + 10));
+            EXPECT_TRUE(desc.contains(v + 10));
+            EXPECT_FALSE(desc.contains(v));
+        }
+    }
+    {
+        loia::FlatMap<int, int, MutableThrowConstNothrowComp> fm;
+        fm.insert({2, 20});
+        fm.insert({1, 10});
+        fm.insert({3, 30});
+        auto it = fm.find(2);
+        ASSERT_NE(it, fm.end());
+        EXPECT_EQ(it->second, 20);
+        EXPECT_EQ(fm.lower_bound(2)->first, 2);
+        EXPECT_EQ(fm.upper_bound(2)->first, 3);
+        EXPECT_EQ(fm.erase(2), 1u);
+        EXPECT_EQ(fm.find(2), fm.end());
+    }
 }
 #endif
 

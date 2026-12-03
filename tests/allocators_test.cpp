@@ -1176,7 +1176,7 @@ TEST(AlgoUtilityV03Test, UniqueDefaultPredicateCustomPredicateAndMoveOnly) {
 
     // Custom equivalence predicate (deduplicate by parity).
     std::vector<int> nums = {2, 4, 6, 3, 5, 8, 10, 7};
-    auto p_end = loia::unique(nums.begin(), nums.end(), [](int a, int b) { return (a & 1) == (b & 1); });
+    auto p_end = loia::unique(nums.begin(), nums.end(), [](int a, int b) noexcept { return (a & 1) == (b & 1); });
     nums.erase(p_end, nums.end());
     EXPECT_EQ(nums, (std::vector<int>{2, 3, 8, 7}));
 }

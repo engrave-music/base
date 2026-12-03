@@ -1358,7 +1358,7 @@ Optional<StrView> to_chars_f32(Span<char> buf, f32 value) noexcept {
     return StrView(buf.data(), len);
 }
 
-void append_chars_u64(StrBuf &out, u64 value, int radix) {
+void append_chars_u64(StrBuf &out, u64 value, int radix) noexcept {
     debug_assert(radix >= 2 && radix <= 36);
     if (radix < 2 || radix > 36) return;
     if (radix == 10) {
@@ -1372,7 +1372,7 @@ void append_chars_u64(StrBuf &out, u64 value, int radix) {
     out.append(tmp + kMaxBinChars - len, len);
 }
 
-void append_chars_i64(StrBuf &out, i64 value, int radix) {
+void append_chars_i64(StrBuf &out, i64 value, int radix) noexcept {
     debug_assert(radix >= 2 && radix <= 36);
     if (radix < 2 || radix > 36) return;
     if (radix == 10) {
@@ -1388,7 +1388,7 @@ void append_chars_i64(StrBuf &out, i64 value, int radix) {
     out.append(tmp + kMaxBinChars - len, len);
 }
 
-void append_chars_f64(StrBuf &out, f64 value) {
+void append_chars_f64(StrBuf &out, f64 value) noexcept {
     const u64 bits = __builtin_bit_cast(u64, value);
     const u32 exp_bits = static_cast<u32>((bits >> 52) & 0x7FFULL);
     if (exp_bits == 0x7FFu) [[unlikely]] {
@@ -1401,7 +1401,7 @@ void append_chars_f64(StrBuf &out, f64 value) {
     out.append(tmp, static_cast<usize>(end - tmp));
 }
 
-void append_chars_f32(StrBuf &out, f32 value) {
+void append_chars_f32(StrBuf &out, f32 value) noexcept {
     const u32 bits = __builtin_bit_cast(u32, value);
     const u32 exp_bits = (bits >> 23) & 0xFFu;
     if (exp_bits == 0xFFu) [[unlikely]] {
@@ -1439,7 +1439,7 @@ Optional<StrView> to_chars_f32_fmt(Span<char> buf, f32 value, FloatFormat fmt, i
     return to_chars_f64_fmt(buf, static_cast<f64>(value), fmt, precision);
 }
 
-void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision) {
+void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision) noexcept {
     debug_assert(precision >= 0);
     const i32 prec = precision < 0 ? 0 : static_cast<i32>(precision);
     const u64 bits = __builtin_bit_cast(u64, value);
@@ -1456,7 +1456,7 @@ void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision
     format_f64_magnitude(sink, bits & 0x7FFFFFFFFFFFFFFFULL, fmt, prec, false, false);
 }
 
-void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision) {
+void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision) noexcept {
     append_chars_f64_fmt(out, static_cast<f64>(value), fmt, precision);
 }
 

@@ -169,6 +169,10 @@ cc_test(
     name = "noexcept_zero_std_test",
     size = "small",
     srcs = ["tests/noexcept_zero_std_test.cpp"],
-    copts = TEST_COPTS + ["-fno-exceptions"],
+    copts = TEST_COPTS + [
+        "-fno-exceptions",
+        "-nostdinc",
+        "-nostdinc++",
+    ],
     deps = [":loia"],
 )

@@ -126,10 +126,15 @@ struct IsTriviallyRelocatable<Never> : true_type {};
 // Unit value passed to visitors when a sum type holds a `void` alternative.
 struct Void {
     friend constexpr bool operator==(Void, Void) noexcept { return true; }
+
     friend constexpr bool operator!=(Void, Void) noexcept { return false; }
+
     friend constexpr bool operator<(Void, Void) noexcept { return false; }
+
     friend constexpr bool operator<=(Void, Void) noexcept { return true; }
+
     friend constexpr bool operator>(Void, Void) noexcept { return false; }
+
     friend constexpr bool operator>=(Void, Void) noexcept { return true; }
 };
 
@@ -149,19 +154,43 @@ struct Pair {
         detail::adl_swap_impl::adl_swap(second, other.second);
     }
 
-    friend constexpr bool operator==(const Pair &lhs, const Pair &rhs) = default;
-
-    friend constexpr bool operator<(const Pair &lhs, const Pair &rhs) {
-        if (lhs.first < rhs.first) return true;
-        if (rhs.first < lhs.first) return false;
-        return lhs.second < rhs.second;
+    friend constexpr bool operator==(const Pair &lhs, const Pair &rhs) noexcept
+        requires(NothrowEqComparable<A> && NothrowEqComparable<B>)
+    {
+        return static_cast<bool>(static_cast<const remove_reference_t<A> &>(lhs.first) ==
+                                 static_cast<const remove_reference_t<A> &>(rhs.first)) &&
+               static_cast<bool>(static_cast<const remove_reference_t<B> &>(lhs.second) ==
+                                 static_cast<const remove_reference_t<B> &>(rhs.second));
     }
 
-    friend constexpr bool operator<=(const Pair &lhs, const Pair &rhs) { return !(rhs < lhs); }
+    friend constexpr bool operator<(const Pair &lhs, const Pair &rhs) noexcept
+        requires(NothrowLtComparable<A> && NothrowLtComparable<B>)
+    {
+        const auto &lf = static_cast<const remove_reference_t<A> &>(lhs.first);
+        const auto &rf = static_cast<const remove_reference_t<A> &>(rhs.first);
+        if (static_cast<bool>(lf < rf)) return true;
+        if (static_cast<bool>(rf < lf)) return false;
+        return static_cast<bool>(static_cast<const remove_reference_t<B> &>(lhs.second) <
+                                 static_cast<const remove_reference_t<B> &>(rhs.second));
+    }
 
-    friend constexpr bool operator>(const Pair &lhs, const Pair &rhs) { return rhs < lhs; }
+    friend constexpr bool operator<=(const Pair &lhs, const Pair &rhs) noexcept
+        requires(NothrowLtComparable<A> && NothrowLtComparable<B>)
+    {
+        return !(rhs < lhs);
+    }
 
-    friend constexpr bool operator>=(const Pair &lhs, const Pair &rhs) { return !(lhs < rhs); }
+    friend constexpr bool operator>(const Pair &lhs, const Pair &rhs) noexcept
+        requires(NothrowLtComparable<A> && NothrowLtComparable<B>)
+    {
+        return rhs < lhs;
+    }
+
+    friend constexpr bool operator>=(const Pair &lhs, const Pair &rhs) noexcept
+        requires(NothrowLtComparable<A> && NothrowLtComparable<B>)
+    {
+        return !(lhs < rhs);
+    }
 };
 
 template <class A, class B>

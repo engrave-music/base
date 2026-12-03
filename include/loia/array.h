@@ -85,28 +85,48 @@ struct Array {
         }
     }
 
-    friend constexpr bool operator==(const Array &lhs, const Array &rhs) {
+    friend constexpr bool operator==(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
         for (usize i = 0; i < N; ++i) {
-            if (!(lhs.elems[i] == rhs.elems[i])) return false;
+            if (!static_cast<bool>(lhs.elems[i] == rhs.elems[i])) return false;
         }
         return true;
     }
 
-    friend constexpr bool operator!=(const Array &lhs, const Array &rhs) { return !(lhs == rhs); }
+    friend constexpr bool operator!=(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return !(lhs == rhs);
+    }
 
-    friend constexpr bool operator<(const Array &lhs, const Array &rhs) {
+    friend constexpr bool operator<(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
         for (usize i = 0; i < N; ++i) {
-            if (lhs.elems[i] < rhs.elems[i]) return true;
-            if (rhs.elems[i] < lhs.elems[i]) return false;
+            if (static_cast<bool>(lhs.elems[i] < rhs.elems[i])) return true;
+            if (static_cast<bool>(rhs.elems[i] < lhs.elems[i])) return false;
         }
         return false;
     }
 
-    friend constexpr bool operator<=(const Array &lhs, const Array &rhs) { return !(rhs < lhs); }
+    friend constexpr bool operator<=(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(rhs < lhs);
+    }
 
-    friend constexpr bool operator>(const Array &lhs, const Array &rhs) { return rhs < lhs; }
+    friend constexpr bool operator>(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return rhs < lhs;
+    }
 
-    friend constexpr bool operator>=(const Array &lhs, const Array &rhs) { return !(lhs < rhs); }
+    friend constexpr bool operator>=(const Array &lhs, const Array &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(lhs < rhs);
+    }
 };
 
 template <class T>
@@ -153,17 +173,41 @@ struct Array<T, 0> {
 
     constexpr void swap(Array &) noexcept {}
 
-    friend constexpr bool operator==(const Array &, const Array &) noexcept { return true; }
+    friend constexpr bool operator==(const Array &, const Array &) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return true;
+    }
 
-    friend constexpr bool operator!=(const Array &, const Array &) noexcept { return false; }
+    friend constexpr bool operator!=(const Array &, const Array &) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return false;
+    }
 
-    friend constexpr bool operator<(const Array &, const Array &) noexcept { return false; }
+    friend constexpr bool operator<(const Array &, const Array &) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return false;
+    }
 
-    friend constexpr bool operator<=(const Array &, const Array &) noexcept { return true; }
+    friend constexpr bool operator<=(const Array &, const Array &) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return true;
+    }
 
-    friend constexpr bool operator>(const Array &, const Array &) noexcept { return false; }
+    friend constexpr bool operator>(const Array &, const Array &) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return false;
+    }
 
-    friend constexpr bool operator>=(const Array &, const Array &) noexcept { return true; }
+    friend constexpr bool operator>=(const Array &, const Array &) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return true;
+    }
 };
 
 template <class T, class... U>

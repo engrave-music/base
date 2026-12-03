@@ -11,6 +11,7 @@ namespace loia {
 template <class T, usize N>
 struct SmallVec {
     static_assert(N > 0, "SmallVec inline capacity N must be > 0; use Vec<T> for dynamic-only storage");
+    static_assert(NothrowRelocatable<T>, "loia::SmallVec requires nothrow-movable, nothrow-destructible element types");
 
     using value_type = T;
     using size_type = usize;
@@ -94,7 +95,7 @@ struct SmallVec {
         return *this;
     }
 
-    SmallVec(SmallVec &&other) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    SmallVec(SmallVec &&other) noexcept {
         if (other.is_heap()) {
             storage_.heap_ptr = other.storage_.heap_ptr;
             size_ = other.size_;
@@ -112,7 +113,7 @@ struct SmallVec {
         }
     }
 
-    SmallVec &operator=(SmallVec &&other) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    SmallVec &operator=(SmallVec &&other) noexcept {
         if (this == loia::addressof(other)) return *this;
         if (other.is_heap()) {
             // Detach incoming heap storage before destroying old storage: other may live inside *this.
@@ -141,13 +142,11 @@ struct SmallVec {
             const usize old_size = size_;
             const usize old_cap = cap_;
             const usize new_size = other.size_;
-            auto restore_heap = loia::make_defer([this, old_ptr]() noexcept { storage_.heap_ptr = old_ptr; });
             activate_inline_storage();
             if (new_size > 0) {
                 relocate_from_live(other.inline_data(), new_size, inline_data_raw());
                 other.size_ = 0;
             }
-            restore_heap.dismiss();
             size_ = new_size;
             cap_ = N;
             if (old_size > 0) {
@@ -186,7 +185,7 @@ struct SmallVec {
         }
     }
 
-    [[nodiscard]] static SmallVec with_capacity(usize cap) {
+    [[nodiscard]] static SmallVec with_capacity(usize cap) noexcept {
         SmallVec v;
         if (cap > N) v.reserve_exact(cap);
         return v;
@@ -309,48 +308,35 @@ struct SmallVec {
         return data()[size_ - 1];
     }
 
-    [[nodiscard]] bool try_reserve_exact(usize new_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool try_reserve_exact(usize new_cap) noexcept {
         if (new_cap <= cap_) return true;
         if (new_cap > max_size()) return false;
         return reallocate_to(new_cap);
     }
 
-    [[nodiscard]] bool try_reserve(usize min_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool try_reserve(usize min_cap) noexcept {
         if (min_cap <= cap_) return true;
         const usize new_cap = grow_capacity(min_cap);
         if (new_cap == 0) return false;
         return reallocate_to(new_cap);
     }
 
-    void reserve_exact(usize new_cap) {
+    void reserve_exact(usize new_cap) noexcept {
         if (!try_reserve_exact(new_cap)) loia::oom_abort();
     }
 
-    void reserve(usize min_cap) {
+    void reserve(usize min_cap) noexcept {
         if (!try_reserve(min_cap)) loia::oom_abort();
     }
 
-    void shrink_to_fit() noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void shrink_to_fit() noexcept {
         if (!is_heap()) return;
         if (size_ <= N) {
             T *old_ptr = storage_.heap_ptr;
             const usize old_cap = cap_;
             activate_inline_storage();
-            if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-                if (size_ > 0) {
-                    loia::relocate_n(old_ptr, size_, inline_data_raw());
-                }
-            } else {
-                usize moved = 0;
-                auto guard = loia::make_defer([this, old_ptr, &moved]() noexcept {
-                    loia::destroy_n(inline_data_raw(), moved);
-                    storage_.heap_ptr = old_ptr;
-                });
-                for (; moved < size_; ++moved) {
-                    loia::construct_at(inline_slot_raw(moved), loia::move(old_ptr[moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(old_ptr, size_);
+            if (size_ > 0) {
+                loia::relocate_n(old_ptr, size_, inline_data_raw());
             }
             loia::free_bytes(old_ptr, old_cap * sizeof(T), alignof(T));
             cap_ = N;
@@ -385,28 +371,13 @@ struct SmallVec {
         void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
         if (!mem) return nullptr;
         T *new_data = static_cast<T *>(mem);
-        usize moved = 0;
-        bool slot_constructed = false;
-        auto guard = loia::make_defer([new_data, new_cap, &moved, &slot_constructed, old_size = size_]() noexcept {
-            loia::destroy_n(new_data, moved);
-            if (slot_constructed) loia::destroy_at(new_data + old_size);
-            loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-        });
+        auto free_guard = loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
         T *slot = loia::construct_at(new_data + size_, loia::forward<Args>(args)...);
-        slot_constructed = true;
+        free_guard.dismiss();
         const bool was_heap = is_heap();
         T *old_data = data();
-        if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-            if (size_ > 0) {
-                loia::relocate_n(old_data, size_, new_data);
-            }
-            guard.dismiss();
-        } else {
-            for (; moved < size_; ++moved) {
-                loia::construct_at(new_data + moved, loia::move(old_data[moved]));
-            }
-            guard.dismiss();
-            loia::destroy_n(old_data, size_);
+        if (size_ > 0) {
+            loia::relocate_n(old_data, size_, new_data);
         }
         if (was_heap) {
             loia::free_bytes(old_data, cap_ * sizeof(T), alignof(T));
@@ -428,7 +399,7 @@ struct SmallVec {
     [[nodiscard]] T *try_push_back(const T &val)
         [[clang::lifetimebound]] requires(is_copy_constructible_v<T>) { return try_emplace_back(val); }
 
-    [[nodiscard]] T *try_push_back(T &&val)
+    [[nodiscard]] T *try_push_back(T &&val) noexcept
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return try_emplace_back(loia::move(val)); }
 
     void push_back(const T &val)
@@ -437,7 +408,7 @@ struct SmallVec {
         if (!try_push_back(val)) loia::oom_abort();
     }
 
-    void push_back(T &&val)
+    void push_back(T &&val) noexcept
         requires(is_move_constructible_v<T>)
     {
         if (!try_push_back(loia::move(val))) loia::oom_abort();
@@ -449,7 +420,7 @@ struct SmallVec {
         loia::destroy_at(data() + size_);
     }
 
-    void swap_remove(usize i) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void swap_remove(usize i) noexcept {
         detail::debug_assert(i < size_);
         T *ptr = data();
         const usize last = size_ - 1;
@@ -579,7 +550,7 @@ struct SmallVec {
     T *insert(const T *pos, T &&val)
         [[clang::lifetimebound]] requires(is_move_constructible_v<T>) { return insert_impl(pos, loia::move(val)); }
 
-    T *erase(const T *pos) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) [[clang::lifetimebound]] {
+    T *erase(const T *pos) noexcept [[clang::lifetimebound]] {
         T *ptr = data();
         detail::debug_assert(pos >= ptr && pos < ptr + size_);
         const usize idx = static_cast<usize>(pos - ptr);
@@ -592,8 +563,7 @@ struct SmallVec {
         return ptr + idx;
     }
 
-    T *erase(const T *first, const T *last) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>)
-        [[clang::lifetimebound]] {
+    T *erase(const T *first, const T *last) noexcept [[clang::lifetimebound]] {
         T *ptr = data();
         detail::debug_assert(first >= ptr && first <= last && last <= ptr + size_);
         const usize idx = static_cast<usize>(first - ptr);
@@ -637,31 +607,22 @@ struct SmallVec {
             size_ = write;
             return removed;
         } else if constexpr (is_move_assignable_v<T>) {
-            if constexpr (is_nothrow_move_assignable_v<T>) {
-                usize read = write + 1;
-                auto guard = loia::make_defer([this, ptr, n, &write, &read]() noexcept {
-                    for (; read < n; ++read) {
-                        ptr[write] = loia::move(ptr[read]);
-                        ++write;
-                    }
-                    loia::destroy_n(ptr + write, n - write);
-                    size_ = write;
-                });
+            usize read = write + 1;
+            auto guard = loia::make_defer([this, ptr, n, &write, &read]() noexcept {
                 for (; read < n; ++read) {
-                    if (!static_cast<bool>(pred(ptr[read]))) {
-                        ptr[write] = loia::move(ptr[read]);
-                        ++write;
-                    }
+                    ptr[write] = loia::move(ptr[read]);
+                    ++write;
                 }
-                guard.dismiss();
-            } else {
-                for (usize read = write + 1; read < n; ++read) {
-                    if (!static_cast<bool>(pred(ptr[read]))) {
-                        ptr[write] = loia::move(ptr[read]);
-                        ++write;
-                    }
+                loia::destroy_n(ptr + write, n - write);
+                size_ = write;
+            });
+            for (; read < n; ++read) {
+                if (!static_cast<bool>(pred(ptr[read]))) {
+                    ptr[write] = loia::move(ptr[read]);
+                    ++write;
                 }
             }
+            guard.dismiss();
             const usize removed = n - write;
             loia::destroy_n(ptr + write, removed);
             size_ = write;
@@ -669,16 +630,10 @@ struct SmallVec {
         } else {
             usize read = write + 1;
             auto guard = loia::make_defer([this, ptr, n, &write, &read]() noexcept {
-                if constexpr (is_nothrow_move_constructible_v<T>) {
-                    for (; read < n; ++read) {
-                        loia::construct_at(ptr + write, loia::move(ptr[read]));
-                        loia::destroy_at(ptr + read);
-                        ++write;
-                    }
-                } else {
-                    for (; read < n; ++read) {
-                        loia::destroy_at(ptr + read);
-                    }
+                for (; read < n; ++read) {
+                    loia::construct_at(ptr + write, loia::move(ptr[read]));
+                    loia::destroy_at(ptr + read);
+                    ++write;
                 }
                 size_ = write;
             });
@@ -704,7 +659,7 @@ struct SmallVec {
         loia::ignore = erase_if([&pred](T &elem) { return !static_cast<bool>(pred(elem)); });
     }
 
-    void swap(SmallVec &other) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    void swap(SmallVec &other) noexcept {
         if (this == &other) return;
         const bool a_heap = is_heap();
         const bool b_heap = other.is_heap();
@@ -715,36 +670,28 @@ struct SmallVec {
             return;
         }
         if (!a_heap && !b_heap) {
-            if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-                alignas(T) unsigned char tmp_buf[sizeof(T) * N];
-                T *tmp_raw = reinterpret_cast<T *>(tmp_buf);
-                if (size_ > 0) loia::relocate_n(inline_data(), size_, tmp_raw);
-                if (other.size_ > 0) {
-                    if (size_ == 0) activate_inline_storage();
-                    loia::relocate_n(other.inline_data(), other.size_, inline_data_raw());
-                }
-                if (size_ > 0) {
-                    if (other.size_ == 0) other.activate_inline_storage();
-                    loia::relocate_n(__builtin_launder(tmp_raw), size_, other.inline_data_raw());
-                }
-                loia::swap(size_, other.size_);
-            } else {
-                SmallVec tmp(loia::move(*this));
-                *this = loia::move(other);
-                other = loia::move(tmp);
+            alignas(T) unsigned char tmp_buf[sizeof(T) * N];
+            T *tmp_raw = reinterpret_cast<T *>(tmp_buf);
+            if (size_ > 0) loia::relocate_n(inline_data(), size_, tmp_raw);
+            if (other.size_ > 0) {
+                if (size_ == 0) activate_inline_storage();
+                loia::relocate_n(other.inline_data(), other.size_, inline_data_raw());
             }
+            if (size_ > 0) {
+                if (other.size_ == 0) other.activate_inline_storage();
+                loia::relocate_n(__builtin_launder(tmp_raw), size_, other.inline_data_raw());
+            }
+            loia::swap(size_, other.size_);
             return;
         }
         if (a_heap) {
             T *hp = storage_.heap_ptr;
             const usize hc = cap_;
             const usize hs = size_;
-            auto restore = loia::make_defer([this, hp]() noexcept { storage_.heap_ptr = hp; });
             activate_inline_storage();
             if (other.size_ > 0) {
                 relocate_from_live(other.inline_data(), other.size_, inline_data_raw());
             }
-            restore.dismiss();
             size_ = other.size_;
             cap_ = N;
             other.storage_.heap_ptr = hp;
@@ -755,34 +702,54 @@ struct SmallVec {
         }
     }
 
-    friend bool operator==(const SmallVec &lhs, const SmallVec &rhs) {
+    friend bool operator==(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
         if (lhs.size_ != rhs.size_) return false;
         const T *a = lhs.data();
         const T *b = rhs.data();
         for (usize i = 0; i < lhs.size_; ++i) {
-            if (!(a[i] == b[i])) return false;
+            if (!static_cast<bool>(a[i] == b[i])) return false;
         }
         return true;
     }
 
-    friend bool operator!=(const SmallVec &lhs, const SmallVec &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowEqComparable<T>)
+    {
+        return !(lhs == rhs);
+    }
 
-    friend bool operator<(const SmallVec &lhs, const SmallVec &rhs) {
+    friend bool operator<(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
         const T *a = lhs.data();
         const T *b = rhs.data();
         const usize n = lhs.size_ < rhs.size_ ? lhs.size_ : rhs.size_;
         for (usize i = 0; i < n; ++i) {
-            if (a[i] < b[i]) return true;
-            if (b[i] < a[i]) return false;
+            if (static_cast<bool>(a[i] < b[i])) return true;
+            if (static_cast<bool>(b[i] < a[i])) return false;
         }
         return lhs.size_ < rhs.size_;
     }
 
-    friend bool operator<=(const SmallVec &lhs, const SmallVec &rhs) { return !(rhs < lhs); }
+    friend bool operator<=(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(rhs < lhs);
+    }
 
-    friend bool operator>(const SmallVec &lhs, const SmallVec &rhs) { return rhs < lhs; }
+    friend bool operator>(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return rhs < lhs;
+    }
 
-    friend bool operator>=(const SmallVec &lhs, const SmallVec &rhs) { return !(lhs < rhs); }
+    friend bool operator>=(const SmallVec &lhs, const SmallVec &rhs) noexcept
+        requires(NothrowLtComparable<T>)
+    {
+        return !(lhs < rhs);
+    }
 
 private:
     void destroy_nonempty() noexcept {
@@ -843,19 +810,7 @@ private:
         }
     }
 
-    static void relocate_from_live(T *src, usize count, T *dst) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-        if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-            loia::relocate_n(src, count, dst);
-        } else {
-            usize moved = 0;
-            auto guard = loia::make_defer([dst, &moved]() noexcept { loia::destroy_n(dst, moved); });
-            for (; moved < count; ++moved) {
-                loia::construct_at(dst + moved, loia::move(src[moved]));
-            }
-            guard.dismiss();
-            loia::destroy_n(src, count);
-        }
-    }
+    static void relocate_from_live(T *src, usize count, T *dst) noexcept { loia::relocate_n(src, count, dst); }
 
     static bool aliases_range(const void *p, const T *lo_ptr, const T *hi_ptr) noexcept {
         if (!p || lo_ptr == hi_ptr) return false;
@@ -911,27 +866,13 @@ private:
         return grown;
     }
 
-    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept(TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
+    [[nodiscard]] bool reallocate_to(usize new_cap) noexcept {
         if (!is_heap()) {
             void *p = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
             if (!p) return false;
             T *new_data = static_cast<T *>(p);
-            if constexpr (TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>) {
-                if (size_ > 0) {
-                    loia::relocate_n(inline_data(), size_, new_data);
-                }
-            } else {
-                usize moved = 0;
-                auto guard = loia::make_defer([new_data, new_cap, &moved]() noexcept {
-                    loia::destroy_n(new_data, moved);
-                    loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-                });
-                T *src = inline_data();
-                for (; moved < size_; ++moved) {
-                    loia::construct_at(new_data + moved, loia::move(src[moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(src, size_);
+            if (size_ > 0) {
+                loia::relocate_n(inline_data(), size_, new_data);
             }
             storage_.heap_ptr = new_data;
             cap_ = new_cap;
@@ -947,21 +888,8 @@ private:
             void *p = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
             if (!p) return false;
             T *new_data = static_cast<T *>(p);
-            if constexpr (is_nothrow_move_constructible_v<T>) {
-                if (size_ > 0) {
-                    loia::relocate_n(storage_.heap_ptr, size_, new_data);
-                }
-            } else {
-                usize moved = 0;
-                auto guard = loia::make_defer([new_data, new_cap, &moved]() noexcept {
-                    loia::destroy_n(new_data, moved);
-                    loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-                });
-                for (; moved < size_; ++moved) {
-                    loia::construct_at(new_data + moved, loia::move(storage_.heap_ptr[moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(storage_.heap_ptr, size_);
+            if (size_ > 0) {
+                loia::relocate_n(storage_.heap_ptr, size_, new_data);
             }
             loia::free_bytes(storage_.heap_ptr, cap_ * sizeof(T), alignof(T));
             storage_.heap_ptr = new_data;
@@ -983,43 +911,21 @@ private:
         T *cur = data();
         detail::debug_assert(pos >= cur && pos <= cur + size_);
         const usize idx = static_cast<usize>(pos - cur);
-        constexpr bool kNothrowReloc = TriviallyRelocatable<T> || is_nothrow_move_constructible_v<T>;
-        constexpr bool kCanStageInPlace = kNothrowReloc && (is_nothrow_constructible_v<T, U &&> || is_nothrow_move_constructible_v<T>);
-        if (size_ == cap_ || (idx < size_ && !kCanStageInPlace)) {
-            const usize new_cap = (size_ == cap_) ? grow_capacity(size_ + 1) : (is_heap() ? cap_ : grow_capacity(N + 1));
+        if (size_ == cap_) {
+            const usize new_cap = grow_capacity(size_ + 1);
             if (new_cap == 0) loia::oom_abort();
             void *mem = loia::alloc_bytes(new_cap * sizeof(T), alignof(T));
             if (!mem) loia::oom_abort();
             T *new_data = static_cast<T *>(mem);
-            usize prefix_moved = 0;
-            usize suffix_moved = 0;
-            bool slot_constructed = false;
-            auto guard = loia::make_defer([new_data, new_cap, idx, &prefix_moved, &suffix_moved, &slot_constructed]() noexcept {
-                loia::destroy_n(new_data, prefix_moved);
-                if (slot_constructed) loia::destroy_at(new_data + idx);
-                loia::destroy_n(new_data + idx + 1, suffix_moved);
-                loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T));
-            });
+            auto free_guard =
+                loia::make_defer([new_data, new_cap]() noexcept { loia::free_bytes(new_data, new_cap * sizeof(T), alignof(T)); });
             loia::construct_at(new_data + idx, loia::forward<U>(val));
-            slot_constructed = true;
-            if constexpr (kNothrowReloc) {
-                if (idx > 0) {
-                    loia::relocate_n(cur, idx, new_data);
-                }
-                if (idx < size_) {
-                    loia::relocate_n(cur + idx, size_ - idx, new_data + idx + 1);
-                }
-                guard.dismiss();
-            } else {
-                for (; prefix_moved < idx; ++prefix_moved) {
-                    loia::construct_at(new_data + prefix_moved, loia::move(cur[prefix_moved]));
-                }
-                const usize suffix_len = size_ - idx;
-                for (; suffix_moved < suffix_len; ++suffix_moved) {
-                    loia::construct_at(new_data + idx + 1 + suffix_moved, loia::move(cur[idx + suffix_moved]));
-                }
-                guard.dismiss();
-                loia::destroy_n(cur, size_);
+            free_guard.dismiss();
+            if (idx > 0) {
+                loia::relocate_n(cur, idx, new_data);
+            }
+            if (idx < size_) {
+                loia::relocate_n(cur + idx, size_ - idx, new_data + idx + 1);
             }
             if (is_heap()) {
                 loia::free_bytes(cur, cap_ * sizeof(T), alignof(T));

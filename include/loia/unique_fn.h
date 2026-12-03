@@ -64,7 +64,7 @@ struct UniqueFnBase {
     template <class F>
     static consteval bool valid_target() {
         using Decayed = decay_t<F>;
-        if constexpr (is_fn_ref_v<Decayed> || !is_constructible_v<Decayed, F>) {
+        if constexpr (is_fn_ref_v<Decayed> || !is_constructible_v<Decayed, F> || !is_nothrow_destructible_v<Decayed>) {
             return false;
         } else {
             using Target = conditional_t<IsConst, const Decayed, Decayed>;

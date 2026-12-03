@@ -16,19 +16,19 @@ struct StrBufAccess;
 struct StrBuf {
     StrBuf() noexcept = default;
 
-    explicit StrBuf(usize cap) { buf_.reserve(cap); }
+    explicit StrBuf(usize cap) noexcept { buf_.reserve(cap); }
 
     explicit StrBuf(String &&initial) noexcept : buf_(loia::move(initial)) {}
 
-    void append(StrView sv) { buf_.append(sv); }
+    void append(StrView sv) noexcept { buf_.append(sv); }
 
-    void append(const char *s, usize n) { buf_.append(s, n); }
+    void append(const char *s, usize n) noexcept { buf_.append(s, n); }
 
     void append(usize, char) = delete;
 
-    void append_repeated(char ch, usize count) { buf_.append_repeated(ch, count); }
+    void append_repeated(char ch, usize count) noexcept { buf_.append_repeated(ch, count); }
 
-    void push_back(char ch) { buf_.push_back(ch); }
+    void push_back(char ch) noexcept { buf_.push_back(ch); }
 
     [[nodiscard]] StrView view() const noexcept [[clang::lifetimebound]] { return buf_.view(); }
 
@@ -38,7 +38,7 @@ struct StrBuf {
 
     void clear() noexcept { buf_.clear(); }
 
-    void reserve(usize cap) { buf_.reserve(cap); }
+    void reserve(usize cap) noexcept { buf_.reserve(cap); }
 
     [[nodiscard]] usize size() const noexcept { return buf_.size(); }
 

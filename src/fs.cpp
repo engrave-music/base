@@ -293,9 +293,8 @@ struct WinDirChild {
 IoResult<u64> remove_all_win32_dir(const Vec<wchar_t> &dir_z) {
     // Open the directory without FILE_SHARE_DELETE and without following reparse points
     // so NTFS prevents another process from replacing it with a junction during descent.
-    WinHandle pinned_dir(CreateFileW(dir_z.data(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    WinHandle pinned_dir(CreateFileW(dir_z.data(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (pinned_dir.value == INVALID_HANDLE_VALUE) {
         const DWORD err = GetLastError();
         if (is_win32_not_found(err)) return u64{0};
@@ -521,7 +520,7 @@ FileStatus status_from_stat(const struct stat &st) noexcept {
 
 #if defined(_WIN32)
 
-IoResult<WideString> to_wide(StrView utf8) {
+IoResult<WideString> to_wide(StrView utf8) noexcept {
     if (has_nul(utf8)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     if (utf8.empty()) return WideString{};
     if (utf8.size() > static_cast<usize>(max_value<int>())) {
@@ -538,7 +537,7 @@ IoResult<WideString> to_wide(StrView utf8) {
     return WideString(loia::move(result));
 }
 
-IoResult<String> from_wide(Span<const wchar_t> wide) {
+IoResult<String> from_wide(Span<const wchar_t> wide) noexcept {
     for (wchar_t ch : wide) {
         if (ch == L'\0') {
             return detail::make_io_error(IoErrorCode::InvalidInput, "wide path contains NUL character");
@@ -558,14 +557,14 @@ IoResult<String> from_wide(Span<const wchar_t> wide) {
     return result;
 }
 
-IoResult<String> from_wide_z(const wchar_t *wide) {
+IoResult<String> from_wide_z(const wchar_t *wide) noexcept {
     if (wide == nullptr) return String{};
     usize len = 0;
     while (wide[len] != L'\0') ++len;
     return from_wide(Span<const wchar_t>(wide, len));
 }
 
-IoResult<WideString> to_native_wide(StrView utf8) {
+IoResult<WideString> to_native_wide(StrView utf8) noexcept {
     auto wide = to_wide(utf8);
     if (!wide) return Unexpected(loia::move(wide.error()));
     if (wide->empty()) return wide;
@@ -602,7 +601,7 @@ File &File::operator=(File &&other) noexcept {
     return *this;
 }
 
-IoResult<File> File::open(StrView path, OpenMode mode) {
+IoResult<File> File::open(StrView path, OpenMode mode) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -650,7 +649,7 @@ IoResult<File> File::open(StrView path, OpenMode mode) {
 #endif
 }
 
-IoResult<usize> File::read(Span<u8> buffer) {
+IoResult<usize> File::read(Span<u8> buffer) noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
     if (buffer.empty()) return usize{0};
 #if defined(_WIN32)
@@ -674,7 +673,7 @@ IoResult<usize> File::read(Span<u8> buffer) {
 #endif
 }
 
-IoResult<usize> File::read_full(Span<u8> buffer) {
+IoResult<usize> File::read_full(Span<u8> buffer) noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
     usize total = 0;
     while (total < buffer.size()) {
@@ -686,7 +685,7 @@ IoResult<usize> File::read_full(Span<u8> buffer) {
     return total;
 }
 
-IoResult<void> File::write_all(Span<const u8> data) {
+IoResult<void> File::write_all(Span<const u8> data) noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
     if (data.empty()) return {};
 #if defined(_WIN32)
@@ -727,7 +726,7 @@ IoResult<void> File::write_all(Span<const u8> data) {
 #endif
 }
 
-IoResult<void> File::seek(u64 offset) {
+IoResult<void> File::seek(u64 offset) noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
     if (offset > static_cast<u64>(max_value<i64>())) {
         return detail::make_io_error(IoErrorCode::InvalidInput, "seek offset out of range");
@@ -747,7 +746,7 @@ IoResult<void> File::seek(u64 offset) {
 #endif
 }
 
-IoResult<u64> File::tell() const {
+IoResult<u64> File::tell() const noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
 #if defined(_WIN32)
     LARGE_INTEGER zero{};
@@ -765,7 +764,7 @@ IoResult<u64> File::tell() const {
 #endif
 }
 
-IoResult<u64> File::size() const {
+IoResult<u64> File::size() const noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
 #if defined(_WIN32)
     LARGE_INTEGER sz{};
@@ -788,12 +787,12 @@ IoResult<u64> File::size() const {
 #endif
 }
 
-IoResult<void> File::flush() {
+IoResult<void> File::flush() noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
     return {};
 }
 
-IoResult<void> File::sync_data() {
+IoResult<void> File::sync_data() noexcept {
     if (!is_open()) return detail::make_io_error(IoErrorCode::InvalidInput, "file is not open");
 #if defined(_WIN32)
     if (!FlushFileBuffers(to_os_handle(handle_))) {
@@ -815,7 +814,7 @@ IoResult<void> File::sync_data() {
 #endif
 }
 
-IoResult<void> File::close() {
+IoResult<void> File::close() noexcept {
     if (!is_open()) return {};
     const uptr raw = loia::exchange(handle_, kInvalidHandle);
 #if defined(_WIN32)
@@ -832,7 +831,7 @@ IoResult<void> File::close() {
 #endif
 }
 
-IoResult<String> current_path() {
+IoResult<String> current_path() noexcept {
 #if defined(_WIN32)
     DWORD needed = GetCurrentDirectoryW(0, nullptr);
     if (needed == 0) return detail::make_win32_error(GetLastError(), "GetCurrentDirectoryW failed");
@@ -862,7 +861,7 @@ IoResult<String> current_path() {
 #endif
 }
 
-IoResult<String> temp_directory_path() {
+IoResult<String> temp_directory_path() noexcept {
 #if defined(_WIN32)
     Vec<wchar_t> buf(static_cast<usize>(MAX_PATH) + 2);
     usize written_len = 0;
@@ -897,7 +896,7 @@ IoResult<String> temp_directory_path() {
 #endif
 }
 
-IoResult<String> absolute(StrView path) {
+IoResult<String> absolute(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -924,7 +923,7 @@ IoResult<String> absolute(StrView path) {
 #endif
 }
 
-IoResult<String> canonical(StrView path) {
+IoResult<String> canonical(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -959,7 +958,7 @@ IoResult<String> canonical(StrView path) {
 #endif
 }
 
-IoResult<String> weakly_canonical(StrView path) {
+IoResult<String> weakly_canonical(StrView path) noexcept {
     if (path.empty()) return String{};
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 
@@ -1060,7 +1059,7 @@ IoResult<String> weakly_canonical(StrView path) {
     return path::lexically_normal(result);
 }
 
-IoResult<String> relative(StrView path, StrView base) {
+IoResult<String> relative(StrView path, StrView base) noexcept {
     auto cp = weakly_canonical(path);
     if (!cp) return Unexpected(loia::move(cp.error()));
     auto cb = weakly_canonical(base);
@@ -1068,7 +1067,7 @@ IoResult<String> relative(StrView path, StrView base) {
     return path::lexically_relative(*cp, *cb);
 }
 
-IoResult<FileStatus> symlink_status(StrView path) {
+IoResult<FileStatus> symlink_status(StrView path) noexcept {
     if (path.empty()) return FileStatus{FileType::NotFound, 0};
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     path = strip_non_root_trailing_seps(path);
@@ -1105,7 +1104,7 @@ IoResult<FileStatus> symlink_status(StrView path) {
 #endif
 }
 
-IoResult<FileStatus> status(StrView path) {
+IoResult<FileStatus> status(StrView path) noexcept {
     if (path.empty()) return FileStatus{FileType::NotFound, 0};
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1174,7 +1173,7 @@ bool is_symlink(StrView path) noexcept {
     return st && st->is_symlink();
 }
 
-IoResult<u64> file_size(StrView path) {
+IoResult<u64> file_size(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1213,7 +1212,7 @@ IoResult<u64> file_size(StrView path) {
 #endif
 }
 
-IoResult<u64> available_space(StrView path) {
+IoResult<u64> available_space(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1242,7 +1241,7 @@ IoResult<u64> available_space(StrView path) {
 #endif
 }
 
-IoResult<i64> last_write_time_sec(StrView path) {
+IoResult<i64> last_write_time_sec(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1275,7 +1274,7 @@ IoResult<i64> last_write_time_sec(StrView path) {
 #endif
 }
 
-IoResult<String> read_symlink(StrView path) {
+IoResult<String> read_symlink(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     path = strip_non_root_trailing_seps(path);
@@ -1370,7 +1369,7 @@ IoResult<String> read_symlink(StrView path) {
 #endif
 }
 
-IoResult<Vec<DirEntry>> list_directory(StrView path) {
+IoResult<Vec<DirEntry>> list_directory(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::NotFound, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     const String generic_dir = path::to_generic(path);
@@ -1471,13 +1470,13 @@ IoResult<Vec<DirEntry>> list_directory(StrView path) {
 #endif
 }
 
-IoResult<bool> is_empty_directory(StrView path) {
+IoResult<bool> is_empty_directory(StrView path) noexcept {
     auto entries = list_directory(path);
     if (!entries) return Unexpected(loia::move(entries.error()));
     return entries->empty();
 }
 
-IoResult<bool> create_directory(StrView path) {
+IoResult<bool> create_directory(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1503,7 +1502,7 @@ IoResult<bool> create_directory(StrView path) {
 #endif
 }
 
-IoResult<bool> create_directories(StrView path) {
+IoResult<bool> create_directories(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 
@@ -1528,7 +1527,7 @@ IoResult<bool> create_directories(StrView path) {
     return create_directory(trimmed);
 }
 
-IoResult<void> create_symlink(StrView target, StrView link_path, bool target_is_directory) {
+IoResult<void> create_symlink(StrView target, StrView link_path, bool target_is_directory) noexcept {
     if (target.empty() || link_path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty symlink path");
     if (has_nul(target) || has_nul(link_path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1566,7 +1565,7 @@ IoResult<void> create_symlink(StrView target, StrView link_path, bool target_is_
 #endif
 }
 
-IoResult<bool> remove(StrView path) {
+IoResult<bool> remove(StrView path) noexcept {
     if (path.empty()) return false;
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     path = strip_non_root_trailing_seps(path);
@@ -1596,7 +1595,7 @@ IoResult<bool> remove(StrView path) {
 #endif
 }
 
-IoResult<u64> remove_all(StrView path) {
+IoResult<u64> remove_all(StrView path) noexcept {
     if (path.empty()) return u64{0};
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     path = strip_non_root_trailing_seps(path);
@@ -1657,7 +1656,7 @@ IoResult<u64> remove_all(StrView path) {
 #endif
 }
 
-IoResult<void> rename(StrView from, StrView to) {
+IoResult<void> rename(StrView from, StrView to) noexcept {
     if (from.empty() || to.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(from) || has_nul(to)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1686,7 +1685,7 @@ IoResult<void> rename(StrView from, StrView to) {
 #endif
 }
 
-IoResult<void> copy_file(StrView from, StrView to, bool overwrite) {
+IoResult<void> copy_file(StrView from, StrView to, bool overwrite) noexcept {
     if (from.empty() || to.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(from) || has_nul(to)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1798,7 +1797,7 @@ IoResult<void> copy_file(StrView from, StrView to, bool overwrite) {
 #endif
 }
 
-IoResult<void> resize_file(StrView path, u64 size) {
+IoResult<void> resize_file(StrView path, u64 size) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     if (size > static_cast<u64>(max_value<i64>())) {
@@ -1829,7 +1828,7 @@ IoResult<void> resize_file(StrView path, u64 size) {
 #endif
 }
 
-IoResult<void> set_read_only(StrView path, bool read_only) {
+IoResult<void> set_read_only(StrView path, bool read_only) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1857,7 +1856,7 @@ IoResult<void> set_read_only(StrView path, bool read_only) {
 #endif
 }
 
-IoResult<void> set_permissions_all(StrView path) {
+IoResult<void> set_permissions_all(StrView path) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
 #if defined(_WIN32)
@@ -1869,7 +1868,7 @@ IoResult<void> set_permissions_all(StrView path) {
 #endif
 }
 
-IoResult<String> read_file_string(StrView path, Optional<u64> max_bytes) {
+IoResult<String> read_file_string(StrView path, Optional<u64> max_bytes) noexcept {
     auto file = File::open(path, OpenMode::Read);
     if (!file) return Unexpected(loia::move(file.error()));
     String result;
@@ -1894,7 +1893,7 @@ IoResult<String> read_file_string(StrView path, Optional<u64> max_bytes) {
     return result;
 }
 
-IoResult<Vec<u8>> read_file_bytes(StrView path, Optional<u64> max_bytes) {
+IoResult<Vec<u8>> read_file_bytes(StrView path, Optional<u64> max_bytes) noexcept {
     auto file = File::open(path, OpenMode::Read);
     if (!file) return Unexpected(loia::move(file.error()));
     Vec<u8> result;
@@ -1919,18 +1918,18 @@ IoResult<Vec<u8>> read_file_bytes(StrView path, Optional<u64> max_bytes) {
     return result;
 }
 
-IoResult<void> write_file_bytes(StrView path, Span<const u8> data) {
+IoResult<void> write_file_bytes(StrView path, Span<const u8> data) noexcept {
     auto file = File::open(path, OpenMode::WriteTruncate);
     if (!file) return Unexpected(loia::move(file.error()));
     if (auto ok = file->write_all(data); !ok) return Unexpected(loia::move(ok.error()));
     return file->close();
 }
 
-IoResult<void> write_file_string(StrView path, StrView data) {
+IoResult<void> write_file_string(StrView path, StrView data) noexcept {
     return write_file_bytes(path, Span<const u8>(reinterpret_cast<const u8 *>(data.data()), data.size()));
 }
 
-IoResult<void> write_file_atomic(StrView path, Span<const u8> data) {
+IoResult<void> write_file_atomic(StrView path, Span<const u8> data) noexcept {
     if (path.empty()) return detail::make_io_error(IoErrorCode::InvalidInput, "empty path");
     if (has_nul(path)) return detail::make_io_error(IoErrorCode::InvalidInput, "path contains NUL byte");
     if (path::filename(path).empty()) {

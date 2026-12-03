@@ -179,8 +179,7 @@ public:
     template <class... Gs>
         requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, const Gs &, Es...>() && ...) &&
                  is_move_assignable_v<variant_type>)
-    constexpr ErrorSet &operator=(const ErrorSet<Gs...> &other) noexcept(
-        (detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...) && is_nothrow_move_assignable_v<variant_type>) {
+    constexpr ErrorSet &operator=(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...)) {
         storage_ = construct_from_subset(other);
         return *this;
     }
@@ -188,16 +187,15 @@ public:
     template <class... Gs>
         requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, Gs &&, Es...>() && ...) &&
                  is_move_assignable_v<variant_type>)
-    constexpr ErrorSet &operator=(ErrorSet<Gs...> &&other) noexcept(
-        (detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...) && is_nothrow_move_assignable_v<variant_type>) {
+    constexpr ErrorSet &operator=(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...)) {
         storage_ = construct_from_subset(loia::move(other));
         return *this;
     }
 
     template <usize I, class... Args>
         requires(I < kSize && is_constructible_v<__type_pack_element<I, Es...>, Args...>)
-    constexpr __type_pack_element<I, Es...> &emplace(Args &&...args) noexcept(
-        noexcept(storage_.template emplace<I>(loia::forward<Args>(args)...))) {
+    constexpr __type_pack_element<I, Es...> &
+    emplace(Args &&...args) noexcept(noexcept(storage_.template emplace<I>(loia::forward<Args>(args)...))) {
         return storage_.template emplace<I>(loia::forward<Args>(args)...);
     }
 
@@ -208,8 +206,6 @@ public:
     }
 
     [[nodiscard]] constexpr usize index() const noexcept { return storage_.index(); }
-
-    [[nodiscard]] constexpr bool valueless_by_exception() const noexcept { return storage_.valueless_by_exception(); }
 
     template <usize I>
         requires(I < kSize)
@@ -446,8 +442,11 @@ public:
     }
 
     [[nodiscard]] constexpr variant_type &as_variant() & noexcept { return storage_; }
+
     [[nodiscard]] constexpr const variant_type &as_variant() const & noexcept { return storage_; }
+
     [[nodiscard]] constexpr variant_type &&as_variant() && noexcept { return loia::move(storage_); }
+
     [[nodiscard]] constexpr const variant_type &&as_variant() const && noexcept { return loia::move(storage_); }
 
     constexpr void swap(ErrorSet &other) noexcept(noexcept(storage_.swap(other.storage_)))
@@ -456,47 +455,46 @@ public:
         storage_.swap(other.storage_);
     }
 
-    friend constexpr bool operator==(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a == b; }
+    friend constexpr bool operator==(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowEqComparable<variant_type>)
     {
         return lhs.storage_ == rhs.storage_;
     }
 
-    friend constexpr bool operator!=(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a == b; }
+    friend constexpr bool operator!=(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowEqComparable<variant_type>)
     {
         return !(lhs == rhs);
     }
 
-    friend constexpr bool operator<(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    friend constexpr bool operator<(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowLtComparable<variant_type>)
     {
         return lhs.storage_ < rhs.storage_;
     }
 
-    friend constexpr bool operator<=(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    friend constexpr bool operator<=(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowLtComparable<variant_type>)
     {
         return !(rhs < lhs);
     }
 
-    friend constexpr bool operator>(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    friend constexpr bool operator>(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowLtComparable<variant_type>)
     {
         return rhs < lhs;
     }
 
-    friend constexpr bool operator>=(const ErrorSet &lhs, const ErrorSet &rhs)
-        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    friend constexpr bool operator>=(const ErrorSet &lhs, const ErrorSet &rhs) noexcept
+        requires(NothrowLtComparable<variant_type>)
     {
         return !(lhs < rhs);
     }
 
 private:
     template <class... Gs>
-    static constexpr variant_type construct_from_subset(const ErrorSet<Gs...> &other) noexcept(
-        (detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...)) {
-        if (other.valueless_by_exception()) __builtin_trap();
+    static constexpr variant_type
+    construct_from_subset(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...)) {
         return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
             using G = __type_pack_element<I, Gs...>;
             constexpr usize kTarget = detail::error_set_target_index<G, const G &, Es...>();
@@ -505,9 +503,8 @@ private:
     }
 
     template <class... Gs>
-    static constexpr variant_type construct_from_subset(ErrorSet<Gs...> &&other) noexcept(
-        (detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...)) {
-        if (other.valueless_by_exception()) __builtin_trap();
+    static constexpr variant_type
+    construct_from_subset(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...)) {
         return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
             using G = __type_pack_element<I, Gs...>;
             constexpr usize kTarget = detail::error_set_target_index<G, G &&, Es...>();
@@ -519,39 +516,27 @@ private:
 };
 
 template <class... Es, class E>
-    requires(detail::variant_type_count_v<E, Es...> == 1 &&
-             requires(const E &a, const E &b) {
-                 { a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator==(const ErrorSet<Es...> &set, const E &err) {
+    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+[[nodiscard]] constexpr bool operator==(const ErrorSet<Es...> &set, const E &err) noexcept {
     const E *p = set.template get_if<E>();
     return p != nullptr && static_cast<bool>(*p == err);
 }
 
 template <class E, class... Es>
-    requires(detail::variant_type_count_v<E, Es...> == 1 &&
-             requires(const E &a, const E &b) {
-                 { a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator==(const E &err, const ErrorSet<Es...> &set) {
+    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+[[nodiscard]] constexpr bool operator==(const E &err, const ErrorSet<Es...> &set) noexcept {
     return set == err;
 }
 
 template <class... Es, class E>
-    requires(detail::variant_type_count_v<E, Es...> == 1 &&
-             requires(const E &a, const E &b) {
-                 { a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator!=(const ErrorSet<Es...> &set, const E &err) {
+    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+[[nodiscard]] constexpr bool operator!=(const ErrorSet<Es...> &set, const E &err) noexcept {
     return !(set == err);
 }
 
 template <class E, class... Es>
-    requires(detail::variant_type_count_v<E, Es...> == 1 &&
-             requires(const E &a, const E &b) {
-                 { a == b } -> ConvertibleTo<bool>;
-             })
-[[nodiscard]] constexpr bool operator!=(const E &err, const ErrorSet<Es...> &set) {
+    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+[[nodiscard]] constexpr bool operator!=(const E &err, const ErrorSet<Es...> &set) noexcept {
     return !(set == err);
 }
 

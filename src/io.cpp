@@ -98,31 +98,31 @@ IoResult<void> write_fd(int fd, Span<const u8> bytes) {
 
 #if defined(_WIN32)
 
-IoResult<void> write_stdout(Span<const u8> bytes) { return write_handle(STD_OUTPUT_HANDLE, bytes); }
+IoResult<void> write_stdout(Span<const u8> bytes) noexcept { return write_handle(STD_OUTPUT_HANDLE, bytes); }
 
-IoResult<void> write_stderr(Span<const u8> bytes) { return write_handle(STD_ERROR_HANDLE, bytes); }
+IoResult<void> write_stderr(Span<const u8> bytes) noexcept { return write_handle(STD_ERROR_HANDLE, bytes); }
 
-IoResult<void> flush_stdout() { return {}; }
+IoResult<void> flush_stdout() noexcept { return {}; }
 
-IoResult<void> flush_stderr() { return {}; }
+IoResult<void> flush_stderr() noexcept { return {}; }
 
-IoResult<void> set_stdout_binary() { return set_fd_binary(stdout, "io::set_stdout_binary"); }
+IoResult<void> set_stdout_binary() noexcept { return set_fd_binary(stdout, "io::set_stdout_binary"); }
 
-IoResult<void> set_stdin_binary() { return set_fd_binary(stdin, "io::set_stdin_binary"); }
+IoResult<void> set_stdin_binary() noexcept { return set_fd_binary(stdin, "io::set_stdin_binary"); }
 
 #else
 
-IoResult<void> write_stdout(Span<const u8> bytes) { return write_fd(STDOUT_FILENO, bytes); }
+IoResult<void> write_stdout(Span<const u8> bytes) noexcept { return write_fd(STDOUT_FILENO, bytes); }
 
-IoResult<void> write_stderr(Span<const u8> bytes) { return write_fd(STDERR_FILENO, bytes); }
+IoResult<void> write_stderr(Span<const u8> bytes) noexcept { return write_fd(STDERR_FILENO, bytes); }
 
-IoResult<void> flush_stdout() { return {}; }
+IoResult<void> flush_stdout() noexcept { return {}; }
 
-IoResult<void> flush_stderr() { return {}; }
+IoResult<void> flush_stderr() noexcept { return {}; }
 
-IoResult<void> set_stdout_binary() { return {}; }
+IoResult<void> set_stdout_binary() noexcept { return {}; }
 
-IoResult<void> set_stdin_binary() { return {}; }
+IoResult<void> set_stdin_binary() noexcept { return {}; }
 
 #endif
 

@@ -639,6 +639,39 @@ concept Copyable = Movable<T> && is_copy_constructible_v<T> && is_copy_assignabl
 template <class T>
 concept Relocatable = is_move_constructible_v<T> && is_destructible_v<T>;
 
+template <class From, class To>
+concept NothrowConvertibleTo = is_nothrow_convertible_v<From, To>;
+
+// loia forbids throwing destructors and throwing move operations across sum types and containers.
+// Immovable types (deleted move ctor/assign) remain allowed in by-value wrappers like Optional,
+// Expected, Variant, and pointer-stable maps.
+template <class T>
+concept NothrowMoveOrImmovable = is_nothrow_destructible_v<T> && (!is_move_constructible_v<T> || is_nothrow_move_constructible_v<T>) &&
+                                 (!is_move_assignable_v<T> || is_nothrow_move_assignable_v<T>);
+
+// Contiguous/rehashable containers relocate elements by move construction + destruction.
+template <class T>
+concept NothrowRelocatable =
+    is_nothrow_destructible_v<T> && is_nothrow_move_constructible_v<T> && (!is_move_assignable_v<T> || is_nothrow_move_assignable_v<T>);
+
+template <class T, class U = T>
+concept NothrowEqComparable = requires(const remove_reference_t<T> &t, const remove_reference_t<U> &u) {
+    { t == u } noexcept -> NothrowConvertibleTo<bool>;
+    { static_cast<bool>(t == u) } noexcept;
+};
+
+template <class T, class U = T>
+concept NothrowLtComparable = requires(const remove_reference_t<T> &t, const remove_reference_t<U> &u) {
+    { t < u } noexcept -> NothrowConvertibleTo<bool>;
+    { static_cast<bool>(t < u) } noexcept;
+};
+
+template <class F, class A, class B = A>
+concept NothrowBinaryPredicate = requires(F &f, A &&a, B &&b) {
+    { f(static_cast<A &&>(a), static_cast<B &&>(b)) } noexcept -> NothrowConvertibleTo<bool>;
+    { static_cast<bool>(f(static_cast<A &&>(a), static_cast<B &&>(b))) } noexcept;
+};
+
 template <class T>
 struct IsTriviallyRelocatable;
 

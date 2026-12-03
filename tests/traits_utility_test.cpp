@@ -301,4 +301,111 @@ TEST(TraitsUtilityTest, IgnoreAndConstructDestroyAt) {
     loia::destroy_at(cp);
 }
 
+TEST(TraitsTest, NothrowContractsConcepts) {
+    struct ThrowingDtor {
+        ~ThrowingDtor() noexcept(false) {}
+    };
+
+    struct ImmovableOk {
+        ImmovableOk() = default;
+        ImmovableOk(const ImmovableOk &) = delete;
+        ImmovableOk(ImmovableOk &&) = delete;
+        ImmovableOk &operator=(const ImmovableOk &) = delete;
+        ImmovableOk &operator=(ImmovableOk &&) = delete;
+        ~ImmovableOk() noexcept = default;
+    };
+
+    struct ThrowingBool {
+        operator bool() const { return true; }
+    };
+
+    struct NothrowBool {
+        operator bool() const noexcept { return true; }
+    };
+
+    struct GoodCmp {
+        int v = 0;
+
+        bool operator==(const GoodCmp &o) const noexcept { return v == o.v; }
+
+        bool operator<(const GoodCmp &o) const noexcept { return v < o.v; }
+    };
+
+    struct ThrowingCmp {
+        int v = 0;
+
+        bool operator==(const ThrowingCmp &o) const { return v == o.v; }
+
+        bool operator<(const ThrowingCmp &o) const { return v < o.v; }
+    };
+
+    struct ThrowingProxyCmp {
+        ThrowingBool operator==(const ThrowingProxyCmp &) const noexcept { return {}; }
+
+        ThrowingBool operator<(const ThrowingProxyCmp &) const noexcept { return {}; }
+    };
+
+    struct GoodPred {
+        bool operator()(int a, int b) const noexcept { return a < b; }
+    };
+
+    struct ThrowingPred {
+        bool operator()(int a, int b) const { return a < b; }
+    };
+
+    struct ThrowingProxyPred {
+        ThrowingBool operator()(int, int) const noexcept { return {}; }
+    };
+
+    struct ExplicitThrowingBoolProxy {
+        operator int() const noexcept { return 1; }
+
+        explicit operator bool() const { return true; }
+    };
+
+    struct ExplicitThrowingBoolCmp {
+        ExplicitThrowingBoolProxy operator==(const ExplicitThrowingBoolCmp &) const noexcept { return {}; }
+
+        ExplicitThrowingBoolProxy operator<(const ExplicitThrowingBoolCmp &) const noexcept { return {}; }
+    };
+
+    struct ExplicitThrowingBoolPred {
+        ExplicitThrowingBoolProxy operator()(int, int) const noexcept { return {}; }
+    };
+
+    static_assert(loia::NothrowConvertibleTo<NothrowBool, bool>);
+    static_assert(!loia::NothrowConvertibleTo<ThrowingBool, bool>);
+    static_assert(loia::NothrowConvertibleTo<ExplicitThrowingBoolProxy, bool>);
+
+    static_assert(loia::NothrowMoveOrImmovable<int>);
+    static_assert(loia::NothrowMoveOrImmovable<MoveOnly>);
+    static_assert(loia::NothrowMoveOrImmovable<ImmovableOk>);
+    static_assert(!loia::NothrowMoveOrImmovable<ThrowingMove>);
+    static_assert(!loia::NothrowMoveOrImmovable<ThrowingDtor>);
+
+    static_assert(loia::NothrowRelocatable<int>);
+    static_assert(loia::NothrowRelocatable<MoveOnly>);
+    static_assert(!loia::NothrowRelocatable<ImmovableOk>);
+    static_assert(!loia::NothrowRelocatable<ThrowingMove>);
+    static_assert(!loia::NothrowRelocatable<ThrowingDtor>);
+
+    static_assert(loia::NothrowEqComparable<int>);
+    static_assert(loia::NothrowEqComparable<GoodCmp>);
+    static_assert(!loia::NothrowEqComparable<ThrowingCmp>);
+    static_assert(!loia::NothrowEqComparable<ThrowingProxyCmp>);
+    static_assert(!loia::NothrowEqComparable<ExplicitThrowingBoolCmp>);
+
+    static_assert(loia::NothrowLtComparable<int>);
+    static_assert(loia::NothrowLtComparable<GoodCmp>);
+    static_assert(!loia::NothrowLtComparable<ThrowingCmp>);
+    static_assert(!loia::NothrowLtComparable<ThrowingProxyCmp>);
+    static_assert(!loia::NothrowLtComparable<ExplicitThrowingBoolCmp>);
+
+    static_assert(loia::NothrowBinaryPredicate<const GoodPred, int>);
+    static_assert(!loia::NothrowBinaryPredicate<const ThrowingPred, int>);
+    static_assert(!loia::NothrowBinaryPredicate<const ThrowingProxyPred, int>);
+    static_assert(!loia::NothrowBinaryPredicate<const ExplicitThrowingBoolPred, int>);
+    SUCCEED();
+}
+
 } // namespace

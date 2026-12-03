@@ -20,10 +20,9 @@ template <class C>
 concept IsTransparent = requires { typename C::is_transparent; };
 
 template <class C, class K, class Key>
-concept TransparentComparable = IsTransparent<C> && !SameAs<remove_cvref_t<Key>, K> && requires(const C &c, const K &k, const Key &key) {
-    { c(k, key) } -> ConvertibleTo<bool>;
-    { c(key, k) } -> ConvertibleTo<bool>;
-};
+concept TransparentComparable =
+    IsTransparent<C> && !SameAs<remove_cvref_t<Key>, K> && NothrowBinaryPredicate<const C, const K &, const Key &> &&
+    NothrowBinaryPredicate<const C, const Key &, const K &>;
 
 template <class K, class Key>
 inline constexpr bool NeedsArithmeticKeyMaterialization =
@@ -61,7 +60,11 @@ struct TransparentStrLess {
 
 template <class K>
 struct KeyLess {
-    [[nodiscard]] constexpr bool operator()(const K &a, const K &b) const noexcept(noexcept(Less{}(a, b))) { return Less{}(a, b); }
+    [[nodiscard]] constexpr bool operator()(const K &a, const K &b) const noexcept
+        requires(NothrowBinaryPredicate<Less, const K &>)
+    {
+        return Less{}(a, b);
+    }
 };
 
 template <class K>
@@ -202,6 +205,10 @@ public:
 
     static_assert(kMaxSlots >= 5 && kMaxSlots <= 63 && (kMaxSlots % 2 == 1), "BTree node capacity must be odd in [5, 63]");
     static_assert(kMinSlots >= 2 && kMaxSlots == 2 * kMinSlots + 1, "BTree kMinSlots invariant");
+    static_assert(NothrowRelocatable<value_type>, "loia::BTree requires nothrow-movable, nothrow-destructible element types");
+    static_assert(NothrowMoveOrImmovable<key_compare>,
+                  "loia::BTree forbids throwing destructors and throwing move operations for comparator");
+    static_assert(NothrowBinaryPredicate<const key_compare, const key_type &>, "loia::BTree requires a noexcept comparator");
 
     struct LeafNode : Node {
         LeafNode() noexcept {}
@@ -362,18 +369,17 @@ public:
         return *this;
     }
 
-    BTree(BTree &&other) noexcept(is_nothrow_move_constructible_v<key_compare>) : comp_(loia::move(other.comp_)) {
+    BTree(BTree &&other) noexcept : comp_(loia::move(other.comp_)) {
         root_ = loia::exchange(other.root_, nullptr);
         leftmost_ = loia::exchange(other.leftmost_, nullptr);
         rightmost_ = loia::exchange(other.rightmost_, nullptr);
         size_ = loia::exchange(other.size_, 0);
     }
 
-    BTree &operator=(BTree &&other) noexcept(is_nothrow_move_constructible_v<key_compare> && is_nothrow_move_assignable_v<key_compare>) {
+    BTree &operator=(BTree &&other) noexcept {
         if (this == loia::addressof(other)) return *this;
-        // Move comparator before detaching storage so a throwing move leaves other intact.
-        key_compare new_comp = loia::move(other.comp_);
         // Detach incoming storage before clearing *this in case other is nested inside *this.
+        key_compare new_comp = loia::move(other.comp_);
         Node *new_root = loia::exchange(other.root_, nullptr);
         Node *new_left = loia::exchange(other.leftmost_, nullptr);
         Node *new_right = loia::exchange(other.rightmost_, nullptr);
@@ -432,56 +438,56 @@ public:
     }
 
     void swap(BTree &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(comp_, other.comp_))) {
+        detail::adl_swap_impl::adl_swap(comp_, other.comp_);
         loia::swap(root_, other.root_);
         loia::swap(leftmost_, other.leftmost_);
         loia::swap(rightmost_, other.rightmost_);
         loia::swap(size_, other.size_);
-        detail::adl_swap_impl::adl_swap(comp_, other.comp_);
     }
 
     template <class Key>
-    [[nodiscard]] iterator lower_bound_mut(const Key &k) {
+    [[nodiscard]] iterator lower_bound_mut(const Key &k) noexcept {
         auto [node, pos] = lower_bound_raw(k);
         return iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator lower_bound_const(const Key &k) const {
+    [[nodiscard]] const_iterator lower_bound_const(const Key &k) const noexcept {
         auto [node, pos] = lower_bound_raw(k);
         return const_iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] iterator upper_bound_mut(const Key &k) {
+    [[nodiscard]] iterator upper_bound_mut(const Key &k) noexcept {
         auto [node, pos] = upper_bound_raw(k);
         return iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator upper_bound_const(const Key &k) const {
+    [[nodiscard]] const_iterator upper_bound_const(const Key &k) const noexcept {
         auto [node, pos] = upper_bound_raw(k);
         return const_iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] iterator find_mut(const Key &k) {
+    [[nodiscard]] iterator find_mut(const Key &k) noexcept {
         auto [node, pos] = find_raw(k);
         return iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator find_const(const Key &k) const {
+    [[nodiscard]] const_iterator find_const(const Key &k) const noexcept {
         auto [node, pos] = find_raw(k);
         return const_iterator(node, pos);
     }
 
     template <class Key>
-    [[nodiscard]] bool contains_key(const Key &k) const {
+    [[nodiscard]] bool contains_key(const Key &k) const noexcept {
         return find_const(k) != end();
     }
 
     template <class Key>
-    [[nodiscard]] usize count_key(const Key &k) const {
+    [[nodiscard]] usize count_key(const Key &k) const noexcept {
         if constexpr (!is_multi) {
             return contains_key(k) ? 1 : 0;
         } else {
@@ -495,7 +501,7 @@ public:
     }
 
     template <class Key>
-    [[nodiscard]] Pair<iterator, iterator> equal_range_mut(const Key &k) {
+    [[nodiscard]] Pair<iterator, iterator> equal_range_mut(const Key &k) noexcept {
         if constexpr (!is_multi) {
             iterator it = lower_bound_mut(k);
             if (it != end() && !less_keys(k, Params::key_of(*it))) {
@@ -510,7 +516,7 @@ public:
     }
 
     template <class Key>
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_const(const Key &k) const {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_const(const Key &k) const noexcept {
         if constexpr (!is_multi) {
             const_iterator it = lower_bound_const(k);
             if (it != end() && !less_keys(k, Params::key_of(*it))) {
@@ -524,7 +530,7 @@ public:
         }
     }
 
-    Pair<iterator, bool> insert_unique(value_type &&val) {
+    Pair<iterator, bool> insert_unique(value_type &&val) noexcept {
         const key_type &k = Params::key_of(val);
         if (root_ == nullptr) {
             return Pair<iterator, bool>{insert_into_empty(loia::move(val)), true};
@@ -542,7 +548,7 @@ public:
         }
     }
 
-    iterator insert_multi(value_type &&val) {
+    iterator insert_multi(value_type &&val) noexcept {
         const key_type &k = Params::key_of(val);
         if (root_ == nullptr) {
             return insert_into_empty(loia::move(val));
@@ -557,7 +563,7 @@ public:
         }
     }
 
-    iterator insert_hint_unique(const_iterator hint, value_type &&val) {
+    iterator insert_hint_unique(const_iterator hint, value_type &&val) noexcept {
         if (root_ == nullptr) {
             return insert_into_empty(loia::move(val));
         }
@@ -596,7 +602,7 @@ public:
         return insert_unique(loia::move(val)).first;
     }
 
-    iterator insert_hint_multi(const_iterator hint, value_type &&val) {
+    iterator insert_hint_multi(const_iterator hint, value_type &&val) noexcept {
         if (root_ == nullptr) {
             return insert_into_empty(loia::move(val));
         }
@@ -682,7 +688,7 @@ public:
         return try_emplace_unique(k, loia::forward<MakeValueFn>(make_value)).first;
     }
 
-    iterator erase_pos(const_iterator it) {
+    iterator erase_pos(const_iterator it) noexcept {
         detail::debug_assert(it.node_ != nullptr && it.pos_ < it.node_->count);
         Node *node = const_cast<Node *>(it.node_);
         const u16 pos = it.pos_;
@@ -745,7 +751,7 @@ public:
         return c_node != nullptr ? iterator(c_node, c_pos) : end();
     }
 
-    iterator erase_range(const_iterator first, const_iterator last) {
+    iterator erase_range(const_iterator first, const_iterator last) noexcept {
         if (first == last) {
             return iterator(const_cast<Node *>(first.node_), first.pos_);
         }
@@ -765,7 +771,7 @@ public:
     }
 
     template <class Key>
-    usize erase_key(const Key &k) {
+    usize erase_key(const Key &k) noexcept {
         if constexpr (!is_multi) {
             iterator it = find_mut(k);
             if (it == end()) return 0;
@@ -800,7 +806,7 @@ public:
         return removed;
     }
 
-    void merge_unique(BTree &source) {
+    void merge_unique(BTree &source) noexcept {
         if (this == loia::addressof(source)) return;
         const_iterator it = source.begin();
         while (it != source.end()) {
@@ -833,7 +839,7 @@ public:
         }
     }
 
-    void merge_multi(BTree &source) {
+    void merge_multi(BTree &source) noexcept {
         if (this == loia::addressof(source)) return;
         const_iterator it = source.begin();
         while (it != source.end()) {
@@ -857,32 +863,32 @@ public:
         }
     }
 
-    [[nodiscard]] bool equals(const BTree &other) const {
+    [[nodiscard]] bool equals(const BTree &other) const noexcept {
         if (size_ != other.size_) return false;
         const_iterator a = begin();
         const_iterator b = other.begin();
         const const_iterator a_end = end();
         for (; a != a_end; ++a, ++b) {
-            if (!(*a == *b)) return false;
+            if (!static_cast<bool>(*a == *b)) return false;
         }
         return true;
     }
 
-    [[nodiscard]] bool less_than(const BTree &other) const {
+    [[nodiscard]] bool less_than(const BTree &other) const noexcept {
         const_iterator a = begin();
         const_iterator b = other.begin();
         const const_iterator a_end = end();
         const const_iterator b_end = other.end();
         for (; a != a_end && b != b_end; ++a, ++b) {
-            if (*a < *b) return true;
-            if (*b < *a) return false;
+            if (static_cast<bool>(*a < *b)) return true;
+            if (static_cast<bool>(*b < *a)) return false;
         }
         return a == a_end && b != b_end;
     }
 
 private:
     template <class A, class B>
-    [[nodiscard]] bool less_keys(const A &a, const B &b) const {
+    [[nodiscard]] bool less_keys(const A &a, const B &b) const noexcept {
         return static_cast<bool>(comp_(a, b));
     }
 
@@ -934,9 +940,7 @@ private:
         }
     }
 
-    static void relocate_slots_forward(Node *src, u16 src_from, u16 count, Node *dst,
-                                       u16 dst_from) noexcept(TriviallyRelocatable<value_type> ||
-                                                              is_nothrow_move_constructible_v<value_type>) {
+    static void relocate_slots_forward(Node *src, u16 src_from, u16 count, Node *dst, u16 dst_from) noexcept {
         if (count == 0) return;
         if (src == dst && src_from == dst_from) return;
         if constexpr (TriviallyRelocatable<value_type>) {
@@ -949,9 +953,7 @@ private:
         }
     }
 
-    static void relocate_slots_backward(Node *src, u16 src_from, u16 count, Node *dst,
-                                        u16 dst_from) noexcept(TriviallyRelocatable<value_type> ||
-                                                               is_nothrow_move_constructible_v<value_type>) {
+    static void relocate_slots_backward(Node *src, u16 src_from, u16 count, Node *dst, u16 dst_from) noexcept {
         if (count == 0) return;
         if (src == dst && src_from == dst_from) return;
         if constexpr (TriviallyRelocatable<value_type>) {
@@ -983,7 +985,7 @@ private:
         ch->pos_in_parent = idx;
     }
 
-    static Node *alloc_leaf() {
+    static Node *alloc_leaf() noexcept {
         void *mem = loia::alloc_bytes(sizeof(LeafNode), alignof(LeafNode));
         if (!mem) loia::oom_abort();
         LeafNode *n = loia::construct_at(static_cast<LeafNode *>(mem));
@@ -991,7 +993,7 @@ private:
         return n;
     }
 
-    static Node *alloc_internal() {
+    static Node *alloc_internal() noexcept {
         void *mem = loia::alloc_bytes(sizeof(InternalNode), alignof(InternalNode));
         if (!mem) loia::oom_abort();
         InternalNode *n = loia::construct_at(static_cast<InternalNode *>(mem));
@@ -1077,7 +1079,7 @@ private:
     }
 
     template <class Key>
-    [[nodiscard]] u16 node_lower_bound(const Node *n, const Key &k) const {
+    [[nodiscard]] u16 node_lower_bound(const Node *n, const Key &k) const noexcept {
         u16 lo = 0;
         u16 hi = n->count;
         while (lo < hi) {
@@ -1092,7 +1094,7 @@ private:
     }
 
     template <class Key>
-    [[nodiscard]] u16 node_upper_bound(const Node *n, const Key &k) const {
+    [[nodiscard]] u16 node_upper_bound(const Node *n, const Key &k) const noexcept {
         u16 lo = 0;
         u16 hi = n->count;
         while (lo < hi) {
@@ -1107,7 +1109,7 @@ private:
     }
 
     template <class Key>
-    [[nodiscard]] Pair<Node *, u16> lower_bound_raw(const Key &k) const {
+    [[nodiscard]] Pair<Node *, u16> lower_bound_raw(const Key &k) const noexcept {
         Node *cur = root_;
         Node *best_node = rightmost_;
         u16 best_pos = rightmost_ ? rightmost_->count : u16{0};
@@ -1129,7 +1131,7 @@ private:
     }
 
     template <class Key>
-    [[nodiscard]] Pair<Node *, u16> upper_bound_raw(const Key &k) const {
+    [[nodiscard]] Pair<Node *, u16> upper_bound_raw(const Key &k) const noexcept {
         Node *cur = root_;
         Node *best_node = rightmost_;
         u16 best_pos = rightmost_ ? rightmost_->count : u16{0};
@@ -1146,7 +1148,7 @@ private:
     }
 
     template <class Key>
-    [[nodiscard]] Pair<Node *, u16> find_raw(const Key &k) const {
+    [[nodiscard]] Pair<Node *, u16> find_raw(const Key &k) const noexcept {
         if constexpr (!is_multi) {
             Node *cur = root_;
             while (cur != nullptr) {
@@ -1167,11 +1169,9 @@ private:
         }
     }
 
-    iterator insert_into_empty(value_type &&val) {
+    iterator insert_into_empty(value_type &&val) noexcept {
         Node *leaf = alloc_leaf();
-        auto guard = loia::make_defer([leaf]() noexcept { free_node(leaf); });
         construct_slot(leaf, 0, loia::move(val));
-        guard.dismiss();
         leaf->count = 1;
         root_ = leaf;
         leftmost_ = leaf;
@@ -1180,63 +1180,25 @@ private:
         return iterator(leaf, 0);
     }
 
-    void insert_slot_nonfull_leaf(Node *leaf, u16 pos, value_type &&val) {
+    void insert_slot_nonfull_leaf(Node *leaf, u16 pos, value_type &&val) noexcept {
         detail::debug_assert(leaf->is_leaf && leaf->count < kMaxSlots && pos <= leaf->count);
         const u16 old_count = leaf->count;
         const u16 tail = static_cast<u16>(old_count - pos);
-        if constexpr (is_nothrow_move_constructible_v<value_type>) {
-            if (tail > 0) {
-                relocate_slots_backward(leaf, pos, tail, leaf, static_cast<u16>(pos + 1));
-            }
-            construct_slot(leaf, pos, loia::move(val));
-            leaf->count = static_cast<u16>(old_count + 1);
-        } else {
-            u16 hole = old_count;
-            auto guard = loia::make_defer([&]() noexcept {
-                if (hole < old_count) {
-                    destroy_slots(leaf, static_cast<u16>(hole + 1), static_cast<u16>(old_count - hole));
-                    leaf->count = hole;
-                }
-            });
-            for (u16 i = old_count; i > pos; --i) {
-                construct_slot(leaf, i, loia::move(slot_ref(leaf, static_cast<u16>(i - 1))));
-                destroy_slot(leaf, static_cast<u16>(i - 1));
-                hole = static_cast<u16>(i - 1);
-            }
-            construct_slot(leaf, pos, loia::move(val));
-            guard.dismiss();
-            leaf->count = static_cast<u16>(old_count + 1);
+        if (tail > 0) {
+            relocate_slots_backward(leaf, pos, tail, leaf, static_cast<u16>(pos + 1));
         }
+        construct_slot(leaf, pos, loia::move(val));
+        leaf->count = static_cast<u16>(old_count + 1);
     }
 
-    void insert_slot_nonfull_internal(Node *node, u16 pos, value_type &&sep, Node *right_child) {
+    void insert_slot_nonfull_internal(Node *node, u16 pos, value_type &&sep, Node *right_child) noexcept {
         detail::debug_assert(!node->is_leaf && node->count < kMaxSlots && pos <= node->count);
         const u16 old_count = node->count;
         const u16 tail = static_cast<u16>(old_count - pos);
-        if constexpr (is_nothrow_move_constructible_v<value_type>) {
-            if (tail > 0) {
-                relocate_slots_backward(node, pos, tail, node, static_cast<u16>(pos + 1));
-            }
-            construct_slot(node, pos, loia::move(sep));
-        } else {
-            u16 hole = old_count;
-            auto guard = loia::make_defer([&]() noexcept {
-                if (hole < old_count) {
-                    destroy_slots(node, static_cast<u16>(hole + 1), static_cast<u16>(old_count - hole));
-                    for (u16 i = static_cast<u16>(hole + 1); i <= old_count; ++i) {
-                        destroy_subtree(child_mut(node, i));
-                    }
-                    node->count = hole;
-                }
-            });
-            for (u16 i = old_count; i > pos; --i) {
-                construct_slot(node, i, loia::move(slot_ref(node, static_cast<u16>(i - 1))));
-                destroy_slot(node, static_cast<u16>(i - 1));
-                hole = static_cast<u16>(i - 1);
-            }
-            construct_slot(node, pos, loia::move(sep));
-            guard.dismiss();
+        if (tail > 0) {
+            relocate_slots_backward(node, pos, tail, node, static_cast<u16>(pos + 1));
         }
+        construct_slot(node, pos, loia::move(sep));
         Node **ch = children_mut(node);
         for (u16 i = old_count; i > pos; --i) {
             set_child(node, static_cast<u16>(i + 1), ch[i]);
@@ -1245,72 +1207,22 @@ private:
         node->count = static_cast<u16>(old_count + 1);
     }
 
-    iterator insert_at_leaf(Node *leaf, u16 pos, value_type &&val) {
+    iterator insert_at_leaf(Node *leaf, u16 pos, value_type &&val) noexcept {
         detail::debug_assert(leaf->is_leaf && pos <= leaf->count);
         if (leaf->count < kMaxSlots) {
-            auto unwind = loia::make_defer([&]() noexcept {
-                if constexpr (!is_nothrow_move_constructible_v<value_type>) {
-                    if (leaf == root_ && leaf->count == 0) {
-                        free_node(leaf);
-                        root_ = nullptr;
-                        leftmost_ = nullptr;
-                        rightmost_ = nullptr;
-                        size_ = 0;
-                    } else {
-                        size_ = recount_subtree(root_);
-                    }
-                }
-            });
             insert_slot_nonfull_leaf(leaf, pos, loia::move(val));
-            unwind.dismiss();
             ++size_;
             return iterator(leaf, pos);
         }
         // Split full leaf: left keeps [0..kMinSlots), median = [kMinSlots], right gets [kMinSlots+1..kMaxSlots).
         Node *right = alloc_leaf();
         constexpr u16 kMid = static_cast<u16>(kMinSlots);
-        u16 right_live = 0;
-        u16 leaf_relocated = 0;
-        bool median_taken = false;
-        bool split_committed = false;
-        auto right_guard = loia::make_defer([&]() noexcept {
-            if (split_committed) {
-                destroy_slots(right, 0, right->count);
-                free_node(right);
-            } else {
-                destroy_slots(right, 0, right_live);
-                free_node(right);
-                if (median_taken) {
-                    const u16 rem_start = static_cast<u16>(kMid + 1 + leaf_relocated);
-                    const u16 rem_count = static_cast<u16>(kMaxSlots - rem_start);
-                    destroy_slots(leaf, rem_start, rem_count);
-                    leaf->count = kMid;
-                }
-            }
-            if constexpr (!is_nothrow_move_constructible_v<value_type>) {
-                size_ = recount_subtree(root_);
-            }
-        });
 
         Optional<value_type> median(in_place, loia::move(slot_ref(leaf, kMid)));
         destroy_slot(leaf, kMid);
-        median_taken = true;
-
-        if constexpr (TriviallyRelocatable<value_type>) {
-            relocate_slots_forward(leaf, static_cast<u16>(kMid + 1), kMid, right, 0);
-            right_live = kMid;
-            leaf_relocated = kMid;
-        } else {
-            for (u16 i = 0; i < kMid; ++i) {
-                construct_slot(right, i, loia::move(slot_ref(leaf, static_cast<u16>(kMid + 1 + i))));
-                ++right_live;
-                destroy_slot(leaf, static_cast<u16>(kMid + 1 + i));
-                ++leaf_relocated;
-            }
-        }
+        relocate_slots_forward(leaf, static_cast<u16>(kMid + 1), kMid, right, 0);
         leaf->count = kMid;
         right->count = kMid;
-        split_committed = true;
 
         Node *target_leaf = nullptr;
         u16 target_pos = 0;
@@ -1324,7 +1236,6 @@ private:
         insert_slot_nonfull_leaf(target_leaf, target_pos, loia::move(val));
 
         // Ancestor splits never move slots inside leaf or right, so (target_leaf, target_pos) remains valid.
-        right_guard.dismiss();
         insert_into_parent(leaf, median, right);
         if (rightmost_ == leaf) {
             rightmost_ = right;
@@ -1333,84 +1244,33 @@ private:
         return iterator(target_leaf, target_pos);
     }
 
-    void insert_into_parent(Node *left, Optional<value_type> &sep, Node *right) {
-        auto orphan_guard = loia::make_defer([&]() noexcept {
-            if (right != nullptr) {
-                destroy_subtree(right);
-            }
-            if (root_ != nullptr) {
-                leftmost_ = leftmost_of(root_);
-                rightmost_ = rightmost_of(root_);
-                size_ = recount_subtree(root_);
-            }
-        });
+    void insert_into_parent(Node *left, Optional<value_type> &sep, Node *right) noexcept {
         for (;;) {
             Node *parent = left->parent;
             if (parent == nullptr) {
                 Node *new_root = alloc_internal();
-                auto root_guard = loia::make_defer([new_root]() noexcept { free_node(new_root); });
                 construct_slot(new_root, 0, loia::move(*sep));
-                root_guard.dismiss();
                 new_root->count = 1;
                 set_child(new_root, 0, left);
                 set_child(new_root, 1, right);
-                right = nullptr;
                 root_ = new_root;
-                orphan_guard.dismiss();
                 return;
             }
             const u16 ins_idx = left->pos_in_parent;
             if (parent->count < kMaxSlots) {
                 insert_slot_nonfull_internal(parent, ins_idx, loia::move(*sep), right);
-                right = nullptr;
-                orphan_guard.dismiss();
                 return;
             }
             // Split full internal parent node.
             Node *new_right = alloc_internal();
             constexpr u16 kMid = static_cast<u16>(kMinSlots);
-            u16 new_right_slots = 0;
-            u16 parent_relocated = 0;
-            bool median_taken = false;
-            bool children_moved = false;
-            auto split_guard = loia::make_defer([&]() noexcept {
-                if (children_moved) {
-                    destroy_subtree(new_right);
-                    return;
-                }
-                destroy_slots(new_right, 0, new_right_slots);
-                free_node(new_right);
-                if (median_taken) {
-                    const u16 rem_start = static_cast<u16>(kMid + 1 + parent_relocated);
-                    const u16 rem_count = static_cast<u16>(kMaxSlots - rem_start);
-                    destroy_slots(parent, rem_start, rem_count);
-                    for (u16 i = static_cast<u16>(kMid + 1); i <= kMaxSlots; ++i) {
-                        destroy_subtree(child_mut(parent, i));
-                    }
-                    parent->count = kMid;
-                }
-            });
 
             Optional<value_type> parent_median(in_place, loia::move(slot_ref(parent, kMid)));
             destroy_slot(parent, kMid);
-            median_taken = true;
-
-            if constexpr (TriviallyRelocatable<value_type>) {
-                relocate_slots_forward(parent, static_cast<u16>(kMid + 1), kMid, new_right, 0);
-                new_right_slots = kMid;
-                parent_relocated = kMid;
-            } else {
-                for (u16 i = 0; i < kMid; ++i) {
-                    construct_slot(new_right, i, loia::move(slot_ref(parent, static_cast<u16>(kMid + 1 + i))));
-                    ++new_right_slots;
-                    destroy_slot(parent, static_cast<u16>(kMid + 1 + i));
-                    ++parent_relocated;
-                }
-            }
+            relocate_slots_forward(parent, static_cast<u16>(kMid + 1), kMid, new_right, 0);
             for (u16 i = 0; i <= kMid; ++i) {
                 set_child(new_right, i, child_mut(parent, static_cast<u16>(kMid + 1 + i)));
             }
-            children_moved = true;
             parent->count = kMid;
             new_right->count = kMid;
 
@@ -1420,18 +1280,15 @@ private:
                 const u16 r_idx = static_cast<u16>(ins_idx - (kMid + 1));
                 insert_slot_nonfull_internal(new_right, r_idx, loia::move(*sep), right);
             }
-            right = nullptr;
 
             // Destroy + move-construct sep so non-assignable value_type works across multi-level splits.
             sep.emplace(loia::move(*parent_median));
-            split_guard.dismiss();
             left = parent;
             right = new_right;
         }
     }
 
-    void borrow_from_left(Node *parent, u16 idx, Node *&c_node,
-                          u16 &c_pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
+    void borrow_from_left(Node *parent, u16 idx, Node *&c_node, u16 &c_pos) noexcept {
         Node *left = child_mut(parent, static_cast<u16>(idx - 1));
         Node *cur = child_mut(parent, idx);
 
@@ -1463,8 +1320,7 @@ private:
         --left->count;
     }
 
-    void borrow_from_right(Node *parent, u16 idx, Node *&c_node,
-                           u16 &c_pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
+    void borrow_from_right(Node *parent, u16 idx, Node *&c_node, u16 &c_pos) noexcept {
         Node *cur = child_mut(parent, idx);
         Node *right = child_mut(parent, static_cast<u16>(idx + 1));
 
@@ -1498,8 +1354,7 @@ private:
         --right->count;
     }
 
-    void merge_children(Node *parent, u16 left_idx, Node *&c_node,
-                        u16 &c_pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
+    void merge_children(Node *parent, u16 left_idx, Node *&c_node, u16 &c_pos) noexcept {
         Node *left = child_mut(parent, left_idx);
         Node *right = child_mut(parent, static_cast<u16>(left_idx + 1));
         const u16 old_left = left->count;
@@ -1545,8 +1400,7 @@ private:
         free_node(right);
     }
 
-    void rebalance_after_erase(Node *cur, Node *&c_node,
-                               u16 &c_pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
+    void rebalance_after_erase(Node *cur, Node *&c_node, u16 &c_pos) noexcept {
         while (cur != root_ && cur->count < kMinSlots) {
             Node *parent = cur->parent;
             const u16 idx = cur->pos_in_parent;
@@ -1614,7 +1468,9 @@ public:
     struct value_compare {
         Compare comp{};
 
-        constexpr bool operator()(const value_type &a, const value_type &b) const { return static_cast<bool>(comp(a.first, b.first)); }
+        constexpr bool operator()(const value_type &a, const value_type &b) const noexcept {
+            return static_cast<bool>(comp(a.first, b.first));
+        }
     };
 
     constexpr BTreeMap() noexcept(is_nothrow_default_constructible_v<Compare>)
@@ -1647,8 +1503,8 @@ public:
     BTreeMap &operator=(const BTreeMap &)
         requires(is_copy_constructible_v<value_type> && is_copy_constructible_v<Compare>)
     = default;
-    BTreeMap(BTreeMap &&) noexcept(is_nothrow_move_constructible_v<Compare>) = default;
-    BTreeMap &operator=(BTreeMap &&) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) = default;
+    BTreeMap(BTreeMap &&) noexcept = default;
+    BTreeMap &operator=(BTreeMap &&) noexcept = default;
     ~BTreeMap() noexcept = default;
 
     [[nodiscard]] iterator begin() noexcept [[clang::lifetimebound]] { return tree_.begin(); }
@@ -1687,95 +1543,95 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return value_compare{tree_.comp()}; }
 
-    [[nodiscard]] iterator lower_bound(const K &k) [[clang::lifetimebound]] { return tree_.lower_bound_mut(k); }
+    [[nodiscard]] iterator lower_bound(const K &k) noexcept [[clang::lifetimebound]] { return tree_.lower_bound_mut(k); }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator lower_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator lower_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_const(k);
     }
 
-    [[nodiscard]] iterator upper_bound(const K &k) [[clang::lifetimebound]] { return tree_.upper_bound_mut(k); }
+    [[nodiscard]] iterator upper_bound(const K &k) noexcept [[clang::lifetimebound]] { return tree_.upper_bound_mut(k); }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator upper_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator upper_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_const(k);
     }
 
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) [[clang::lifetimebound]] { return tree_.equal_range_mut(k); }
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) noexcept [[clang::lifetimebound]] { return tree_.equal_range_mut(k); }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
-    [[nodiscard]] iterator find(const K &k) [[clang::lifetimebound]] { return tree_.find_mut(k); }
+    [[nodiscard]] iterator find(const K &k) noexcept [[clang::lifetimebound]] { return tree_.find_mut(k); }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return tree_.find_const(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.find_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator find(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator find(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.find_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.find_const(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return tree_.contains_key(k); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return tree_.contains_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return tree_.contains_key(k);
     }
 
-    [[nodiscard]] usize count(const K &k) const { return tree_.count_key(k); }
+    [[nodiscard]] usize count(const K &k) const noexcept { return tree_.count_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return tree_.count_key(k);
     }
 
-    [[nodiscard]] V &at(const K &k) [[clang::lifetimebound]] {
+    [[nodiscard]] V &at(const K &k) noexcept [[clang::lifetimebound]] {
         iterator it = tree_.find_mut(k);
         if (it == end()) __builtin_trap();
         return it->second;
     }
 
-    [[nodiscard]] const V &at(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const V &at(const K &k) const noexcept [[clang::lifetimebound]] {
         const_iterator it = tree_.find_const(k);
         if (it == end()) __builtin_trap();
         return it->second;
@@ -1783,7 +1639,7 @@ public:
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] V &at(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] V &at(const Key &k) noexcept [[clang::lifetimebound]] {
         iterator it = tree_.find_mut(k);
         if (it == end()) __builtin_trap();
         return it->second;
@@ -1791,19 +1647,19 @@ public:
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const V &at(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const V &at(const Key &k) const noexcept [[clang::lifetimebound]] {
         const_iterator it = tree_.find_const(k);
         if (it == end()) __builtin_trap();
         return it->second;
     }
 
-    [[nodiscard]] Optional<V &> get(const K &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<V &> get(const K &k) noexcept [[clang::lifetimebound]] {
         iterator it = tree_.find_mut(k);
         if (it == end()) return nullopt;
         return it->second;
     }
 
-    [[nodiscard]] Optional<const V &> get(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<const V &> get(const K &k) const noexcept [[clang::lifetimebound]] {
         const_iterator it = tree_.find_const(k);
         if (it == end()) return nullopt;
         return it->second;
@@ -1811,7 +1667,7 @@ public:
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Optional<V &> get(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<V &> get(const Key &k) noexcept [[clang::lifetimebound]] {
         iterator it = tree_.find_mut(k);
         if (it == end()) return nullopt;
         return it->second;
@@ -1819,7 +1675,7 @@ public:
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Optional<const V &> get(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<const V &> get(const Key &k) const noexcept [[clang::lifetimebound]] {
         const_iterator it = tree_.find_const(k);
         if (it == end()) return nullopt;
         return it->second;
@@ -1851,7 +1707,7 @@ public:
         return tree_.insert_unique(loia::move(staged));
     }
 
-    Pair<iterator, bool> insert(value_type &&val)
+    Pair<iterator, bool> insert(value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
         value_type staged(loia::move(val));
@@ -1872,7 +1728,7 @@ public:
         return tree_.insert_hint_unique(hint, loia::move(staged));
     }
 
-    iterator insert(const_iterator hint, value_type &&val)
+    iterator insert(const_iterator hint, value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
         value_type staged(loia::move(val));
@@ -2070,18 +1926,18 @@ public:
         }
     }
 
-    iterator erase(iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(const_iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) { return tree_.erase_range(first, last); }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return tree_.erase_range(first, last); }
 
-    usize erase(const K &k) { return tree_.erase_key(k); }
+    usize erase(const K &k) noexcept { return tree_.erase_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, iterator> &&
                  !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return tree_.erase_key(k);
     }
 
@@ -2090,21 +1946,45 @@ public:
         return tree_.erase_if_pred(pred);
     }
 
-    void merge(BTreeMap &source) { tree_.merge_unique(source.tree_); }
+    void merge(BTreeMap &source) noexcept { tree_.merge_unique(source.tree_); }
 
     void swap(BTreeMap &other) noexcept(noexcept(tree_.swap(other.tree_))) { tree_.swap(other.tree_); }
 
-    friend bool operator==(const BTreeMap &lhs, const BTreeMap &rhs) { return lhs.tree_.equals(rhs.tree_); }
+    friend bool operator==(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator!=(const BTreeMap &lhs, const BTreeMap &rhs) { return !lhs.tree_.equals(rhs.tree_); }
+    friend bool operator!=(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return !lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator<(const BTreeMap &lhs, const BTreeMap &rhs) { return lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator<(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.tree_.less_than(rhs.tree_);
+    }
 
-    friend bool operator<=(const BTreeMap &lhs, const BTreeMap &rhs) { return !rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator<=(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>(const BTreeMap &lhs, const BTreeMap &rhs) { return rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator>(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>=(const BTreeMap &lhs, const BTreeMap &rhs) { return !lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator>=(const BTreeMap &lhs, const BTreeMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !lhs.tree_.less_than(rhs.tree_);
+    }
 
 private:
     Impl tree_{};
@@ -2169,8 +2049,8 @@ public:
     BTreeSet &operator=(const BTreeSet &)
         requires(is_copy_constructible_v<K> && is_copy_constructible_v<Compare>)
     = default;
-    BTreeSet(BTreeSet &&) noexcept(is_nothrow_move_constructible_v<Compare>) = default;
-    BTreeSet &operator=(BTreeSet &&) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) = default;
+    BTreeSet(BTreeSet &&) noexcept = default;
+    BTreeSet &operator=(BTreeSet &&) noexcept = default;
     ~BTreeSet() noexcept = default;
 
     [[nodiscard]] const_iterator begin() const noexcept [[clang::lifetimebound]] { return tree_.begin(); }
@@ -2201,53 +2081,53 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return tree_.comp(); }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_const(k);
     }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_const(k);
     }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return tree_.find_const(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.find_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.find_const(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return tree_.contains_key(k); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return tree_.contains_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return tree_.contains_key(k);
     }
 
-    [[nodiscard]] usize count(const K &k) const { return tree_.count_key(k); }
+    [[nodiscard]] usize count(const K &k) const noexcept { return tree_.count_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return tree_.count_key(k);
     }
 
@@ -2258,7 +2138,7 @@ public:
         return tree_.insert_unique(loia::move(staged));
     }
 
-    Pair<iterator, bool> insert(K &&val)
+    Pair<iterator, bool> insert(K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
         K staged(loia::move(val));
@@ -2272,7 +2152,7 @@ public:
         return tree_.insert_hint_unique(hint, loia::move(staged));
     }
 
-    iterator insert(const_iterator hint, K &&val)
+    iterator insert(const_iterator hint, K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
         K staged(loia::move(val));
@@ -2302,15 +2182,15 @@ public:
         return tree_.insert_hint_unique(hint, loia::move(staged));
     }
 
-    iterator erase(const_iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(const_iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) { return tree_.erase_range(first, last); }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return tree_.erase_range(first, last); }
 
-    usize erase(const K &k) { return tree_.erase_key(k); }
+    usize erase(const K &k) noexcept { return tree_.erase_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return tree_.erase_key(k);
     }
 
@@ -2319,21 +2199,45 @@ public:
         return tree_.erase_if_pred(pred);
     }
 
-    void merge(BTreeSet &source) { tree_.merge_unique(source.tree_); }
+    void merge(BTreeSet &source) noexcept { tree_.merge_unique(source.tree_); }
 
     void swap(BTreeSet &other) noexcept(noexcept(tree_.swap(other.tree_))) { tree_.swap(other.tree_); }
 
-    friend bool operator==(const BTreeSet &lhs, const BTreeSet &rhs) { return lhs.tree_.equals(rhs.tree_); }
+    friend bool operator==(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator!=(const BTreeSet &lhs, const BTreeSet &rhs) { return !lhs.tree_.equals(rhs.tree_); }
+    friend bool operator!=(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return !lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator<(const BTreeSet &lhs, const BTreeSet &rhs) { return lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator<(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.tree_.less_than(rhs.tree_);
+    }
 
-    friend bool operator<=(const BTreeSet &lhs, const BTreeSet &rhs) { return !rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator<=(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>(const BTreeSet &lhs, const BTreeSet &rhs) { return rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator>(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>=(const BTreeSet &lhs, const BTreeSet &rhs) { return !lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator>=(const BTreeSet &lhs, const BTreeSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !lhs.tree_.less_than(rhs.tree_);
+    }
 
 private:
     Impl tree_{};
@@ -2371,7 +2275,9 @@ public:
     struct value_compare {
         Compare comp{};
 
-        constexpr bool operator()(const value_type &a, const value_type &b) const { return static_cast<bool>(comp(a.first, b.first)); }
+        constexpr bool operator()(const value_type &a, const value_type &b) const noexcept {
+            return static_cast<bool>(comp(a.first, b.first));
+        }
     };
 
     constexpr BTreeMultiMap() noexcept(is_nothrow_default_constructible_v<Compare>)
@@ -2404,9 +2310,8 @@ public:
     BTreeMultiMap &operator=(const BTreeMultiMap &)
         requires(is_copy_constructible_v<value_type> && is_copy_constructible_v<Compare>)
     = default;
-    BTreeMultiMap(BTreeMultiMap &&) noexcept(is_nothrow_move_constructible_v<Compare>) = default;
-    BTreeMultiMap &operator=(BTreeMultiMap &&) noexcept(is_nothrow_move_constructible_v<Compare> &&
-                                                        is_nothrow_move_assignable_v<Compare>) = default;
+    BTreeMultiMap(BTreeMultiMap &&) noexcept = default;
+    BTreeMultiMap &operator=(BTreeMultiMap &&) noexcept = default;
     ~BTreeMultiMap() noexcept = default;
 
     [[nodiscard]] iterator begin() noexcept [[clang::lifetimebound]] { return tree_.begin(); }
@@ -2445,85 +2350,85 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return value_compare{tree_.comp()}; }
 
-    [[nodiscard]] iterator lower_bound(const K &k) [[clang::lifetimebound]] { return tree_.lower_bound_mut(k); }
+    [[nodiscard]] iterator lower_bound(const K &k) noexcept [[clang::lifetimebound]] { return tree_.lower_bound_mut(k); }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator lower_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator lower_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_const(k);
     }
 
-    [[nodiscard]] iterator upper_bound(const K &k) [[clang::lifetimebound]] { return tree_.upper_bound_mut(k); }
+    [[nodiscard]] iterator upper_bound(const K &k) noexcept [[clang::lifetimebound]] { return tree_.upper_bound_mut(k); }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator upper_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator upper_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_const(k);
     }
 
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) [[clang::lifetimebound]] { return tree_.equal_range_mut(k); }
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) noexcept [[clang::lifetimebound]] { return tree_.equal_range_mut(k); }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
-    [[nodiscard]] iterator find(const K &k) [[clang::lifetimebound]] { return tree_.find_mut(k); }
+    [[nodiscard]] iterator find(const K &k) noexcept [[clang::lifetimebound]] { return tree_.find_mut(k); }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return tree_.find_const(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.find_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator find(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator find(const Key &k) noexcept [[clang::lifetimebound]] {
         return tree_.find_mut(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.find_const(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return tree_.contains_key(k); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return tree_.contains_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return tree_.contains_key(k);
     }
 
-    [[nodiscard]] usize count(const K &k) const { return tree_.count_key(k); }
+    [[nodiscard]] usize count(const K &k) const noexcept { return tree_.count_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return tree_.count_key(k);
     }
 
@@ -2534,7 +2439,7 @@ public:
         return tree_.insert_multi(loia::move(staged));
     }
 
-    iterator insert(value_type &&val)
+    iterator insert(value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
         value_type staged(loia::move(val));
@@ -2555,7 +2460,7 @@ public:
         return tree_.insert_hint_multi(hint, loia::move(staged));
     }
 
-    iterator insert(const_iterator hint, value_type &&val)
+    iterator insert(const_iterator hint, value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
         value_type staged(loia::move(val));
@@ -2623,18 +2528,18 @@ public:
         return tree_.insert_hint_multi(hint, loia::move(staged));
     }
 
-    iterator erase(iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(const_iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) { return tree_.erase_range(first, last); }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return tree_.erase_range(first, last); }
 
-    usize erase(const K &k) { return tree_.erase_key(k); }
+    usize erase(const K &k) noexcept { return tree_.erase_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, iterator> &&
                  !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return tree_.erase_key(k);
     }
 
@@ -2643,21 +2548,45 @@ public:
         return tree_.erase_if_pred(pred);
     }
 
-    void merge(BTreeMultiMap &source) { tree_.merge_multi(source.tree_); }
+    void merge(BTreeMultiMap &source) noexcept { tree_.merge_multi(source.tree_); }
 
     void swap(BTreeMultiMap &other) noexcept(noexcept(tree_.swap(other.tree_))) { tree_.swap(other.tree_); }
 
-    friend bool operator==(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return lhs.tree_.equals(rhs.tree_); }
+    friend bool operator==(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator!=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return !lhs.tree_.equals(rhs.tree_); }
+    friend bool operator!=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return !lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator<(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator<(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.tree_.less_than(rhs.tree_);
+    }
 
-    friend bool operator<=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return !rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator<=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator>(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) { return !lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator>=(const BTreeMultiMap &lhs, const BTreeMultiMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !lhs.tree_.less_than(rhs.tree_);
+    }
 
 private:
     Impl tree_{};
@@ -2722,9 +2651,8 @@ public:
     BTreeMultiSet &operator=(const BTreeMultiSet &)
         requires(is_copy_constructible_v<K> && is_copy_constructible_v<Compare>)
     = default;
-    BTreeMultiSet(BTreeMultiSet &&) noexcept(is_nothrow_move_constructible_v<Compare>) = default;
-    BTreeMultiSet &operator=(BTreeMultiSet &&) noexcept(is_nothrow_move_constructible_v<Compare> &&
-                                                        is_nothrow_move_assignable_v<Compare>) = default;
+    BTreeMultiSet(BTreeMultiSet &&) noexcept = default;
+    BTreeMultiSet &operator=(BTreeMultiSet &&) noexcept = default;
     ~BTreeMultiSet() noexcept = default;
 
     [[nodiscard]] const_iterator begin() const noexcept [[clang::lifetimebound]] { return tree_.begin(); }
@@ -2755,53 +2683,53 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return tree_.comp(); }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.lower_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.lower_bound_const(k);
     }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.upper_bound_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.upper_bound_const(k);
     }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.equal_range_const(k);
     }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return tree_.find_const(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return tree_.find_const(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return tree_.find_const(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return tree_.contains_key(k); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return tree_.contains_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return tree_.contains_key(k);
     }
 
-    [[nodiscard]] usize count(const K &k) const { return tree_.count_key(k); }
+    [[nodiscard]] usize count(const K &k) const noexcept { return tree_.count_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return tree_.count_key(k);
     }
 
@@ -2812,7 +2740,7 @@ public:
         return tree_.insert_multi(loia::move(staged));
     }
 
-    iterator insert(K &&val)
+    iterator insert(K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
         K staged(loia::move(val));
@@ -2826,7 +2754,7 @@ public:
         return tree_.insert_hint_multi(hint, loia::move(staged));
     }
 
-    iterator insert(const_iterator hint, K &&val)
+    iterator insert(const_iterator hint, K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
         K staged(loia::move(val));
@@ -2856,15 +2784,15 @@ public:
         return tree_.insert_hint_multi(hint, loia::move(staged));
     }
 
-    iterator erase(const_iterator pos) { return tree_.erase_pos(pos); }
+    iterator erase(const_iterator pos) noexcept { return tree_.erase_pos(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) { return tree_.erase_range(first, last); }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return tree_.erase_range(first, last); }
 
-    usize erase(const K &k) { return tree_.erase_key(k); }
+    usize erase(const K &k) noexcept { return tree_.erase_key(k); }
 
     template <class Key>
         requires(detail::btree_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return tree_.erase_key(k);
     }
 
@@ -2873,21 +2801,45 @@ public:
         return tree_.erase_if_pred(pred);
     }
 
-    void merge(BTreeMultiSet &source) { tree_.merge_multi(source.tree_); }
+    void merge(BTreeMultiSet &source) noexcept { tree_.merge_multi(source.tree_); }
 
     void swap(BTreeMultiSet &other) noexcept(noexcept(tree_.swap(other.tree_))) { tree_.swap(other.tree_); }
 
-    friend bool operator==(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return lhs.tree_.equals(rhs.tree_); }
+    friend bool operator==(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator!=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return !lhs.tree_.equals(rhs.tree_); }
+    friend bool operator!=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return !lhs.tree_.equals(rhs.tree_);
+    }
 
-    friend bool operator<(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator<(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.tree_.less_than(rhs.tree_);
+    }
 
-    friend bool operator<=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return !rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator<=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return rhs.tree_.less_than(lhs.tree_); }
+    friend bool operator>(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return rhs.tree_.less_than(lhs.tree_);
+    }
 
-    friend bool operator>=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) { return !lhs.tree_.less_than(rhs.tree_); }
+    friend bool operator>=(const BTreeMultiSet &lhs, const BTreeMultiSet &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return !lhs.tree_.less_than(rhs.tree_);
+    }
 
 private:
     Impl tree_{};

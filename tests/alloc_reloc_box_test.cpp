@@ -803,6 +803,44 @@ TEST(BoxTest, FromRawAdoptsIntoRawPointer) {
     EXPECT_EQ(alive, 0);
 }
 
+TEST(BoxTest, NothrowEqualityAndRecursiveDefaultedEq) {
+    struct ThrowingEq {
+        int v = 0;
+
+        bool operator==(const ThrowingEq &o) const { return v == o.v; }
+    };
+
+    auto has_eq = []<class T>(loia::type_identity<T>) consteval { return requires(const T &a, const T &b) { a == b; }; };
+
+    static_assert(has_eq(loia::type_identity<loia::Box<int>>{}));
+    static_assert(has_eq(loia::type_identity<loia::Optional<loia::Box<int>>>{}));
+    static_assert(!has_eq(loia::type_identity<loia::Box<ThrowingEq>>{}));
+    static_assert(!has_eq(loia::type_identity<loia::Optional<loia::Box<ThrowingEq>>>{}));
+
+    auto b1 = loia::make_box<int>(7);
+    auto b2 = loia::make_box<int>(7);
+    static_assert(noexcept(b1 == b2));
+    static_assert(noexcept(b1 != b2));
+    EXPECT_TRUE(b1 == b2);
+
+    struct RecNode {
+        int v = 0;
+        loia::Optional<loia::Box<RecNode>> next;
+
+        bool operator==(const RecNode &) const noexcept = default;
+    };
+
+    static_assert(loia::NothrowEqComparable<RecNode>);
+    static_assert(loia::NothrowEqComparable<loia::Box<RecNode>>);
+    static_assert(loia::NothrowEqComparable<loia::Optional<loia::Box<RecNode>>>);
+
+    RecNode a{1, loia::make_box<RecNode>(RecNode{2, loia::nullopt})};
+    RecNode b{1, loia::make_box<RecNode>(RecNode{2, loia::nullopt})};
+    RecNode c{1, loia::make_box<RecNode>(RecNode{3, loia::nullopt})};
+    EXPECT_TRUE(a == b);
+    EXPECT_FALSE(a == c);
+}
+
 TEST(AllocTest, RejectsNonPowerOfTwoAlignments) {
     EXPECT_EQ(loia::alloc_bytes(16, 0), nullptr);
     EXPECT_EQ(loia::alloc_bytes(16, 3), nullptr);
@@ -943,7 +981,7 @@ TEST(UniqueFnTest, InlineSboAndHeapMoveOnlyTargets) {
     };
 
     static_assert(loia::TriviallyRelocatable<BoxFn> && sizeof(BoxFn) <= 24);
-    static_assert(loia::TriviallyRelocatable<StringFn> && sizeof(StringFn) <= 24);
+    static_assert(loia::is_nothrow_move_constructible_v<StringFn> && sizeof(StringFn) <= 24);
     static_assert(loia::TriviallyRelocatable<VecFn> && sizeof(VecFn) <= 24);
 
     {

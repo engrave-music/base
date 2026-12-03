@@ -45,7 +45,7 @@ struct Counter {
 
     ~Counter() { --alive; }
 
-    friend bool operator==(const Counter &a, const Counter &b) = default;
+    friend bool operator==(const Counter &a, const Counter &b) noexcept = default;
 
     static void reset() {
         alive = 0;
@@ -325,51 +325,6 @@ struct ThrowingRefProxy {
     }
 };
 
-struct ThrowingCopyAndMoveTracked {
-    static inline int alive = 0;
-    static inline int throws_on_copy = 0;
-    static inline int throws_on_move = 0;
-    static inline int throws_on_value = 0;
-
-    int value;
-
-    explicit ThrowingCopyAndMoveTracked(int v) : value(v) {
-        if (throws_on_value) throw 10;
-        ++alive;
-    }
-
-    ThrowingCopyAndMoveTracked(const ThrowingCopyAndMoveTracked &o) : value(o.value) {
-        if (throws_on_copy) throw 11;
-        ++alive;
-    }
-
-    ThrowingCopyAndMoveTracked(ThrowingCopyAndMoveTracked &&o) : value(o.value) {
-        if (throws_on_move) throw 12;
-        ++alive;
-    }
-
-    ThrowingCopyAndMoveTracked &operator=(const ThrowingCopyAndMoveTracked &o) {
-        if (throws_on_copy) throw 13;
-        value = o.value;
-        return *this;
-    }
-
-    ThrowingCopyAndMoveTracked &operator=(ThrowingCopyAndMoveTracked &&o) {
-        if (throws_on_move) throw 14;
-        value = o.value;
-        return *this;
-    }
-
-    ~ThrowingCopyAndMoveTracked() { --alive; }
-
-    static void reset() {
-        alive = 0;
-        throws_on_copy = 0;
-        throws_on_move = 0;
-        throws_on_value = 0;
-    }
-};
-
 // P2988 value_type alignment on Optional<T &> and Expected<T &, E>.
 static_assert(loia::SameAs<loia::Optional<int &>::value_type, int>);
 static_assert(loia::SameAs<loia::Optional<const int &>::value_type, int>);
@@ -408,21 +363,17 @@ concept CanSwap = requires(Exp &a, Exp &b) { a.swap(b); };
 static_assert(CanEmplace<loia::Expected<ThrowingCopyNothrowMove, int>, int>);
 static_assert(CanEmplace<loia::Expected<loia::String, int>, const char *>);
 static_assert(CanEmplace<loia::Expected<Counter, int>, int>);
-static_assert(!CanEmplace<loia::Expected<ThrowingCopyAndMove, int>, int>);
 static_assert(!CanEmplace<loia::Expected<Immovable, int>, int, int>);
 static_assert(CanEmplace<loia::Expected<NothrowImmovable, int>, int, int>);
 static_assert(CanEmplace<loia::Expected<int &, int>, int &>);
 static_assert(!CanEmplace<loia::Expected<const int &, int>, int>);
 static_assert(!CanEmplace<loia::Expected<const int &, int>, double &>);
 
-static_assert(loia::is_copy_assignable_v<loia::Expected<ThrowingCopyAndMove, int>>);
-static_assert(loia::is_move_assignable_v<loia::Expected<ThrowingCopyAndMove, int>>);
-static_assert(CanSwap<loia::Expected<ThrowingCopyAndMove, int>>);
-static_assert(!loia::is_copy_assignable_v<loia::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
-static_assert(!loia::is_move_assignable_v<loia::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
-static_assert(!CanSwap<loia::Expected<ThrowingCopyAndMove, ThrowingCopyAndMove>>);
 static_assert(loia::is_copy_assignable_v<loia::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 static_assert(loia::is_move_assignable_v<loia::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
+static_assert(CanSwap<loia::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
+static_assert(loia::is_nothrow_move_constructible_v<loia::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
+static_assert(loia::is_nothrow_move_assignable_v<loia::Expected<ThrowingCopyNothrowMove, ThrowingCopyNothrowMove>>);
 
 // Triviality & special member preservation static_asserts.
 static_assert(loia::is_trivially_copyable_v<loia::Optional<int>>);
@@ -1049,43 +1000,26 @@ TEST(ExpectedTest, ExpectedRefHelpersAndRelaxedEmplace) {
     }
     EXPECT_EQ(Counter::alive, 0);
 
-    // Cross-alternative assignment & swap work when at least one side is nothrow-movable (with rollback on throw).
-    ThrowingCopyAndMoveTracked::reset();
+    // Cross-alternative assignment throws during throwing copy ctor: existing state preserved, no double-destroy.
     ThrowingCopyNothrowMove::reset();
     {
-        loia::Expected<ThrowingCopyAndMoveTracked, ThrowingCopyNothrowMove> e_err(loia::unexpect, 404);
-        loia::Expected<ThrowingCopyAndMoveTracked, ThrowingCopyNothrowMove> e_val(loia::in_place, 42);
-        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
+        loia::Expected<ThrowingCopyNothrowMove, int> e_err(loia::unexpect, 404);
+        loia::Expected<ThrowingCopyNothrowMove, int> e_val(loia::in_place, 42);
         EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
 
-        // E -> T copy assignment throws during T copy ctor: E must be restored via rollback, no double-destroy.
-        ThrowingCopyAndMoveTracked::throws_on_copy = 1;
+        ThrowingCopyNothrowMove::throws_on_copy = 1;
         EXPECT_THROW(e_err = e_val, int);
         EXPECT_TRUE(e_err.is_err());
-        EXPECT_EQ(e_err.error().value, 404);
-        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
+        EXPECT_EQ(e_err.error(), 404);
         EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
-        ThrowingCopyAndMoveTracked::throws_on_copy = 0;
+        ThrowingCopyNothrowMove::throws_on_copy = 0;
 
-        // Swap throws during T move ctor: both sides stay valid, no double-destroy.
-        ThrowingCopyAndMoveTracked::throws_on_move = 1;
-        EXPECT_THROW(loia::swap(e_val, e_err), int);
-        EXPECT_TRUE(e_val.is_ok());
-        EXPECT_EQ(e_val->value, 42);
-        EXPECT_TRUE(e_err.is_err());
-        EXPECT_EQ(e_err.error().value, 404);
-        EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 1);
-        EXPECT_EQ(ThrowingCopyNothrowMove::alive, 1);
-        ThrowingCopyAndMoveTracked::throws_on_move = 0;
-
-        // Successful swap & assignment after failed attempts.
         loia::swap(e_val, e_err);
         EXPECT_TRUE(e_val.is_err());
-        EXPECT_EQ(e_val.error().value, 404);
+        EXPECT_EQ(e_val.error(), 404);
         EXPECT_TRUE(e_err.is_ok());
         EXPECT_EQ(e_err->value, 42);
     }
-    EXPECT_EQ(ThrowingCopyAndMoveTracked::alive, 0);
     EXPECT_EQ(ThrowingCopyNothrowMove::alive, 0);
 
     // Nothrow-constructible immovable types can emplace directly in-place.
@@ -1362,6 +1296,7 @@ TEST(ExpectedImprovementsTest, NeverVoidEmptyNichesAndMonadics) {
 }
 
 struct EmptyBase {};
+
 struct EmptyDerived : EmptyBase {};
 
 struct ObsEmpty {
@@ -1518,6 +1453,58 @@ TEST(SumtypeReviewRegressionsTest, VoidInspectErrorEmptyInheritanceImmovableAndN
 
         loia::Optional<loia::OffsetAlloc> oa;
         EXPECT_EQ(oa.ok_or("no_alloc").error(), loia::StrView("no_alloc"));
+    }
+
+    // Nothrow comparison contract on Optional / Expected / Ok / Unexpected.
+    {
+        struct ThrowingEq {
+            int v = 0;
+
+            bool operator==(const ThrowingEq &o) const { return v == o.v; }
+        };
+
+        auto has_eq = []<class A, class B>(loia::type_identity<A>, loia::type_identity<B>) consteval {
+            return requires(const A &a, const B &b) { a == b; };
+        };
+
+        static_assert(noexcept(loia::Optional<int>{1} == loia::Optional<int>{1}));
+        static_assert(noexcept(loia::Optional<int>{1} == 1));
+        static_assert(noexcept(loia::Expected<int, int>{1} == loia::Expected<int, int>{1}));
+        static_assert(noexcept(loia::Ok<int>{1} == loia::Ok<int>{1}));
+        static_assert(noexcept(loia::Unexpected<int>{1} == loia::Unexpected<int>{1}));
+
+        static_assert(!has_eq(loia::type_identity<loia::Optional<ThrowingEq>>{}, loia::type_identity<loia::Optional<ThrowingEq>>{}));
+        static_assert(!has_eq(loia::type_identity<loia::Optional<ThrowingEq>>{}, loia::type_identity<ThrowingEq>{}));
+        static_assert(!has_eq(loia::type_identity<loia::Ok<ThrowingEq>>{}, loia::type_identity<loia::Ok<ThrowingEq>>{}));
+        static_assert(!has_eq(loia::type_identity<loia::Unexpected<ThrowingEq>>{}, loia::type_identity<loia::Unexpected<ThrowingEq>>{}));
+        static_assert(
+            !has_eq(loia::type_identity<loia::Expected<ThrowingEq, int>>{}, loia::type_identity<loia::Expected<ThrowingEq, int>>{}));
+        static_assert(
+            !has_eq(loia::type_identity<loia::Expected<int, ThrowingEq>>{}, loia::type_identity<loia::Expected<int, ThrowingEq>>{}));
+        static_assert(
+            !has_eq(loia::type_identity<loia::Expected<void, ThrowingEq>>{}, loia::type_identity<loia::Expected<void, ThrowingEq>>{}));
+
+        struct MutableThrowRef {
+            int v = 0;
+
+            bool operator==(MutableThrowRef &) { throw 101; }
+
+            bool operator==(const MutableThrowRef &o) const noexcept { return v == o.v; }
+        };
+
+        MutableThrowRef m1{1};
+        MutableThrowRef m2{1};
+        loia::Optional<MutableThrowRef &> or1(m1);
+        loia::Optional<MutableThrowRef &> or2(m2);
+        EXPECT_TRUE(or1 == or2);
+        EXPECT_TRUE(or1 == m2);
+        EXPECT_TRUE(m1 == or2);
+
+        loia::Expected<MutableThrowRef &, int> er1(m1);
+        loia::Expected<MutableThrowRef &, int> er2(m2);
+        EXPECT_TRUE(er1 == er2);
+        EXPECT_TRUE(er1 == m2);
+        EXPECT_TRUE(m1 == er2);
     }
 }
 

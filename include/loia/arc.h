@@ -98,6 +98,7 @@ struct ArcBlock : ArcControlBlock {
     }
 
     static void destroy_value_impl(ArcControlBlock *base) noexcept {
+        static_assert(is_nothrow_destructible_v<Stored>, "loia::Arc forbids throwing destructors");
         auto *self = static_cast<ArcBlock *>(base);
         loia::destroy_at(loia::addressof(self->storage.value));
     }
@@ -116,6 +117,7 @@ struct ArcBoxBlock : ArcControlBlock {
         : ArcControlBlock(&ArcBoxBlock::destroy_value_impl, &ArcBoxBlock::deallocate_block_impl), raw(ptr) {}
 
     static void destroy_value_impl(ArcControlBlock *base) noexcept {
+        static_assert(is_nothrow_destructible_v<T>, "loia::Arc forbids throwing destructors");
         auto *self = static_cast<ArcBoxBlock *>(base);
         T *owned = loia::exchange(self->raw, nullptr);
         if (owned != nullptr) {

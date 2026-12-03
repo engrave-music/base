@@ -69,12 +69,12 @@ namespace detail {
 [[nodiscard]] Optional<StrView> to_chars_f32_fmt(Span<char> buf, f32 value, FloatFormat fmt, int precision) noexcept;
 [[nodiscard]] Optional<StrView> to_chars_f64_fmt(Span<char> buf, f64 value, FloatFormat fmt, int precision) noexcept;
 
-void append_chars_i64(StrBuf &out, i64 value, int radix);
-void append_chars_u64(StrBuf &out, u64 value, int radix);
-void append_chars_f32(StrBuf &out, f32 value);
-void append_chars_f64(StrBuf &out, f64 value);
-void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision);
-void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision);
+void append_chars_i64(StrBuf &out, i64 value, int radix) noexcept;
+void append_chars_u64(StrBuf &out, u64 value, int radix) noexcept;
+void append_chars_f32(StrBuf &out, f32 value) noexcept;
+void append_chars_f64(StrBuf &out, f64 value) noexcept;
+void append_chars_f32_fmt(StrBuf &out, f32 value, FloatFormat fmt, int precision) noexcept;
+void append_chars_f64_fmt(StrBuf &out, f64 value, FloatFormat fmt, int precision) noexcept;
 
 template <CharconvInt T>
 [[nodiscard]] constexpr i64 charconv_signed_max() noexcept {
@@ -216,7 +216,7 @@ template <CharconvFloat T>
 
 // Appends formatted integer to StrBuf in radix [2, 36].
 template <CharconvInt T>
-inline void append_chars(StrBuf &out, T value, int radix = 10) {
+inline void append_chars(StrBuf &out, T value, int radix = 10) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (is_signed_v<U>) {
         detail::append_chars_i64(out, static_cast<i64>(value), radix);
@@ -227,7 +227,7 @@ inline void append_chars(StrBuf &out, T value, int radix = 10) {
 
 // Appends formatted float to StrBuf (shortest round-trip std::chars_format::general parity; "nan", "inf", "-inf").
 template <CharconvFloat T>
-inline void append_chars(StrBuf &out, T value) {
+inline void append_chars(StrBuf &out, T value) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (SameAs<U, f32>) {
         detail::append_chars_f32(out, value);
@@ -238,7 +238,7 @@ inline void append_chars(StrBuf &out, T value) {
 
 // Appends formatted float to StrBuf with explicit FloatFormat and precision (exact IEEE-754 round-half-to-even).
 template <CharconvFloat T>
-inline void append_chars(StrBuf &out, T value, FloatFormat fmt, int precision) {
+inline void append_chars(StrBuf &out, T value, FloatFormat fmt, int precision) noexcept {
     using U = remove_cv_t<T>;
     if constexpr (SameAs<U, f32>) {
         detail::append_chars_f32_fmt(out, value, fmt, precision);

@@ -438,7 +438,7 @@ bool objects_equal(const JsonObject &oa, const JsonObject &ob, bool order_sensit
 
 bool is_valid_utf8(StrView text) noexcept { return !find_invalid_utf8(text).has_value(); }
 
-String repair_utf8(StrView text) {
+String repair_utf8(StrView text) noexcept {
     const char *const p = text.data();
     const usize n = text.size();
     String out;
@@ -574,7 +574,7 @@ void append_error_snippet(StrBuf &out, StrView input, const SourceLocation &loc)
 
 } // namespace
 
-String format_json_error(const JsonError &err, StrView input) {
+String format_json_error(const JsonError &err, StrView input) noexcept {
     const SourceLocation loc = locate_offset(input, err.offset);
     const StrView code_name = json_error_code_name(err.code);
 
@@ -588,7 +588,7 @@ String format_json_error(const JsonError &err, StrView input) {
     return out.take();
 }
 
-void JsonDecodeError::prepend_field(StrView name) {
+void JsonDecodeError::prepend_field(StrView name) noexcept {
     if (name.empty()) return;
     if (path.empty()) {
         path.assign(name);
@@ -603,7 +603,7 @@ void JsonDecodeError::prepend_field(StrView name) {
     path = loia::move(next);
 }
 
-void JsonDecodeError::prepend_index(usize index) {
+void JsonDecodeError::prepend_index(usize index) noexcept {
     StrBuf buf;
     buf.push_back('[');
     append_decimal_u64(buf, static_cast<u64>(index));
@@ -615,7 +615,7 @@ void JsonDecodeError::prepend_index(usize index) {
     path = buf.take();
 }
 
-String format_json_error(const JsonDecodeError &err, StrView input) {
+String format_json_error(const JsonDecodeError &err, StrView input) noexcept {
     const StrView code_name = json_error_code_name(err.code);
     StrBuf out;
     if (!input.empty()) {
@@ -634,7 +634,7 @@ String format_json_error(const JsonDecodeError &err, StrView input) {
 
 // --- Json DOM ---
 
-Json::Json(const Json &other) : kind_(other.kind_) {
+Json::Json(const Json &other) noexcept : kind_(other.kind_) {
     switch (other.kind_) {
         case JsonKind::Null: break;
         case JsonKind::Bool: storage_.b = other.storage_.b; break;
@@ -734,7 +734,7 @@ bool Json::empty() const noexcept {
 
 // --- JsonArray ---
 
-JsonArray::JsonArray(const JsonArray &other) {
+JsonArray::JsonArray(const JsonArray &other) noexcept {
     const usize n = other.size_;
     if (n == 0) return;
     void *mem = loia::alloc_bytes(n * sizeof(Json), alignof(Json));
@@ -780,7 +780,7 @@ usize JsonArray::grow_capacity(usize min_cap) const noexcept {
     return grown;
 }
 
-void JsonArray::reallocate_to(usize new_cap) {
+void JsonArray::reallocate_to(usize new_cap) noexcept {
     if (new_cap == 0 || new_cap > max_size()) loia::oom_abort();
     void *mem = loia::alloc_bytes(new_cap * sizeof(Json), alignof(Json));
     if (!mem) loia::oom_abort();
@@ -796,14 +796,14 @@ void JsonArray::reallocate_to(usize new_cap) {
     cap_ = new_cap;
 }
 
-void JsonArray::reserve(usize n) {
+void JsonArray::reserve(usize n) noexcept {
     if (n <= cap_) return;
     reallocate_to(grow_capacity(n));
 }
 
-void JsonArray::push_back(const Json &value) { loia::ignore = emplace_back(value); }
+void JsonArray::push_back(const Json &value) noexcept { loia::ignore = emplace_back(value); }
 
-void JsonArray::push_back(Json &&value) { loia::ignore = emplace_back(loia::move(value)); }
+void JsonArray::push_back(Json &&value) noexcept { loia::ignore = emplace_back(loia::move(value)); }
 
 void JsonArray::pop_back() noexcept {
     detail::debug_assert(size_ > 0);
@@ -821,7 +821,7 @@ bool operator==(const JsonArray &lhs, const JsonArray &rhs) noexcept {
 
 // --- JsonObject ---
 
-JsonObject::JsonObject(const JsonObject &other) : cap_and_flags_(other.cap_and_flags_ & kSortedFlag) {
+JsonObject::JsonObject(const JsonObject &other) noexcept : cap_and_flags_(other.cap_and_flags_ & kSortedFlag) {
     const usize n = other.size_;
     if (n == 0) return;
     void *mem = loia::alloc_bytes(n * sizeof(value_type), alignof(value_type));
@@ -868,7 +868,7 @@ usize JsonObject::grow_capacity(usize min_cap) const noexcept {
     return grown;
 }
 
-void JsonObject::reallocate_to(usize new_cap) {
+void JsonObject::reallocate_to(usize new_cap) noexcept {
     if (new_cap == 0 || new_cap > max_size()) loia::oom_abort();
     const usize cur_cap = capacity();
     void *mem = loia::alloc_bytes(new_cap * sizeof(value_type), alignof(value_type));
@@ -885,12 +885,12 @@ void JsonObject::reallocate_to(usize new_cap) {
     cap_and_flags_ = (cap_and_flags_ & kSortedFlag) | new_cap;
 }
 
-void JsonObject::reserve(usize n) {
+void JsonObject::reserve(usize n) noexcept {
     if (n <= capacity()) return;
     reallocate_to(grow_capacity(n));
 }
 
-JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value) {
+JsonObject::value_type *JsonObject::insert_at(usize idx, String key, Json value) noexcept {
     if (size_ == capacity()) {
         reallocate_to(grow_capacity(size_ + 1));
     }
@@ -929,7 +929,7 @@ JsonObject::const_iterator JsonObject::find(StrView key) const noexcept {
     return end();
 }
 
-Json &JsonObject::operator[](StrView key) {
+Json &JsonObject::operator[](StrView key) noexcept {
     if (is_sorted()) {
         iterator it =
             loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
@@ -946,7 +946,7 @@ Json &JsonObject::operator[](StrView key) {
     return insert_at(size_, loia::move(owned_key), Json{})->second;
 }
 
-Json &JsonObject::insert_or_assign(StrView key, Json value) {
+Json &JsonObject::insert_or_assign(StrView key, Json value) noexcept {
     if (is_sorted()) {
         iterator it =
             loia::lower_bound(begin(), end(), key, [](const value_type &entry, StrView k) noexcept { return entry.first.view() < k; });
@@ -981,7 +981,7 @@ bool JsonObject::erase(StrView key) noexcept {
     return true;
 }
 
-void JsonObject::push_back(String key, Json value) {
+void JsonObject::push_back(String key, Json value) noexcept {
     if (size_ == capacity()) {
         reallocate_to(grow_capacity(size_ + 1));
     }
@@ -990,7 +990,7 @@ void JsonObject::push_back(String key, Json value) {
     cap_and_flags_ &= kCapMask;
 }
 
-void JsonObject::deduplicate() {
+void JsonObject::deduplicate() noexcept {
     if (size_ <= 1 || is_sorted()) return;
     if (size_ <= 16) {
         usize write = 0;
@@ -1025,7 +1025,7 @@ void JsonObject::deduplicate() {
     }
 }
 
-void JsonObject::sort_keys() {
+void JsonObject::sort_keys() noexcept {
     if (size_ <= 1) {
         cap_and_flags_ |= kSortedFlag;
         return;
@@ -2669,7 +2669,7 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
     }
 }
 
-[[gnu::noinline]] bool JsonReader::unescape_string_tail(usize quote_pos, usize content_start, String &out) {
+[[gnu::noinline]] bool JsonReader::unescape_string_tail(usize quote_pos, usize content_start, String &out) noexcept {
     const char *const p = input_.data();
     const usize n = input_.size();
     out.clear();
@@ -2759,7 +2759,7 @@ bool JsonReader::scan_string_chunk(usize quote_pos) noexcept {
     }
 }
 
-bool JsonReader::read_string(String &out) {
+bool JsonReader::read_string(String &out) noexcept {
     if (!has_error()) [[likely]] {
         const char *const p = input_.data();
         const usize n = input_.size();
@@ -2821,7 +2821,7 @@ bool JsonReader::read_string(String &out) {
     return Slow::run(*this, out);
 }
 
-bool JsonReader::read_string_view(StrView &out, String &scratch) {
+bool JsonReader::read_string_view(StrView &out, String &scratch) noexcept {
     if (!has_error()) [[likely]] {
         const char *const p = input_.data();
         const usize n = input_.size();
@@ -3085,7 +3085,7 @@ bool JsonReader::begin_object() noexcept {
     return Slow::run(*this);
 }
 
-bool JsonReader::next_object_key(bool &first, String &key) {
+bool JsonReader::next_object_key(bool &first, String &key) noexcept {
     if (!has_error()) [[likely]] {
         const char *const p = input_.data();
         const usize n = input_.size();
@@ -3121,7 +3121,7 @@ bool JsonReader::next_object_key(bool &first, String &key) {
     return next_object_key_with_offset(first, key, ignored_start);
 }
 
-bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &key_start) {
+bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &key_start) noexcept {
     key_start = 0;
     if (has_error()) [[unlikely]]
         return false;
@@ -3207,7 +3207,7 @@ bool JsonReader::next_object_key_with_offset(bool &first, String &key, usize &ke
     return true;
 }
 
-[[gnu::noinline]] bool JsonReader::next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch) {
+[[gnu::noinline]] bool JsonReader::next_object_key_view_slow(bool &first, StrView &key, usize &key_start, String &scratch) noexcept {
     key_start = 0;
     if (has_error()) [[unlikely]]
         return false;
@@ -3294,7 +3294,7 @@ check_colon:
     return true;
 }
 
-bool JsonReader::next_object_key_view(bool &first, StrView &key, String &scratch) {
+bool JsonReader::next_object_key_view(bool &first, StrView &key, String &scratch) noexcept {
     if (!has_error()) [[likely]] {
         usize unused_start = 0;
         const int rc = try_next_object_key_view_interior<false>(input_, pos_, depth_, first, key, unused_start);
@@ -3312,7 +3312,7 @@ bool JsonReader::next_object_key_view(bool &first, StrView &key, String &scratch
     return Slow::run(*this, first, key, scratch);
 }
 
-bool JsonReader::next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch) {
+bool JsonReader::next_object_key_view_with_offset(bool &first, StrView &key, usize &key_start, String &scratch) noexcept {
     if (!has_error()) [[likely]] {
         const int rc = try_next_object_key_view_interior<true>(input_, pos_, depth_, first, key, key_start);
         if (rc >= 0) [[likely]]
@@ -3453,7 +3453,7 @@ bool JsonReader::read_raw_value(StrView &out) noexcept {
     return true;
 }
 
-bool JsonReader::read_dom(Json &out) {
+bool JsonReader::read_dom(Json &out) noexcept {
     if (has_error()) [[unlikely]]
         return false;
     const char *const p = input_.data();
@@ -4897,9 +4897,9 @@ struct JsonFastAccess {
 
 void JsonWriter::attach_cursor() noexcept { cur_ = detail::StringBufAccess::attach(detail::StrBufAccess::buffer(*out_)); }
 
-void JsonWriter::grow_cursor(usize need) { detail::StringBufAccess::grow(detail::StrBufAccess::buffer(*out_), cur_, need); }
+void JsonWriter::grow_cursor(usize need) noexcept { detail::StringBufAccess::grow(detail::StrBufAccess::buffer(*out_), cur_, need); }
 
-void JsonWriter::write_null() {
+void JsonWriter::write_null() noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -4918,7 +4918,7 @@ void JsonWriter::write_null() {
     detail::JsonFastAccess::write_literal_slow(*this, "null", 4);
 }
 
-void JsonWriter::write_bool(bool v) {
+void JsonWriter::write_bool(bool v) noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -4942,7 +4942,7 @@ void JsonWriter::write_bool(bool v) {
     detail::JsonFastAccess::write_literal_slow(*this, v ? "true" : "false", v ? 4 : 5);
 }
 
-void JsonWriter::write_i64(i64 v) {
+void JsonWriter::write_i64(i64 v) noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -4969,7 +4969,7 @@ void JsonWriter::write_i64(i64 v) {
     detail::JsonFastAccess::write_i64_slow(*this, v);
 }
 
-void JsonWriter::write_u64(u64 v) {
+void JsonWriter::write_u64(u64 v) noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -4991,7 +4991,7 @@ void JsonWriter::write_u64(u64 v) {
     detail::JsonFastAccess::write_u64_slow(*this, v);
 }
 
-void JsonWriter::write_int(int v) {
+void JsonWriter::write_int(int v) noexcept {
     if constexpr (sizeof(int) == 4) {
         if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
             String &buf = detail::StrBufAccess::buffer(*out_);
@@ -5020,7 +5020,7 @@ void JsonWriter::write_int(int v) {
     detail::JsonFastAccess::write_i64_slow(*this, static_cast<i64>(v));
 }
 
-void JsonWriter::write_f64(f64 v) {
+void JsonWriter::write_f64(f64 v) noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -5063,7 +5063,7 @@ void JsonWriter::write_f64(f64 v) {
     detail::JsonFastAccess::write_f64_slow(*this, v);
 }
 
-void JsonWriter::write_string(StrView s) {
+void JsonWriter::write_string(StrView s) noexcept {
     const char *const p = s.data();
     const usize n = s.size();
     const u32 flags =
@@ -5076,7 +5076,7 @@ void JsonWriter::write_string(StrView s) {
     detail::JsonFastAccess::write_string_slow(*this, p, n);
 }
 
-void JsonWriter::write_raw(StrView raw_json) {
+void JsonWriter::write_raw(StrView raw_json) noexcept {
     const char *const p = raw_json.data();
     const usize n = raw_json.size();
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
@@ -5099,7 +5099,7 @@ void JsonWriter::write_raw(StrView raw_json) {
     detail::JsonFastAccess::write_raw_slow(*this, p, n);
 }
 
-void JsonWriter::begin_array() {
+void JsonWriter::begin_array() noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0 && stack_.size() < stack_.capacity()) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -5119,7 +5119,7 @@ void JsonWriter::begin_array() {
     detail::JsonFastAccess::begin_container_slow(*this, '[', 0x00u);
 }
 
-void JsonWriter::end_array() {
+void JsonWriter::end_array() noexcept {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) == 0);
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
@@ -5141,7 +5141,7 @@ void JsonWriter::end_array() {
     detail::JsonFastAccess::end_container_slow(*this, ']');
 }
 
-void JsonWriter::begin_object() {
+void JsonWriter::begin_object() noexcept {
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0 && stack_.size() < stack_.capacity()) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
         if (buf.is_long()) [[likely]] {
@@ -5161,7 +5161,7 @@ void JsonWriter::begin_object() {
     detail::JsonFastAccess::begin_container_slow(*this, '{', 0x01u);
 }
 
-void JsonWriter::key(StrView k) {
+void JsonWriter::key(StrView k) noexcept {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
     const char *const p = k.data();
     const usize n = k.size();
@@ -5175,7 +5175,7 @@ void JsonWriter::key(StrView k) {
     detail::JsonFastAccess::key_slow(*this, p, n);
 }
 
-void JsonWriter::end_object() {
+void JsonWriter::end_object() noexcept {
     detail::debug_assert(!stack_.empty() && (stack_.back() & 0x01u) != 0 && !after_key_);
     if (((~static_cast<u32>(opts_.indent) >> 31) | fast_depth_) == 0) [[likely]] {
         String &buf = detail::StrBufAccess::buffer(*out_);
@@ -5198,7 +5198,7 @@ void JsonWriter::end_object() {
     detail::JsonFastAccess::end_container_slow(*this, '}');
 }
 
-void JsonWriter::write_dom(const Json &value) {
+void JsonWriter::write_dom(const Json &value) noexcept {
     if (!cur_.pos && stack_.empty()) {
         detail::JsonFastAccess::pre_reserve_dom(*out_, value, opts_);
     }
@@ -5214,7 +5214,7 @@ void JsonWriter::write_dom(const Json &value) {
 
 // --- Free helpers ---
 
-Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts) {
+Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts) noexcept {
     JsonReader reader(input, opts);
     Json value;
     if (!reader.read_dom(value) || !reader.expect_eof()) {
@@ -5223,7 +5223,7 @@ Expected<Json, JsonError> parse_json(StrView input, JsonReadOptions opts) {
     return value;
 }
 
-String dump_json(const Json &value, JsonWriteOptions opts) {
+String dump_json(const Json &value, JsonWriteOptions opts) noexcept {
     JsonWriter writer(opts);
     writer.write_dom(value);
     return writer.take();

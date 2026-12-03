@@ -95,14 +95,34 @@ constexpr void swap_hash_functor(T &a, T &b) noexcept(is_nothrow_swap_hash_funct
 }
 
 template <class H, class Eq>
+constexpr void swap_hash_and_eq(H &h1, H &h2, Eq &e1,
+                                Eq &e2) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
+    if constexpr (is_nothrow_swap_hash_functor<Eq>()) {
+        swap_hash_functor(h1, h2);
+        swap_hash_functor(e1, e2);
+    } else if constexpr (is_nothrow_swap_hash_functor<H>()) {
+        swap_hash_functor(e1, e2);
+        swap_hash_functor(h1, h2);
+    } else {
+        swap_hash_functor(h1, h2);
+        auto restore_hasher = loia::make_defer([&h1, &h2]() noexcept {
+            if constexpr (is_nothrow_move_constructible_v<H> && is_nothrow_move_assignable_v<H>) {
+                H tmp = loia::move(h1);
+                h1 = loia::move(h2);
+                h2 = loia::move(tmp);
+            }
+        });
+        swap_hash_functor(e1, e2);
+        restore_hasher.dismiss();
+    }
+}
+
+template <class H, class Eq>
 inline constexpr bool is_transparent_hash_pair_v = is_transparent_v<H> && is_transparent_v<Eq>;
 
 template <class K, class KArg, class H, class Eq>
 concept TransparentHashKey = is_transparent_hash_pair_v<H, Eq> && !SameAs<remove_cvref_t<KArg>, K> &&
-                             requires(const H &h, const Eq &eq, const K &stored, const KArg &arg) {
-                                 { h(arg) } -> ConvertibleTo<u64>;
-                                 { eq(stored, arg) } -> ConvertibleTo<bool>;
-                             };
+                             NothrowHasher<const H, const KArg &> && NothrowBinaryPredicate<const Eq, const K &, const KArg &>;
 
 template <class It>
 concept HashInputIterator = !Integral<remove_cvref_t<It>> && requires(It it) {
@@ -184,8 +204,7 @@ struct DenseHashCore {
         requires(!(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>) )
     = delete;
 
-    DenseHashCore(DenseHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq>)
-        : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
+    DenseHashCore(DenseHashCore &&other) noexcept : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
         values_ = loia::move(other.values_);
         buckets_ = loia::exchange(other.buckets_, nullptr);
         bucket_count_ = loia::exchange(other.bucket_count_, 0);
@@ -208,8 +227,7 @@ struct DenseHashCore {
         requires(!(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>) )
     = delete;
 
-    DenseHashCore &operator=(DenseHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq> &&
-                                                             is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
+    DenseHashCore &operator=(DenseHashCore &&other) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
         if (this == &other) return *this;
         DenseHashCore tmp(loia::move(other));
         swap(tmp);
@@ -217,6 +235,11 @@ struct DenseHashCore {
     }
 
     ~DenseHashCore() noexcept {
+        static_assert(NothrowRelocatable<ValueType>, "loia::HashMap/HashSet require nothrow-movable, nothrow-destructible element types");
+        static_assert(NothrowMoveOrImmovable<H> && NothrowMoveOrImmovable<Eq>,
+                      "loia::HashMap/HashSet forbid throwing destructors and throwing move operations for hash/eq functors");
+        static_assert(NothrowHasher<const H, const K &>, "loia::HashMap/HashSet require a noexcept hasher");
+        static_assert(NothrowBinaryPredicate<const Eq, const K &>, "loia::HashMap/HashSet require a noexcept key equality");
         if (buckets_) {
             loia::free_array(buckets_, bucket_count_);
         }
@@ -231,7 +254,7 @@ struct DenseHashCore {
     }
 
     template <class KArg>
-    [[nodiscard]] u64 mixed_hash(const KArg &k) const noexcept(noexcept(hasher_(k))) {
+    [[nodiscard]] u64 mixed_hash(const KArg &k) const noexcept {
         const u64 h = static_cast<u64>(hasher_(k));
         if constexpr (is_avalanching_v<H>) {
             return h;
@@ -247,7 +270,7 @@ struct DenseHashCore {
     [[nodiscard]] constexpr usize bucket_idx_from_hash(u64 h) const noexcept { return static_cast<usize>(h >> shift_); }
 
     template <class KArg>
-    [[nodiscard]] usize find_value_idx(const KArg &k) const {
+    [[nodiscard]] usize find_value_idx(const KArg &k) const noexcept {
         if (bucket_count_ == 0) return kHashNotFound;
         const u64 h = mixed_hash(k);
         u32 dist_and_fp = dist_and_fp_from_hash(h);
@@ -268,7 +291,7 @@ struct DenseHashCore {
     }
 
     template <class KArg>
-    [[nodiscard]] ProbeResult probe_key(const KArg &k, u64 h) const {
+    [[nodiscard]] ProbeResult probe_key(const KArg &k, u64 h) const noexcept {
         u32 dist_and_fp = dist_and_fp_from_hash(h);
         usize idx = bucket_idx_from_hash(h);
         while (dist_and_fp <= buckets_[idx].dist_and_fingerprint) {
@@ -306,7 +329,7 @@ struct DenseHashCore {
 
     void place_and_shift_up(HashBucket bucket, usize idx) noexcept { place_and_shift_up_in(buckets_, bucket_mask_, bucket, idx); }
 
-    void rehash_buckets(usize new_bucket_count) {
+    void rehash_buckets(usize new_bucket_count) noexcept {
         if (new_bucket_count == 0) {
             if (buckets_) {
                 loia::free_array(buckets_, bucket_count_);
@@ -321,7 +344,6 @@ struct DenseHashCore {
         HashBucket *new_buckets = alloc_zeroed_buckets(new_bucket_count);
         const usize new_mask = new_bucket_count - 1;
         const u32 new_shift = shift_for_buckets(new_bucket_count);
-        auto free_guard = loia::make_defer([new_buckets, new_bucket_count]() noexcept { loia::free_array(new_buckets, new_bucket_count); });
         const usize n = values_.size();
         for (usize i = 0; i < n; ++i) {
             const u64 h = mixed_hash(extract_key(values_[i]));
@@ -334,7 +356,6 @@ struct DenseHashCore {
             }
             place_and_shift_up_in(new_buckets, new_mask, HashBucket{dist_and_fp, static_cast<u32>(i)}, idx);
         }
-        free_guard.dismiss();
         if (buckets_) {
             loia::free_array(buckets_, bucket_count_);
         }
@@ -345,7 +366,7 @@ struct DenseHashCore {
         max_bucket_load_ = max_load_for_buckets(new_bucket_count, max_load_factor_);
     }
 
-    void ensure_bucket_capacity_for_one_more() {
+    void ensure_bucket_capacity_for_one_more() noexcept {
         const usize needed = values_.size() + 1;
         if (bucket_count_ != 0 && needed <= max_bucket_load_) return;
         usize target = (bucket_count_ == 0) ? kMinHashBuckets : (bucket_count_ << 1);
@@ -357,7 +378,7 @@ struct DenseHashCore {
         rehash_buckets(target);
     }
 
-    void rehash(usize count) {
+    void rehash(usize count) noexcept {
         if (count == 0 && values_.empty()) {
             rehash_buckets(0);
             return;
@@ -370,7 +391,7 @@ struct DenseHashCore {
         rehash_buckets(target);
     }
 
-    void reserve(usize elem_count) {
+    void reserve(usize elem_count) noexcept {
         if (elem_count == 0) return;
         const usize target_buckets = buckets_for_elements(elem_count, max_load_factor_);
         if (target_buckets == 0) loia::oom_abort();
@@ -380,7 +401,7 @@ struct DenseHashCore {
         values_.reserve(elem_count);
     }
 
-    void set_max_load_factor(f32 ml) {
+    void set_max_load_factor(f32 ml) noexcept {
         max_load_factor_ = clamp_load_factor(ml);
         if (bucket_count_ > 0) {
             max_bucket_load_ = max_load_for_buckets(bucket_count_, max_load_factor_);
@@ -409,27 +430,15 @@ struct DenseHashCore {
         buckets_[idx] = HashBucket{0, 0};
     }
 
-    void erase_at_bucket_and_value(usize bucket_idx, usize value_idx) {
+    void erase_at_bucket_and_value(usize bucket_idx, usize value_idx) noexcept {
         const usize last_idx = values_.size() - 1;
         if (value_idx == last_idx) {
             erase_bucket_at(bucket_idx);
             values_.pop_back();
             return;
         }
-        // Hash the moved-back element before mutating values_ or buckets_ so a throwing hasher leaves the table intact.
         const u64 moved_h = mixed_hash(extract_key(values_[last_idx]));
-        if constexpr (TriviallyRelocatable<ValueType> || is_nothrow_move_constructible_v<ValueType>) {
-            values_.swap_remove(value_idx);
-        } else if constexpr (IsMap && is_nothrow_move_assignable_v<K> && is_move_assignable_v<ValueType>) {
-            values_[value_idx].second = loia::move(values_[last_idx].second);
-            values_[value_idx].first = loia::move(values_[last_idx].first);
-            values_.pop_back();
-        } else if constexpr (is_move_assignable_v<ValueType>) {
-            values_[value_idx] = loia::move(values_[last_idx]);
-            values_.pop_back();
-        } else {
-            values_.swap_remove(value_idx);
-        }
+        values_.swap_remove(value_idx);
         erase_bucket_at(bucket_idx);
         usize idx = bucket_idx_from_hash(moved_h);
         const u32 old_last = static_cast<u32>(last_idx);
@@ -439,7 +448,7 @@ struct DenseHashCore {
         buckets_[idx].value_idx = static_cast<u32>(value_idx);
     }
 
-    void erase_at_value_idx(usize value_idx) {
+    void erase_at_value_idx(usize value_idx) noexcept {
         detail::debug_assert(value_idx < values_.size());
         const u64 h = mixed_hash(extract_key(values_[value_idx]));
         usize idx = bucket_idx_from_hash(h);
@@ -451,7 +460,7 @@ struct DenseHashCore {
     }
 
     template <class KArg>
-    usize erase_by_key(const KArg &k) {
+    usize erase_by_key(const KArg &k) noexcept {
         if (bucket_count_ == 0) return 0;
         const u64 h = mixed_hash(k);
         const ProbeResult res = probe_key(k, h);
@@ -461,8 +470,7 @@ struct DenseHashCore {
     }
 
     void swap(DenseHashCore &other) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
-        swap_hash_functor(hasher_, other.hasher_);
-        swap_hash_functor(eq_, other.eq_);
+        swap_hash_and_eq(hasher_, other.hasher_, eq_, other.eq_);
         values_.swap(other.values_);
         loia::swap(buckets_, other.buckets_);
         loia::swap(bucket_count_, other.bucket_count_);
@@ -636,8 +644,7 @@ struct SegmentedHashCore {
         requires(!(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>) )
     = delete;
 
-    SegmentedHashCore(SegmentedHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> && is_nothrow_move_constructible_v<Eq>)
-        : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
+    SegmentedHashCore(SegmentedHashCore &&other) noexcept : hasher_(loia::move(other.hasher_)), eq_(loia::move(other.eq_)) {
         segments_ = loia::move(other.segments_);
         free_slots_ = loia::move(other.free_slots_);
         buckets_ = loia::exchange(other.buckets_, nullptr);
@@ -663,9 +670,7 @@ struct SegmentedHashCore {
         requires(!(is_copy_constructible_v<ValueType> && is_copy_constructible_v<H> && is_copy_constructible_v<Eq>) )
     = delete;
 
-    SegmentedHashCore &operator=(SegmentedHashCore &&other) noexcept(is_nothrow_move_constructible_v<H> &&
-                                                                     is_nothrow_move_constructible_v<Eq> &&
-                                                                     is_nothrow_swap_hash_functor<H>() &&
+    SegmentedHashCore &operator=(SegmentedHashCore &&other) noexcept(is_nothrow_swap_hash_functor<H>() &&
                                                                      is_nothrow_swap_hash_functor<Eq>()) {
         if (this == &other) return *this;
         SegmentedHashCore tmp(loia::move(other));
@@ -673,7 +678,17 @@ struct SegmentedHashCore {
         return *this;
     }
 
-    ~SegmentedHashCore() noexcept { destroy_all(); }
+    ~SegmentedHashCore() noexcept {
+        static_assert(NothrowMoveOrImmovable<ValueType>,
+                      "loia::SegmentedHashMap/SegmentedHashSet forbid throwing destructors and throwing move operations");
+        static_assert(
+            NothrowMoveOrImmovable<H> && NothrowMoveOrImmovable<Eq>,
+            "loia::SegmentedHashMap/SegmentedHashSet forbid throwing destructors and throwing move operations for hash/eq functors");
+        static_assert(NothrowHasher<const H, const K &>, "loia::SegmentedHashMap/SegmentedHashSet require a noexcept hasher");
+        static_assert(NothrowBinaryPredicate<const Eq, const K &>,
+                      "loia::SegmentedHashMap/SegmentedHashSet require a noexcept key equality");
+        destroy_all();
+    }
 
     static constexpr const K &extract_key(const ValueType &v) noexcept {
         if constexpr (IsMap) {
@@ -726,7 +741,7 @@ struct SegmentedHashCore {
     [[nodiscard]] const_iterator end() const noexcept { return const_iterator(this, segments_.size(), 0); }
 
     template <class KArg>
-    [[nodiscard]] u64 mixed_hash(const KArg &k) const noexcept(noexcept(hasher_(k))) {
+    [[nodiscard]] u64 mixed_hash(const KArg &k) const noexcept {
         const u64 h = static_cast<u64>(hasher_(k));
         if constexpr (is_avalanching_v<H>) {
             return h;
@@ -742,7 +757,7 @@ struct SegmentedHashCore {
     [[nodiscard]] constexpr usize bucket_idx_from_hash(u64 h) const noexcept { return static_cast<usize>(h >> shift_); }
 
     template <class KArg>
-    [[nodiscard]] usize find_slot_idx(const KArg &k) const {
+    [[nodiscard]] usize find_slot_idx(const KArg &k) const noexcept {
         if (bucket_count_ == 0) return kHashNotFound;
         const u64 h = mixed_hash(k);
         u32 dist_and_fp = dist_and_fp_from_hash(h);
@@ -763,7 +778,7 @@ struct SegmentedHashCore {
     }
 
     template <class KArg>
-    [[nodiscard]] ProbeResult probe_key(const KArg &k, u64 h) const {
+    [[nodiscard]] ProbeResult probe_key(const KArg &k, u64 h) const noexcept {
         u32 dist_and_fp = dist_and_fp_from_hash(h);
         usize idx = bucket_idx_from_hash(h);
         while (dist_and_fp <= buckets_[idx].dist_and_fingerprint) {
@@ -789,7 +804,7 @@ struct SegmentedHashCore {
         return ProbeResult{idx, dist_and_fp, false};
     }
 
-    [[nodiscard]] SlotHandle acquire_slot() {
+    [[nodiscard]] SlotHandle acquire_slot() noexcept {
         if (!free_slots_.empty()) {
             const u32 slot_idx = free_slots_.back();
             return SlotHandle{slot_idx, static_cast<usize>(slot_idx) >> kBlockShift, static_cast<u32>(slot_idx & kBlockMask), true};
@@ -818,7 +833,7 @@ struct SegmentedHashCore {
                                                                          bucket_idx);
     }
 
-    void rehash_buckets(usize new_bucket_count) {
+    void rehash_buckets(usize new_bucket_count) noexcept {
         if (new_bucket_count == 0) {
             if (buckets_) {
                 loia::free_array(buckets_, bucket_count_);
@@ -833,7 +848,6 @@ struct SegmentedHashCore {
         HashBucket *new_buckets = alloc_zeroed_buckets(new_bucket_count);
         const usize new_mask = new_bucket_count - 1;
         const u32 new_shift = shift_for_buckets(new_bucket_count);
-        auto free_guard = loia::make_defer([new_buckets, new_bucket_count]() noexcept { loia::free_array(new_buckets, new_bucket_count); });
         const usize n_segs = segments_.size();
         for (usize s = 0; s < n_segs; ++s) {
             Segment *seg = segments_[s];
@@ -854,7 +868,6 @@ struct SegmentedHashCore {
                                                                                  idx);
             }
         }
-        free_guard.dismiss();
         if (buckets_) {
             loia::free_array(buckets_, bucket_count_);
         }
@@ -865,7 +878,7 @@ struct SegmentedHashCore {
         max_bucket_load_ = max_load_for_buckets(new_bucket_count, max_load_factor_);
     }
 
-    void ensure_bucket_capacity_for_one_more() {
+    void ensure_bucket_capacity_for_one_more() noexcept {
         const usize needed = size_ + 1;
         if (bucket_count_ != 0 && needed <= max_bucket_load_) return;
         usize target = (bucket_count_ == 0) ? kMinHashBuckets : (bucket_count_ << 1);
@@ -877,7 +890,7 @@ struct SegmentedHashCore {
         rehash_buckets(target);
     }
 
-    void rehash(usize count) {
+    void rehash(usize count) noexcept {
         if (count == 0 && size_ == 0) {
             rehash_buckets(0);
             return;
@@ -890,7 +903,7 @@ struct SegmentedHashCore {
         rehash_buckets(target);
     }
 
-    void reserve(usize elem_count) {
+    void reserve(usize elem_count) noexcept {
         if (elem_count == 0) return;
         const usize target_buckets = buckets_for_elements(elem_count, max_load_factor_);
         if (target_buckets == 0) loia::oom_abort();
@@ -899,7 +912,7 @@ struct SegmentedHashCore {
         }
     }
 
-    void set_max_load_factor(f32 ml) {
+    void set_max_load_factor(f32 ml) noexcept {
         max_load_factor_ = clamp_load_factor(ml);
         if (bucket_count_ > 0) {
             max_bucket_load_ = max_load_for_buckets(bucket_count_, max_load_factor_);
@@ -953,7 +966,7 @@ struct SegmentedHashCore {
     }
 
     template <class KArg>
-    usize erase_by_key(const KArg &k) {
+    usize erase_by_key(const KArg &k) noexcept {
         if (bucket_count_ == 0) return 0;
         const u64 h = mixed_hash(k);
         const ProbeResult res = probe_key(k, h);
@@ -962,7 +975,7 @@ struct SegmentedHashCore {
         return 1;
     }
 
-    iterator erase_at_iter(const_iterator pos) {
+    iterator erase_at_iter(const_iterator pos) noexcept {
         detail::debug_assert(pos.table_ == this && pos.seg_idx_ < segments_.size());
         const_iterator next_c = pos;
         ++next_c;
@@ -976,7 +989,7 @@ struct SegmentedHashCore {
         return iterator(this, next_c.seg_idx_, next_c.slot_in_seg_);
     }
 
-    iterator erase_range(const_iterator first, const_iterator last) {
+    iterator erase_range(const_iterator first, const_iterator last) noexcept {
         while (first != last) {
             first = erase_at_iter(first);
         }
@@ -984,8 +997,7 @@ struct SegmentedHashCore {
     }
 
     void swap(SegmentedHashCore &other) noexcept(is_nothrow_swap_hash_functor<H>() && is_nothrow_swap_hash_functor<Eq>()) {
-        swap_hash_functor(hasher_, other.hasher_);
-        swap_hash_functor(eq_, other.eq_);
+        swap_hash_and_eq(hasher_, other.hasher_, eq_, other.eq_);
         segments_.swap(other.segments_);
         free_slots_.swap(other.free_slots_);
         loia::swap(buckets_, other.buckets_);
@@ -1082,7 +1094,7 @@ public:
     }
 
     HashMap(const HashMap &) = default;
-    HashMap(HashMap &&) noexcept(is_nothrow_move_constructible_v<Core>) = default;
+    HashMap(HashMap &&) noexcept = default;
     HashMap &operator=(const HashMap &) = default;
     HashMap &operator=(HashMap &&) noexcept(is_nothrow_move_assignable_v<Core>) = default;
     ~HashMap() noexcept = default;
@@ -1122,11 +1134,11 @@ public:
 
     [[nodiscard]] f32 max_load_factor() const noexcept { return core_.max_load_factor_; }
 
-    void max_load_factor(f32 ml) { core_.set_max_load_factor(ml); }
+    void max_load_factor(f32 ml) noexcept { core_.set_max_load_factor(ml); }
 
-    void reserve(usize n) { core_.reserve(n); }
+    void reserve(usize n) noexcept { core_.reserve(n); }
 
-    void rehash(usize n) { core_.rehash(n); }
+    void rehash(usize n) noexcept { core_.rehash(n); }
 
     void clear() noexcept { core_.clear(); }
 
@@ -1136,67 +1148,67 @@ public:
 
     [[nodiscard]] const key_equal &key_eq() const noexcept { return core_.eq_; }
 
-    [[nodiscard]] iterator find(const K &k) [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] iterator find(const K &k) noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] iterator find(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator find(const KArg &k) noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const_iterator find(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return core_.find_value_idx(k) != detail::kHashNotFound; }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return core_.find_value_idx(k) != detail::kHashNotFound; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] bool contains(const KArg &k) const {
+    [[nodiscard]] bool contains(const KArg &k) const noexcept {
         return core_.find_value_idx(k) != detail::kHashNotFound;
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] usize count(const KArg &k) const {
+    [[nodiscard]] usize count(const KArg &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
-    [[nodiscard]] V &at(const K &k) [[clang::lifetimebound]] { return at_impl(k); }
+    [[nodiscard]] V &at(const K &k) noexcept [[clang::lifetimebound]] { return at_impl(k); }
 
-    [[nodiscard]] const V &at(const K &k) const [[clang::lifetimebound]] { return at_impl(k); }
+    [[nodiscard]] const V &at(const K &k) const noexcept [[clang::lifetimebound]] { return at_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] V &at(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] V &at(const KArg &k) noexcept [[clang::lifetimebound]] {
         return at_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const V &at(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const V &at(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return at_impl(k);
     }
 
-    [[nodiscard]] Optional<V &> get(const K &k) [[clang::lifetimebound]] { return get_impl(k); }
+    [[nodiscard]] Optional<V &> get(const K &k) noexcept [[clang::lifetimebound]] { return get_impl(k); }
 
-    [[nodiscard]] Optional<const V &> get(const K &k) const [[clang::lifetimebound]] { return get_impl(k); }
+    [[nodiscard]] Optional<const V &> get(const K &k) const noexcept [[clang::lifetimebound]] { return get_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] Optional<V &> get(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<V &> get(const KArg &k) noexcept [[clang::lifetimebound]] {
         return get_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] Optional<const V &> get(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<const V &> get(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return get_impl(k);
     }
 
@@ -1220,7 +1232,7 @@ public:
         return try_emplace_impl(val.first, val.second);
     }
 
-    Pair<iterator, bool> insert(value_type &&val)
+    Pair<iterator, bool> insert(value_type &&val) noexcept
         requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
     {
         return try_emplace_impl(loia::move(val.first), loia::move(val.second));
@@ -1232,7 +1244,7 @@ public:
         return insert(val).first;
     }
 
-    iterator insert(const_iterator, value_type &&val)
+    iterator insert(const_iterator, value_type &&val) noexcept
         requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
     {
         return insert(loia::move(val)).first;
@@ -1364,25 +1376,25 @@ public:
         return insert_or_assign(loia::forward<KArg>(k), loia::forward<M>(val)).first;
     }
 
-    usize erase(const K &k) { return core_.erase_by_key(k); }
+    usize erase(const K &k) noexcept { return core_.erase_by_key(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, iterator> &&
                  !is_convertible_v<KArg &&, const_iterator>)
-    usize erase(const KArg &k) {
+    usize erase(const KArg &k) noexcept {
         return core_.erase_by_key(k);
     }
 
-    iterator erase(iterator pos) { return erase(static_cast<const_iterator>(pos)); }
+    iterator erase(iterator pos) noexcept { return erase(static_cast<const_iterator>(pos)); }
 
-    iterator erase(const_iterator pos) {
+    iterator erase(const_iterator pos) noexcept {
         detail::debug_assert(pos >= core_.values_.begin() && pos < core_.values_.end());
         const usize idx = static_cast<usize>(pos - core_.values_.begin());
         core_.erase_at_value_idx(idx);
         return core_.values_.begin() + idx;
     }
 
-    iterator erase(const_iterator first, const_iterator last) {
+    iterator erase(const_iterator first, const_iterator last) noexcept {
         detail::debug_assert(first >= core_.values_.begin() && first <= last && last <= core_.values_.end());
         const usize idx_first = static_cast<usize>(first - core_.values_.begin());
         const usize idx_last = static_cast<usize>(last - core_.values_.begin());
@@ -1413,53 +1425,59 @@ public:
 
     void swap(HashMap &other) noexcept(noexcept(core_.swap(other.core_))) { core_.swap(other.core_); }
 
-    friend bool operator==(const HashMap &lhs, const HashMap &rhs) {
+    friend bool operator==(const HashMap &lhs, const HashMap &rhs) noexcept
+        requires(NothrowEqComparable<V>)
+    {
         if (lhs.size() != rhs.size()) return false;
         for (const auto &kv : lhs.core_.values_) {
             const auto it = rhs.find(kv.first);
-            if (it == rhs.end() || !(it->second == kv.second)) return false;
+            if (it == rhs.end() || !static_cast<bool>(it->second == kv.second)) return false;
         }
         return true;
     }
 
-    friend bool operator!=(const HashMap &lhs, const HashMap &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const HashMap &lhs, const HashMap &rhs) noexcept
+        requires(NothrowEqComparable<V>)
+    {
+        return !(lhs == rhs);
+    }
 
 private:
     template <class KArg>
-    [[nodiscard]] iterator find_impl(const KArg &k) {
+    [[nodiscard]] iterator find_impl(const KArg &k) noexcept {
         const usize idx = core_.find_value_idx(k);
         return idx == detail::kHashNotFound ? core_.values_.end() : (core_.values_.begin() + idx);
     }
 
     template <class KArg>
-    [[nodiscard]] const_iterator find_impl(const KArg &k) const {
+    [[nodiscard]] const_iterator find_impl(const KArg &k) const noexcept {
         const usize idx = core_.find_value_idx(k);
         return idx == detail::kHashNotFound ? core_.values_.end() : (core_.values_.begin() + idx);
     }
 
     template <class KArg>
-    [[nodiscard]] V &at_impl(const KArg &k) {
+    [[nodiscard]] V &at_impl(const KArg &k) noexcept {
         const usize idx = core_.find_value_idx(k);
         if (idx == detail::kHashNotFound) __builtin_trap();
         return core_.values_[idx].second;
     }
 
     template <class KArg>
-    [[nodiscard]] const V &at_impl(const KArg &k) const {
+    [[nodiscard]] const V &at_impl(const KArg &k) const noexcept {
         const usize idx = core_.find_value_idx(k);
         if (idx == detail::kHashNotFound) __builtin_trap();
         return core_.values_[idx].second;
     }
 
     template <class KArg>
-    [[nodiscard]] Optional<V &> get_impl(const KArg &k) {
+    [[nodiscard]] Optional<V &> get_impl(const KArg &k) noexcept {
         const usize idx = core_.find_value_idx(k);
         if (idx == detail::kHashNotFound) return nullopt;
         return core_.values_[idx].second;
     }
 
     template <class KArg>
-    [[nodiscard]] Optional<const V &> get_impl(const KArg &k) const {
+    [[nodiscard]] Optional<const V &> get_impl(const KArg &k) const noexcept {
         const usize idx = core_.find_value_idx(k);
         if (idx == detail::kHashNotFound) return nullopt;
         return core_.values_[idx].second;
@@ -1580,7 +1598,7 @@ public:
     }
 
     HashSet(const HashSet &) = default;
-    HashSet(HashSet &&) noexcept(is_nothrow_move_constructible_v<Core>) = default;
+    HashSet(HashSet &&) noexcept = default;
     HashSet &operator=(const HashSet &) = default;
     HashSet &operator=(HashSet &&) noexcept(is_nothrow_move_assignable_v<Core>) = default;
     ~HashSet() noexcept = default;
@@ -1616,11 +1634,11 @@ public:
 
     [[nodiscard]] f32 max_load_factor() const noexcept { return core_.max_load_factor_; }
 
-    void max_load_factor(f32 ml) { core_.set_max_load_factor(ml); }
+    void max_load_factor(f32 ml) noexcept { core_.set_max_load_factor(ml); }
 
-    void reserve(usize n) { core_.reserve(n); }
+    void reserve(usize n) noexcept { core_.reserve(n); }
 
-    void rehash(usize n) { core_.rehash(n); }
+    void rehash(usize n) noexcept { core_.rehash(n); }
 
     void clear() noexcept { core_.clear(); }
 
@@ -1630,27 +1648,27 @@ public:
 
     [[nodiscard]] const key_equal &key_eq() const noexcept { return core_.eq_; }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const_iterator find(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return core_.find_value_idx(k) != detail::kHashNotFound; }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return core_.find_value_idx(k) != detail::kHashNotFound; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] bool contains(const KArg &k) const {
+    [[nodiscard]] bool contains(const KArg &k) const noexcept {
         return core_.find_value_idx(k) != detail::kHashNotFound;
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] usize count(const KArg &k) const {
+    [[nodiscard]] usize count(const KArg &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
@@ -1660,7 +1678,7 @@ public:
         return insert_impl(k);
     }
 
-    Pair<iterator, bool> insert(K &&k)
+    Pair<iterator, bool> insert(K &&k) noexcept
         requires(is_move_constructible_v<K>)
     {
         return insert_impl(loia::move(k));
@@ -1678,7 +1696,7 @@ public:
         return insert(k).first;
     }
 
-    iterator insert(const_iterator, K &&k)
+    iterator insert(const_iterator, K &&k) noexcept
         requires(is_move_constructible_v<K>)
     {
         return insert(loia::move(k)).first;
@@ -1708,22 +1726,22 @@ public:
         return emplace(loia::forward<Args>(args)...).first;
     }
 
-    usize erase(const K &k) { return core_.erase_by_key(k); }
+    usize erase(const K &k) noexcept { return core_.erase_by_key(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, const_iterator>)
-    usize erase(const KArg &k) {
+    usize erase(const KArg &k) noexcept {
         return core_.erase_by_key(k);
     }
 
-    iterator erase(const_iterator pos) {
+    iterator erase(const_iterator pos) noexcept {
         detail::debug_assert(pos >= core_.values_.begin() && pos < core_.values_.end());
         const usize idx = static_cast<usize>(pos - core_.values_.begin());
         core_.erase_at_value_idx(idx);
         return core_.values_.begin() + idx;
     }
 
-    iterator erase(const_iterator first, const_iterator last) {
+    iterator erase(const_iterator first, const_iterator last) noexcept {
         detail::debug_assert(first >= core_.values_.begin() && first <= last && last <= core_.values_.end());
         const usize idx_first = static_cast<usize>(first - core_.values_.begin());
         const usize idx_last = static_cast<usize>(last - core_.values_.begin());
@@ -1754,7 +1772,7 @@ public:
 
     void swap(HashSet &other) noexcept(noexcept(core_.swap(other.core_))) { core_.swap(other.core_); }
 
-    friend bool operator==(const HashSet &lhs, const HashSet &rhs) {
+    friend bool operator==(const HashSet &lhs, const HashSet &rhs) noexcept {
         if (lhs.size() != rhs.size()) return false;
         for (const auto &k : lhs.core_.values_) {
             if (!rhs.contains(k)) return false;
@@ -1762,11 +1780,11 @@ public:
         return true;
     }
 
-    friend bool operator!=(const HashSet &lhs, const HashSet &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const HashSet &lhs, const HashSet &rhs) noexcept { return !(lhs == rhs); }
 
 private:
     template <class KArg>
-    [[nodiscard]] const_iterator find_impl(const KArg &k) const {
+    [[nodiscard]] const_iterator find_impl(const KArg &k) const noexcept {
         const usize idx = core_.find_value_idx(k);
         return idx == detail::kHashNotFound ? core_.values_.end() : (core_.values_.begin() + idx);
     }
@@ -1848,7 +1866,7 @@ public:
     }
 
     SegmentedHashMap(const SegmentedHashMap &) = default;
-    SegmentedHashMap(SegmentedHashMap &&) noexcept(is_nothrow_move_constructible_v<Core>) = default;
+    SegmentedHashMap(SegmentedHashMap &&) noexcept = default;
     SegmentedHashMap &operator=(const SegmentedHashMap &) = default;
     SegmentedHashMap &operator=(SegmentedHashMap &&) noexcept(is_nothrow_move_assignable_v<Core>) = default;
     ~SegmentedHashMap() noexcept = default;
@@ -1888,11 +1906,11 @@ public:
 
     [[nodiscard]] f32 max_load_factor() const noexcept { return core_.max_load_factor_; }
 
-    void max_load_factor(f32 ml) { core_.set_max_load_factor(ml); }
+    void max_load_factor(f32 ml) noexcept { core_.set_max_load_factor(ml); }
 
-    void reserve(usize n) { core_.reserve(n); }
+    void reserve(usize n) noexcept { core_.reserve(n); }
 
-    void rehash(usize n) { core_.rehash(n); }
+    void rehash(usize n) noexcept { core_.rehash(n); }
 
     void clear() noexcept { core_.clear(); }
 
@@ -1900,67 +1918,67 @@ public:
 
     [[nodiscard]] const key_equal &key_eq() const noexcept { return core_.eq_; }
 
-    [[nodiscard]] iterator find(const K &k) [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] iterator find(const K &k) noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] iterator find(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator find(const KArg &k) noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const_iterator find(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return core_.find_slot_idx(k) != detail::kHashNotFound; }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return core_.find_slot_idx(k) != detail::kHashNotFound; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] bool contains(const KArg &k) const {
+    [[nodiscard]] bool contains(const KArg &k) const noexcept {
         return core_.find_slot_idx(k) != detail::kHashNotFound;
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] usize count(const KArg &k) const {
+    [[nodiscard]] usize count(const KArg &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
-    [[nodiscard]] V &at(const K &k) [[clang::lifetimebound]] { return at_impl(k); }
+    [[nodiscard]] V &at(const K &k) noexcept [[clang::lifetimebound]] { return at_impl(k); }
 
-    [[nodiscard]] const V &at(const K &k) const [[clang::lifetimebound]] { return at_impl(k); }
+    [[nodiscard]] const V &at(const K &k) const noexcept [[clang::lifetimebound]] { return at_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] V &at(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] V &at(const KArg &k) noexcept [[clang::lifetimebound]] {
         return at_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const V &at(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const V &at(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return at_impl(k);
     }
 
-    [[nodiscard]] Optional<V &> get(const K &k) [[clang::lifetimebound]] { return get_impl(k); }
+    [[nodiscard]] Optional<V &> get(const K &k) noexcept [[clang::lifetimebound]] { return get_impl(k); }
 
-    [[nodiscard]] Optional<const V &> get(const K &k) const [[clang::lifetimebound]] { return get_impl(k); }
+    [[nodiscard]] Optional<const V &> get(const K &k) const noexcept [[clang::lifetimebound]] { return get_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] Optional<V &> get(const KArg &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<V &> get(const KArg &k) noexcept [[clang::lifetimebound]] {
         return get_impl(k);
     }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] Optional<const V &> get(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<const V &> get(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return get_impl(k);
     }
 
@@ -1984,7 +2002,7 @@ public:
         return try_emplace_impl(val.first, val.second);
     }
 
-    Pair<iterator, bool> insert(value_type &&val)
+    Pair<iterator, bool> insert(value_type &&val) noexcept
         requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
     {
         return try_emplace_impl(loia::move(val.first), loia::move(val.second));
@@ -1996,7 +2014,7 @@ public:
         return insert(val).first;
     }
 
-    iterator insert(const_iterator, value_type &&val)
+    iterator insert(const_iterator, value_type &&val) noexcept
         requires(is_move_constructible_v<K> && is_move_constructible_v<V>)
     {
         return insert(loia::move(val)).first;
@@ -2128,20 +2146,20 @@ public:
         return insert_or_assign(loia::forward<KArg>(k), loia::forward<M>(val)).first;
     }
 
-    usize erase(const K &k) { return core_.erase_by_key(k); }
+    usize erase(const K &k) noexcept { return core_.erase_by_key(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, iterator> &&
                  !is_convertible_v<KArg &&, const_iterator>)
-    usize erase(const KArg &k) {
+    usize erase(const KArg &k) noexcept {
         return core_.erase_by_key(k);
     }
 
-    iterator erase(iterator pos) { return core_.erase_at_iter(pos); }
+    iterator erase(iterator pos) noexcept { return core_.erase_at_iter(pos); }
 
-    iterator erase(const_iterator pos) { return core_.erase_at_iter(pos); }
+    iterator erase(const_iterator pos) noexcept { return core_.erase_at_iter(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) { return core_.erase_range(first, last); }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return core_.erase_range(first, last); }
 
     template <class Pred>
     usize erase_if(Pred pred) {
@@ -2159,53 +2177,59 @@ public:
 
     void swap(SegmentedHashMap &other) noexcept(noexcept(core_.swap(other.core_))) { core_.swap(other.core_); }
 
-    friend bool operator==(const SegmentedHashMap &lhs, const SegmentedHashMap &rhs) {
+    friend bool operator==(const SegmentedHashMap &lhs, const SegmentedHashMap &rhs) noexcept
+        requires(NothrowEqComparable<V>)
+    {
         if (lhs.size() != rhs.size()) return false;
         for (const auto &kv : lhs) {
             const auto it = rhs.find(kv.first);
-            if (it == rhs.end() || !(it->second == kv.second)) return false;
+            if (it == rhs.end() || !static_cast<bool>(it->second == kv.second)) return false;
         }
         return true;
     }
 
-    friend bool operator!=(const SegmentedHashMap &lhs, const SegmentedHashMap &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const SegmentedHashMap &lhs, const SegmentedHashMap &rhs) noexcept
+        requires(NothrowEqComparable<V>)
+    {
+        return !(lhs == rhs);
+    }
 
 private:
     template <class KArg>
-    [[nodiscard]] iterator find_impl(const KArg &k) {
+    [[nodiscard]] iterator find_impl(const KArg &k) noexcept {
         const usize slot = core_.find_slot_idx(k);
         return slot == detail::kHashNotFound ? core_.end() : core_.make_iter_for_slot(static_cast<u32>(slot));
     }
 
     template <class KArg>
-    [[nodiscard]] const_iterator find_impl(const KArg &k) const {
+    [[nodiscard]] const_iterator find_impl(const KArg &k) const noexcept {
         const usize slot = core_.find_slot_idx(k);
         return slot == detail::kHashNotFound ? core_.end() : core_.make_citer_for_slot(static_cast<u32>(slot));
     }
 
     template <class KArg>
-    [[nodiscard]] V &at_impl(const KArg &k) {
+    [[nodiscard]] V &at_impl(const KArg &k) noexcept {
         const usize slot = core_.find_slot_idx(k);
         if (slot == detail::kHashNotFound) __builtin_trap();
         return core_.slot_ptr_by_idx(static_cast<u32>(slot))->second;
     }
 
     template <class KArg>
-    [[nodiscard]] const V &at_impl(const KArg &k) const {
+    [[nodiscard]] const V &at_impl(const KArg &k) const noexcept {
         const usize slot = core_.find_slot_idx(k);
         if (slot == detail::kHashNotFound) __builtin_trap();
         return core_.slot_ptr_by_idx(static_cast<u32>(slot))->second;
     }
 
     template <class KArg>
-    [[nodiscard]] Optional<V &> get_impl(const KArg &k) {
+    [[nodiscard]] Optional<V &> get_impl(const KArg &k) noexcept {
         const usize slot = core_.find_slot_idx(k);
         if (slot == detail::kHashNotFound) return nullopt;
         return core_.slot_ptr_by_idx(static_cast<u32>(slot))->second;
     }
 
     template <class KArg>
-    [[nodiscard]] Optional<const V &> get_impl(const KArg &k) const {
+    [[nodiscard]] Optional<const V &> get_impl(const KArg &k) const noexcept {
         const usize slot = core_.find_slot_idx(k);
         if (slot == detail::kHashNotFound) return nullopt;
         return core_.slot_ptr_by_idx(static_cast<u32>(slot))->second;
@@ -2326,7 +2350,7 @@ public:
     }
 
     SegmentedHashSet(const SegmentedHashSet &) = default;
-    SegmentedHashSet(SegmentedHashSet &&) noexcept(is_nothrow_move_constructible_v<Core>) = default;
+    SegmentedHashSet(SegmentedHashSet &&) noexcept = default;
     SegmentedHashSet &operator=(const SegmentedHashSet &) = default;
     SegmentedHashSet &operator=(SegmentedHashSet &&) noexcept(is_nothrow_move_assignable_v<Core>) = default;
     ~SegmentedHashSet() noexcept = default;
@@ -2362,11 +2386,11 @@ public:
 
     [[nodiscard]] f32 max_load_factor() const noexcept { return core_.max_load_factor_; }
 
-    void max_load_factor(f32 ml) { core_.set_max_load_factor(ml); }
+    void max_load_factor(f32 ml) noexcept { core_.set_max_load_factor(ml); }
 
-    void reserve(usize n) { core_.reserve(n); }
+    void reserve(usize n) noexcept { core_.reserve(n); }
 
-    void rehash(usize n) { core_.rehash(n); }
+    void rehash(usize n) noexcept { core_.rehash(n); }
 
     void clear() noexcept { core_.clear(); }
 
@@ -2374,27 +2398,27 @@ public:
 
     [[nodiscard]] const key_equal &key_eq() const noexcept { return core_.eq_; }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] const_iterator find(const KArg &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const KArg &k) const noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return core_.find_slot_idx(k) != detail::kHashNotFound; }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return core_.find_slot_idx(k) != detail::kHashNotFound; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] bool contains(const KArg &k) const {
+    [[nodiscard]] bool contains(const KArg &k) const noexcept {
         return core_.find_slot_idx(k) != detail::kHashNotFound;
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq>)
-    [[nodiscard]] usize count(const KArg &k) const {
+    [[nodiscard]] usize count(const KArg &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
@@ -2404,7 +2428,7 @@ public:
         return insert_impl(k);
     }
 
-    Pair<iterator, bool> insert(K &&k)
+    Pair<iterator, bool> insert(K &&k) noexcept
         requires(is_move_constructible_v<K>)
     {
         return insert_impl(loia::move(k));
@@ -2422,7 +2446,7 @@ public:
         return insert(k).first;
     }
 
-    iterator insert(const_iterator, K &&k)
+    iterator insert(const_iterator, K &&k) noexcept
         requires(is_move_constructible_v<K>)
     {
         return insert(loia::move(k)).first;
@@ -2452,17 +2476,17 @@ public:
         return emplace(loia::forward<Args>(args)...).first;
     }
 
-    usize erase(const K &k) { return core_.erase_by_key(k); }
+    usize erase(const K &k) noexcept { return core_.erase_by_key(k); }
 
     template <class KArg>
         requires(detail::TransparentHashKey<K, KArg, H, Eq> && !is_convertible_v<KArg &&, const_iterator>)
-    usize erase(const KArg &k) {
+    usize erase(const KArg &k) noexcept {
         return core_.erase_by_key(k);
     }
 
-    iterator erase(const_iterator pos) { return core_.erase_at_iter(pos); }
+    iterator erase(const_iterator pos) noexcept { return core_.erase_at_iter(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) {
+    iterator erase(const_iterator first, const_iterator last) noexcept {
         while (first != last) {
             first = core_.erase_at_iter(first);
         }
@@ -2485,7 +2509,7 @@ public:
 
     void swap(SegmentedHashSet &other) noexcept(noexcept(core_.swap(other.core_))) { core_.swap(other.core_); }
 
-    friend bool operator==(const SegmentedHashSet &lhs, const SegmentedHashSet &rhs) {
+    friend bool operator==(const SegmentedHashSet &lhs, const SegmentedHashSet &rhs) noexcept {
         if (lhs.size() != rhs.size()) return false;
         for (const auto &k : lhs) {
             if (!rhs.contains(k)) return false;
@@ -2493,11 +2517,11 @@ public:
         return true;
     }
 
-    friend bool operator!=(const SegmentedHashSet &lhs, const SegmentedHashSet &rhs) { return !(lhs == rhs); }
+    friend bool operator!=(const SegmentedHashSet &lhs, const SegmentedHashSet &rhs) noexcept { return !(lhs == rhs); }
 
 private:
     template <class KArg>
-    [[nodiscard]] const_iterator find_impl(const KArg &k) const {
+    [[nodiscard]] const_iterator find_impl(const KArg &k) const noexcept {
         const usize slot = core_.find_slot_idx(k);
         return slot == detail::kHashNotFound ? core_.end() : core_.make_citer_for_slot(static_cast<u32>(slot));
     }

@@ -219,76 +219,10 @@ static_assert(CanTryEmplace<loia::HashMap<int, int *>, int, loia::nullptr_t>);
 static_assert(CanInsertOrAssign<loia::HashMap<int, int *>, int, int *>);
 static_assert(CanEmplace2<loia::SegmentedHashMap<int, int *>, int, int *>);
 
-struct ThrowingMoveAssignHash {
-    int seed = 0;
-
-    ThrowingMoveAssignHash() noexcept = default;
-    ThrowingMoveAssignHash(const ThrowingMoveAssignHash &) = default;
-    ThrowingMoveAssignHash(ThrowingMoveAssignHash &&) noexcept = default;
-    ThrowingMoveAssignHash &operator=(const ThrowingMoveAssignHash &) = default;
-
-    ThrowingMoveAssignHash &operator=(ThrowingMoveAssignHash &&o) noexcept(false) {
-        seed = o.seed;
-        return *this;
-    }
-
-    [[nodiscard]] loia::u64 operator()(int x) const noexcept { return loia::hash_u64(static_cast<loia::u64>(x ^ seed)); }
-};
-
-struct ThrowingMoveCtorHash {
-    static inline bool throw_on_move = false;
-    int seed = 0;
-
-    ThrowingMoveCtorHash() noexcept = default;
-    ThrowingMoveCtorHash(const ThrowingMoveCtorHash &) = default;
-
-    ThrowingMoveCtorHash(ThrowingMoveCtorHash &&o) noexcept(false) : seed(o.seed) {
-        if (throw_on_move) {
-#if defined(__cpp_exceptions)
-            throw 1;
-#endif
-        }
-    }
-
-    ThrowingMoveCtorHash &operator=(const ThrowingMoveCtorHash &) = default;
-    ThrowingMoveCtorHash &operator=(ThrowingMoveCtorHash &&) noexcept = default;
-
-    [[nodiscard]] loia::u64 operator()(int x) const noexcept { return loia::hash_u64(static_cast<loia::u64>(x ^ seed)); }
-};
-
-struct ThrowingMoveCtorEq {
-    static inline bool throw_on_move = false;
-    int tag = 0;
-
-    ThrowingMoveCtorEq() noexcept = default;
-    ThrowingMoveCtorEq(const ThrowingMoveCtorEq &) = default;
-
-    ThrowingMoveCtorEq(ThrowingMoveCtorEq &&o) noexcept(false) : tag(o.tag) {
-        if (throw_on_move) {
-#if defined(__cpp_exceptions)
-            throw 2;
-#endif
-        }
-    }
-
-    ThrowingMoveCtorEq &operator=(const ThrowingMoveCtorEq &) = default;
-    ThrowingMoveCtorEq &operator=(ThrowingMoveCtorEq &&) noexcept = default;
-
-    [[nodiscard]] bool operator()(int a, int b) const noexcept { return a == b; }
-};
-
 static_assert(loia::is_nothrow_move_constructible_v<loia::HashMap<int, int>>);
 static_assert(loia::is_nothrow_move_assignable_v<loia::HashMap<int, int>>);
 static_assert(loia::is_nothrow_move_constructible_v<loia::SegmentedHashMap<int, int>>);
 static_assert(loia::is_nothrow_move_assignable_v<loia::SegmentedHashMap<int, int>>);
-static_assert(loia::is_nothrow_move_constructible_v<loia::HashMap<int, int, ThrowingMoveAssignHash>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::HashMap<int, int, ThrowingMoveAssignHash>>);
-static_assert(loia::is_nothrow_move_constructible_v<loia::SegmentedHashMap<int, int, ThrowingMoveAssignHash>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::SegmentedHashMap<int, int, ThrowingMoveAssignHash>>);
-static_assert(!loia::is_nothrow_move_constructible_v<loia::HashMap<int, int, ThrowingMoveCtorHash>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::HashMap<int, int, ThrowingMoveCtorHash>>);
-static_assert(!loia::is_nothrow_move_constructible_v<loia::SegmentedHashMap<int, int, ThrowingMoveCtorHash>>);
-static_assert(!loia::is_nothrow_move_assignable_v<loia::SegmentedHashMap<int, int, ThrowingMoveCtorHash>>);
 
 constexpr loia::u64 kConstexprHash = loia::hash_combine(loia::hash_u64(1), loia::hash_u64(2));
 static_assert(kConstexprHash != loia::hash_combine(loia::hash_u64(2), loia::hash_u64(1)));
@@ -1141,238 +1075,117 @@ TEST(HashMapTest, NanLoadFactorAndBareSubscript) {
     EXPECT_EQ(empty_m.at(1), 2);
 }
 
-#if defined(__cpp_exceptions)
 namespace {
 
-struct CountingThrowingHash {
-    static inline int calls = 0;
-    static inline int throw_at = -1;
-
-    static void reset(int at = -1) noexcept {
-        calls = 0;
-        throw_at = at;
-    }
-
-    [[nodiscard]] loia::u64 operator()(int x) const {
-        ++calls;
-        if (throw_at > 0 && calls == throw_at) {
-            throw 99;
-        }
-        return loia::hash_u64(static_cast<loia::u64>(x));
-    }
+struct ThrowingHash {
+    [[nodiscard]] loia::u64 operator()(int x) const { return loia::hash_u64(static_cast<loia::u64>(x)); }
 };
 
-struct ThrowingMoveAssignVal {
-    static inline int live = 0;
-    static inline bool throw_on_move_assign = false;
+struct ThrowingU64Proxy {
+    loia::u64 value = 0;
 
-    int val = 0;
-
-    ThrowingMoveAssignVal() noexcept { ++live; }
-
-    explicit ThrowingMoveAssignVal(int v) noexcept : val(v) { ++live; }
-
-    ThrowingMoveAssignVal(const ThrowingMoveAssignVal &o) : val(o.val) { ++live; }
-
-    // Intentionally non-noexcept so DenseHashCore takes the move-assign swap-remove path.
-    ThrowingMoveAssignVal(ThrowingMoveAssignVal &&o) noexcept(false) : val(o.val) { ++live; }
-
-    ThrowingMoveAssignVal &operator=(const ThrowingMoveAssignVal &o) {
-        val = o.val;
-        return *this;
-    }
-
-    ThrowingMoveAssignVal &operator=(ThrowingMoveAssignVal &&o) {
-        if (throw_on_move_assign) {
-            throw 77;
-        }
-        val = o.val;
-        return *this;
-    }
-
-    ~ThrowingMoveAssignVal() noexcept { --live; }
+    operator loia::u64() const { return value; }
 };
 
-} // namespace
+struct ThrowingU64ConvertHash {
+    [[nodiscard]] ThrowingU64Proxy operator()(int x) const noexcept { return {loia::hash_u64(static_cast<loia::u64>(x))}; }
+};
 
-TEST(HashMapTest, ThrowingHasherDuringDenseEraseLeavesTableConsistent) {
-    TrackedObj::reset();
+struct ExplicitThrowingU64Proxy {
+    loia::u64 value = 0;
+
+    operator int() const noexcept { return static_cast<int>(value); }
+
+    explicit operator loia::u64() const { return value; }
+};
+
+struct ExplicitThrowingU64Hash {
+    [[nodiscard]] ExplicitThrowingU64Proxy operator()(int x) const noexcept { return {loia::hash_u64(static_cast<loia::u64>(x))}; }
+};
+
+struct ThrowingKeyEq {
+    [[nodiscard]] bool operator()(int a, int b) const { return a == b; }
+};
+
+static_assert(!loia::NothrowHasher<const ThrowingHash, const int &>);
+static_assert(!loia::NothrowHasher<const ThrowingU64ConvertHash, const int &>);
+static_assert(!loia::NothrowHasher<const ExplicitThrowingU64Hash, const int &>);
+static_assert(!loia::NothrowBinaryPredicate<const ThrowingKeyEq, const int &>);
+
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().find(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().contains(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().count(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().at(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().get(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().reserve(16)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().rehash(16)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().max_load_factor(0.75f)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().erase(1)));
+static_assert(noexcept(loia::declval<loia::HashMap<int, int> &>().insert(loia::Pair<int, int>{1, 2})));
+static_assert(noexcept(loia::declval<loia::SegmentedHashMap<int, int> &>().find(1)));
+static_assert(noexcept(loia::declval<loia::SegmentedHashMap<int, int> &>().reserve(16)));
+static_assert(noexcept(loia::declval<loia::SegmentedHashMap<int, int> &>().rehash(16)));
+static_assert(noexcept(loia::declval<loia::SegmentedHashMap<int, int> &>().erase(1)));
+static_assert(noexcept(loia::declval<loia::HashSet<int> &>().insert(1)));
+static_assert(noexcept(loia::declval<loia::SegmentedHashSet<int> &>().insert(1)));
+
+#if defined(__cpp_exceptions)
+struct SeededThrowingSwapHash {
+    loia::u64 seed = 0;
+
+    [[nodiscard]] loia::u64 operator()(int x) const noexcept { return loia::hash_u64(static_cast<loia::u64>(x) ^ seed); }
+
+    friend void swap(SeededThrowingSwapHash &a, SeededThrowingSwapHash &b) { loia::swap(a.seed, b.seed); }
+};
+
+struct ThrowingSwapKeyEq {
+    int tag = 0;
+
+    [[nodiscard]] bool operator()(int a, int b) const noexcept { return a == b; }
+
+    friend void swap(ThrowingSwapKeyEq &, ThrowingSwapKeyEq &) { throw 31; }
+};
+
+TEST(HashMapTest, ThrowingKeyEqSwapRestoresHasherAndPreservesLookups) {
     {
-        CountingThrowingHash::reset();
-        loia::HashMap<int, TrackedObj, CountingThrowingHash> m;
-        m.try_emplace(10, 100, loia::StrView("ten_long_payload_for_heap_allocation"));
-        m.try_emplace(20, 200, loia::StrView("twenty_long_payload_for_heap_allocation"));
-        m.try_emplace(30, 300, loia::StrView("thirty_long_payload_for_heap_allocation"));
-        ASSERT_EQ(TrackedObj::live, 3);
-
-        // Erase non-last key (10): call #1 hashes key 10, call #2 hashes moved-back key 30.
-        CountingThrowingHash::reset(2);
-        bool caught = false;
-        try {
-            loia::ignore = m.erase(10);
-        } catch (int e) {
-            caught = (e == 99);
+        loia::HashSet<int, SeededThrowingSwapHash, ThrowingSwapKeyEq> a(0, SeededThrowingSwapHash{0x1111ULL}, ThrowingSwapKeyEq{1});
+        loia::HashSet<int, SeededThrowingSwapHash, ThrowingSwapKeyEq> b(0, SeededThrowingSwapHash{0x9999ULL}, ThrowingSwapKeyEq{2});
+        for (int i = 0; i < 32; ++i) {
+            a.insert(i);
+            b.insert(i + 100);
         }
-        EXPECT_TRUE(caught);
-        CountingThrowingHash::reset();
-
-        // Strong guarantee: table is untouched and every bucket points in-bounds.
-        EXPECT_EQ(m.size(), 3U);
-        EXPECT_EQ(TrackedObj::live, 3);
-        EXPECT_EQ(m.at(10).id, 100);
-        EXPECT_EQ(m.at(20).id, 200);
-        EXPECT_EQ(m.at(30).id, 300);
-
-        // Same check for iterator erase of non-last entry.
-        CountingThrowingHash::reset(2);
-        caught = false;
-        try {
-            loia::ignore = m.erase(m.cbegin());
-        } catch (int e) {
-            caught = (e == 99);
-        }
-        EXPECT_TRUE(caught);
-        CountingThrowingHash::reset();
-
-        EXPECT_EQ(m.size(), 3U);
-        EXPECT_EQ(TrackedObj::live, 3);
-        EXPECT_EQ(m.at(10).id, 100);
-        EXPECT_EQ(m.at(20).id, 200);
-        EXPECT_EQ(m.at(30).id, 300);
-
-        // Normal erase after disarming works cleanly.
-        EXPECT_EQ(m.erase(10), 1U);
-        EXPECT_EQ(m.size(), 2U);
-        EXPECT_FALSE(m.contains(10));
-        EXPECT_EQ(m.at(20).id, 200);
-        EXPECT_EQ(m.at(30).id, 300);
-    }
-    EXPECT_EQ(TrackedObj::live, 0);
-
-    // Throwing value move-assignment during non-last dense erase leaves buckets & keys consistent.
-    ThrowingMoveAssignVal::live = 0;
-    ThrowingMoveAssignVal::throw_on_move_assign = false;
-    {
-        loia::HashMap<int, ThrowingMoveAssignVal> vm;
-        vm.try_emplace(1, 10);
-        vm.try_emplace(2, 20);
-        vm.try_emplace(3, 30);
-        ASSERT_EQ(ThrowingMoveAssignVal::live, 3);
-
-        ThrowingMoveAssignVal::throw_on_move_assign = true;
-        bool caught = false;
-        try {
-            loia::ignore = vm.erase(1);
-        } catch (int e) {
-            caught = (e == 77);
-        }
-        EXPECT_TRUE(caught);
-        ThrowingMoveAssignVal::throw_on_move_assign = false;
-
-        EXPECT_EQ(vm.size(), 3U);
-        EXPECT_EQ(ThrowingMoveAssignVal::live, 3);
-        EXPECT_EQ(vm.at(1).val, 10);
-        EXPECT_EQ(vm.at(2).val, 20);
-        EXPECT_EQ(vm.at(3).val, 30);
-
-        EXPECT_EQ(vm.erase(1), 1U);
-        EXPECT_EQ(vm.size(), 2U);
-        EXPECT_EQ(vm.at(2).val, 20);
-        EXPECT_EQ(vm.at(3).val, 30);
-    }
-    EXPECT_EQ(ThrowingMoveAssignVal::live, 0);
-}
-
-TEST(HashMapTest, ThrowingFunctorMoveCtorPreservesSourceWithoutLeaks) {
-    // Dense HashMap with throwing hasher move ctor.
-    TrackedObj::reset();
-    ThrowingMoveCtorHash::throw_on_move = false;
-    ThrowingMoveCtorEq::throw_on_move = false;
-    {
-        loia::HashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> src;
-        for (int i = 0; i < 80; ++i) {
-            src.try_emplace(i, i, loia::StrView("dense_move_ctor_payload_over_sso_limit"));
-        }
-        ASSERT_EQ(TrackedObj::live, 80);
-
-        ThrowingMoveCtorHash::throw_on_move = true;
-        bool caught_hash = false;
-        try {
-            loia::HashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> dst(loia::move(src));
-            (void) dst;
-        } catch (int e) {
-            caught_hash = (e == 1);
-        }
-        ThrowingMoveCtorHash::throw_on_move = false;
-        EXPECT_TRUE(caught_hash);
-        EXPECT_EQ(src.size(), 80U);
-        EXPECT_EQ(TrackedObj::live, 80);
-        for (int i = 0; i < 80; ++i) {
-            EXPECT_EQ(src.at(i).id, i);
-        }
-
-        // Now hasher move succeeds, eq move throws.
-        ThrowingMoveCtorEq::throw_on_move = true;
-        bool caught_eq = false;
-        try {
-            loia::HashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> dst(loia::move(src));
-            (void) dst;
-        } catch (int e) {
-            caught_eq = (e == 2);
-        }
-        ThrowingMoveCtorEq::throw_on_move = false;
-        EXPECT_TRUE(caught_eq);
-        EXPECT_EQ(src.size(), 80U);
-        EXPECT_EQ(TrackedObj::live, 80);
-        for (int i = 0; i < 80; ++i) {
-            EXPECT_EQ(src.at(i).id, i);
+        EXPECT_THROW(a.swap(b), int);
+        EXPECT_EQ(a.hash_function().seed, 0x1111ULL);
+        EXPECT_EQ(b.hash_function().seed, 0x9999ULL);
+        for (int i = 0; i < 32; ++i) {
+            EXPECT_TRUE(a.contains(i));
+            EXPECT_FALSE(a.contains(i + 100));
+            EXPECT_TRUE(b.contains(i + 100));
+            EXPECT_FALSE(b.contains(i));
         }
     }
-    EXPECT_EQ(TrackedObj::live, 0);
-
-    // SegmentedHashMap with throwing hasher and eq move ctors (spanning multiple 64-slot segments).
-    TrackedObj::reset();
     {
-        loia::SegmentedHashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> src;
-        for (int i = 0; i < 150; ++i) {
-            src.try_emplace(i, i, loia::StrView("segmented_move_ctor_payload_over_sso_limit"));
+        loia::SegmentedHashSet<int, SeededThrowingSwapHash, ThrowingSwapKeyEq> a(0, SeededThrowingSwapHash{0x2222ULL},
+                                                                                 ThrowingSwapKeyEq{1});
+        loia::SegmentedHashSet<int, SeededThrowingSwapHash, ThrowingSwapKeyEq> b(0, SeededThrowingSwapHash{0x8888ULL},
+                                                                                 ThrowingSwapKeyEq{2});
+        for (int i = 0; i < 32; ++i) {
+            a.insert(i);
+            b.insert(i + 100);
         }
-        ASSERT_EQ(TrackedObj::live, 150);
-
-        ThrowingMoveCtorHash::throw_on_move = true;
-        bool caught_hash = false;
-        try {
-            loia::SegmentedHashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> dst(loia::move(src));
-            (void) dst;
-        } catch (int e) {
-            caught_hash = (e == 1);
-        }
-        ThrowingMoveCtorHash::throw_on_move = false;
-        EXPECT_TRUE(caught_hash);
-        EXPECT_EQ(src.size(), 150U);
-        EXPECT_EQ(TrackedObj::live, 150);
-        for (int i = 0; i < 150; ++i) {
-            EXPECT_EQ(src.at(i).id, i);
-        }
-
-        ThrowingMoveCtorEq::throw_on_move = true;
-        bool caught_eq = false;
-        try {
-            loia::SegmentedHashMap<int, TrackedObj, ThrowingMoveCtorHash, ThrowingMoveCtorEq> dst(loia::move(src));
-            (void) dst;
-        } catch (int e) {
-            caught_eq = (e == 2);
-        }
-        ThrowingMoveCtorEq::throw_on_move = false;
-        EXPECT_TRUE(caught_eq);
-        EXPECT_EQ(src.size(), 150U);
-        EXPECT_EQ(TrackedObj::live, 150);
-        for (int i = 0; i < 150; ++i) {
-            EXPECT_EQ(src.at(i).id, i);
+        EXPECT_THROW(a.swap(b), int);
+        EXPECT_EQ(a.hash_function().seed, 0x2222ULL);
+        EXPECT_EQ(b.hash_function().seed, 0x8888ULL);
+        for (int i = 0; i < 32; ++i) {
+            EXPECT_TRUE(a.contains(i));
+            EXPECT_FALSE(a.contains(i + 100));
+            EXPECT_TRUE(b.contains(i + 100));
+            EXPECT_FALSE(b.contains(i));
         }
     }
-    EXPECT_EQ(TrackedObj::live, 0);
 }
 #endif
+
+} // namespace
 
 } // namespace

@@ -1,0 +1,196 @@
+# `loia` Contracts
+
+`loia` is a zero-std, macro-free C++23 foundational vocabulary and container library. To stay module-ready, work with or without `-fno-exceptions`, avoid `valueless_by_exception` states and move-rollback complexity, and keep comparison/lookup paths fast and `noexcept`, `loia` enforces strict compile-time contracts on stored types, comparators, hashers, and callables.
+
+## Summary
+
+| Rule | Who upholds it | Enforcement mechanism | Failure mode |
+| --- | --- | --- | --- |
+| Zero C++ stdlib headers in `include/loia/` & `src/` | `loia` authors | `-nostdinc -nostdinc++` on `noexcept_zero_std_test` | Build failure |
+| Zero public macros | `loia` authors | Header policy (C++20/23 module-ready) | Module / hygiene failure |
+| No `operator<=>` / `<compare>` (`==`, `!=`, `<`, `<=`, `>`, `>=` only) | `loia` authors | Design rule (`<compare>` never included) | Compile overhead / ABI break |
+| `loia` never throws; OOM aborts on infallible APIs | `loia` authors | `noexcept`, `Expected` / `Optional` / `try_*`, `oom_abort()` | Process abort on OOM (use `try_*` to handle) |
+| Unwind safety for throwing consumer ctors, copies, conversions, unary predicates, visitors, monadic callbacks, and ADL `swap` | `loia` authors | Staging & cleanup guards on mutating paths | Exception propagates cleanly; invariants preserved |
+| Nothrow destructor & move (`NothrowMoveOrImmovable` / `NothrowRelocatable`) | Consumer element & functor types | `static_assert` (class scope or deferred in dtor/destroy) | Compile error (`static_assert`) |
+| Nothrow `==`, `<`, `Compare`, `Hash`, `KeyEqual` (including conversion to `bool` / `u64`) | Consumer element, key & functor types | `requires` (`NothrowEqComparable`, `NothrowLtComparable`, `NothrowBinaryPredicate`, `NothrowHasher`) or `static_assert` | Overload disabled or `static_assert` failure |
+| Trivial relocatability (`TriviallyRelocatable<T>`) | Consumer types opting in | `trivially_relocatable_self`, `IsTriviallyRelocatable<T>`, aggregate probe | Undefined behavior if self-referential type opts in |
+| Incomplete & recursive type support | Both | Deferred `static_assert` in dtors/destroy helpers (no class-head `requires`) | Compile error if instantiated on incomplete by-value type |
+
+---
+
+## Zero-STL, Zero-Macro, and Comparison Surface (`<compare>` / `operator<=>`)
+
+- **Zero C++ standard library includes**: Headers under `include/loia/` and implementation files under `src/` never include C++ standard library headers. Type traits and primitives use compiler builtins directly; `src/` includes only minimal OS/C/SIMD headers.
+- **Zero public preprocessor macros**: Public headers define no macros so they can be wrapped cleanly in C++20/23 module units.
+- **Why `loia` exposes `==`, `!=`, `<`, `<=`, `>`, `>=` and no `operator<=>`**:
+  1. Including `<compare>` pulls 82 standard headers, 1,896 preprocessed lines, and 1,660 macros (+60.7 ms per translation unit on Windows `xclang`/libc++, with MSVC STL and libstdc++ at 3,047–3,353 preprocessed lines).
+  2. Defining a fake `std::strong_ordering` inside `namespace std` fails in both include orders against standard headers and causes a hidden-`sret` vs `i8` ABI mismatch on Windows `xclang`/libc++.
+  3. Returning a custom `loia::Ordering` from `operator<=>` breaks consumer types that write `std::strong_ordering operator<=>(const S &) const = default;`.
+- **Consumer recipe for defaulted `operator<=>`**: When a consumer struct holds `loia::` members and wants a defaulted spaceship operator, always specify an explicit comparison category (never `auto`, because `loia` types provide `<` and `==` rather than `<=>`) and mark it `noexcept`:
+
+```cpp
+struct ScoreKey {
+    loia::String name;
+    loia::i32 index = 0;
+
+    friend bool operator==(const ScoreKey &, const ScoreKey &) noexcept = default;
+    friend std::strong_ordering operator<=>(const ScoreKey &, const ScoreKey &) noexcept = default;
+};
+```
+
+Use `std::weak_ordering` or `std::partial_ordering` when member types have weaker ordering (e.g., `f32`/`f64`).
+
+---
+
+## Non-Throwing Library and Fatal OOM
+
+`loia` itself never throws C++ exceptions and compiles cleanly with or without `-fno-exceptions`:
+
+- Expected/recoverable failures use `loia::Expected<T, E>`, `loia::IoResult<T>`, or `loia::Optional<T>`.
+- Heap allocations route through `<loia/alloc.h>` (`alloc_bytes`, `realloc_bytes`, `free_bytes`).
+- Infallible operations abort via `loia::oom_abort()` on allocation failure.
+- Fallible `try_*` APIs (`try_make_box`, `try_reserve`, `try_push`, `try_spawn`, `try_create`, etc.) return `bool`, `nullptr`, or `Optional` without throwing or aborting on OOM.
+
+---
+
+## Unwind Safety for Caller Exceptions
+
+When exceptions are enabled in consumer code, `loia` remains unwind-safe across all user operations that are explicitly permitted to throw:
+
+- Value, key, and element constructors (default, converting, copy constructors, and copy assignment)
+- Implicit conversions triggered by `emplace`, `insert`, `push_back`, etc.
+- Unary predicates passed to algorithms and containers (`find_if`, `find_index_if`, `any_of`, `all_of`, `none_of`, `count_if`, `erase_if`, `retain`)
+- Visitors (`Variant::visit`, `Variant::visit_with_index`, `Json::visit`)
+- Monadic callbacks (`Optional` / `Expected` `and_then`, `transform`, `or_else`, `transform_error`, `filter`, `inspect`, `inspect_error`, `value_or_else`, `error_or_else`, `ok_or_else`)
+- Non-`noexcept` `FnRef<Sig>` and `UniqueFn<Sig>` targets
+- Custom ADL `swap` implementations (when not marked `noexcept`)
+
+Mutating `loia` operations stage new elements or hold local cleanup guards (`Defer`, `clone_subtree` rollback in `BTree`, copy-construction rollback in `SegmentedHashCore`) so caller exceptions never leak allocations or leave sum types/containers in a `valueless_by_exception` or structurally corrupt state.
+
+---
+
+## Nothrow Move and Destroy
+
+Forbidding throwing destructors and throwing move operations eliminates `valueless_by_exception` in sum types, move-rollback branches during container growth/rehashing, and exception paths during teardown.
+
+`<loia/traits.h>` defines two admission concepts:
+
+- **`NothrowMoveOrImmovable<T>`**: requires `is_nothrow_destructible_v<T>`, plus `is_nothrow_move_constructible_v<T>` if move-constructible, plus `is_nothrow_move_assignable_v<T>` if move-assignable. Immovable types (`= delete` move operations) satisfy this concept.
+- **`NothrowRelocatable<T>`**: requires `is_nothrow_destructible_v<T>`, `is_nothrow_move_constructible_v<T>`, and (if move-assignable) `is_nothrow_move_assignable_v<T>`. Used by containers that relocate elements on growth or erasure.
+
+### Enforcement placement
+
+| Type | Contract | Where enforced | Incomplete `T` / `V` allowed? |
+| --- | --- | --- | --- |
+| `Optional<T>` | `NothrowMoveOrImmovable<T>` | Class scope | No (use `Optional<Box<T>>` or `Optional<T &>`) |
+| `Optional<T &>` | Pointer-sized reference | — | Yes |
+| `Ok<T>`, `Unexpected<E>`, `Expected<T, E>`, `Expected<void, E>` | `NothrowMoveOrImmovable` | Class scope | No (`Expected<T &, E>` allows incomplete `T`) |
+| `Variant<Ts...>`, `ErrorSet<Es...>` | `NothrowMoveOrImmovable` per non-ref, non-`void`, non-`Never` alternative | Class scope | No (reference alternatives may name incomplete `T`) |
+| `Box<T>`, `Optional<Box<T>>` | `is_nothrow_destructible_v<T>` | `destroy_owned()`, `operator=(Box &&)`, `make_box`/`try_make_box` | Yes (`Box<Incomplete>`) |
+| `Arc<T>`, `Weak<T>` | `is_nothrow_destructible_v<T>` | Destroy/release & factory paths | Yes (`Arc<Incomplete>`, `Weak<Incomplete>`) |
+| `Vec<T>`, `Ring<T>` | `NothrowRelocatable<T>` | `~Vec()` / `~Ring()` | Declarations (`Vec<I> *`, `Vec<I> f();`) only; by-value `Vec<I>` fails copyability constraint evaluation |
+| `SmallVec<T, N>` | `NothrowRelocatable<T>` | Class scope | No (inline buffer requires complete `T`) |
+| `FlatSet<K, Compare>`, `FlatMap<K, V, Compare>` | `NothrowMoveOrImmovable<Compare>`, `NothrowBinaryPredicate<const Compare, const K &>` (+ `Vec` element check) | `~FlatSet()` / `~FlatMap()` | Declarations only; by-value `FlatSet<I>` / `FlatMap<K, I>` fails copyability constraint evaluation |
+| `BTreeMap`, `BTreeSet`, `BTreeMultiMap`, `BTreeMultiSet` | `NothrowRelocatable<value_type>`, `NothrowMoveOrImmovable<key_compare>`, `NothrowBinaryPredicate<const key_compare, const key_type &>` | Class scope (`BTree`) | Declarations only (node sizing and copyability constraints require complete `value_type` on instantiation) |
+| `HashMap`, `HashSet` (`DenseHashCore`) | `NothrowRelocatable<ValueType>`, `NothrowMoveOrImmovable<H/Eq>`, `NothrowHasher`, `NothrowBinaryPredicate` | `~DenseHashCore()` | Declarations only; by-value `HashMap<K, I>` fails copyability constraint evaluation |
+| `SegmentedHashMap`, `SegmentedHashSet` (`SegmentedHashCore`) | `NothrowMoveOrImmovable<ValueType>` (allows immovable values), `NothrowMoveOrImmovable<H/Eq>`, `NothrowHasher`, `NothrowBinaryPredicate` | `~SegmentedHashCore()` | Declarations only; by-value `SegmentedHashMap<K, I>` fails copyability constraint evaluation |
+| `UniqueFn<Sig>` | `is_nothrow_destructible_v<Decayed>` (`valid_target`); 24-byte SBO requires `is_nothrow_move_constructible_v<Decayed>` | Constructor / `assign` | — |
+
+### Common pitfall: user-declared copy suppressing move
+
+In C++, declaring a copy constructor or copy assignment operator (`T(const T &)` or `T &operator=(const T &)`) suppresses the implicitly declared move constructor and move assignment operator. If the copy operation is not `noexcept`, any move of `T` falls back to a throwing copy and fails `NothrowRelocatable<T>` / `NothrowMoveOrImmovable<T>`.
+
+Fix: explicitly default or write `noexcept` move operations whenever you declare a copy operation:
+
+```cpp
+struct MyValue {
+    MyValue(const MyValue &other);
+    MyValue &operator=(const MyValue &other);
+    MyValue(MyValue &&other) noexcept = default;
+    MyValue &operator=(MyValue &&other) noexcept = default;
+    ~MyValue() noexcept = default;
+};
+```
+
+---
+
+## Nothrow Comparison, Hashing, and Equality
+
+Every binary ordering/equality operator, comparator, key-equality predicate, and hasher invoked by `loia` must be `noexcept`, including implicit conversion of the return value to `bool` or `u64`:
+
+- `<loia/traits.h>`:
+  - `NothrowConvertibleTo<From, To>`
+  - `NothrowEqComparable<T, U = T>`: `{ t == u } noexcept -> NothrowConvertibleTo<bool>`
+  - `NothrowLtComparable<T, U = T>`: `{ t < u } noexcept -> NothrowConvertibleTo<bool>`
+  - `NothrowBinaryPredicate<F, A, B = A>`: `{ f(a, b) } noexcept -> NothrowConvertibleTo<bool>`
+- `<loia/hash.h>`:
+  - `NothrowHasher<H, K>`: `{ h(k) } noexcept -> NothrowConvertibleTo<u64>`
+
+Because proxy return types can have a `noexcept` conversion to `bool` paired with a throwing `operator!`, `loia` always converts predicate and comparison results with `static_cast<bool>(expr)` before negating.
+
+### Guarantees and consumer requirements
+
+- **Vocabulary & container comparisons**: `operator==`, `!=`, `<`, `<=`, `>`, `>=` on `Pair`, `Tuple`, `Optional`, `Expected`, `Variant`, `ErrorSet`, `Box`, `Array`, `Vec`, `SmallVec`, `Ring`, `FlatSet`, `FlatMap`, `BTree*`, `Hash*`, and `SegmentedHash*` are constrained by `NothrowEqComparable` / `NothrowLtComparable` and are unconditionally `noexcept`.
+- **Container lookups & comparator-only mutations**: `find`, `contains`, `count`, `lower_bound`, `upper_bound`, `equal_range`, `at`, `get`, `rehash`, `reserve`, `erase(key/pos/range)`, `BTree::merge`, and rvalue-key `insert` are unconditionally `noexcept` with no comparator/hasher rollback guards.
+- **Algorithms (`<loia/algo.h>`)**: `Less`, `min`, `max`, `clamp`, `find`, `find_index`, `contains`, `lower_bound`, `upper_bound`, `equal`, `lexicographical_compare`, `insertion_sort`, `sort`, `stable_sort`, and `unique` require `NothrowEqComparable`, `NothrowLtComparable`, or `NothrowBinaryPredicate` (both operand directions for `Tuple` `<`, `lexicographical_compare`, and sort comparators).
+- **Lambdas & function pointers**:
+  - Mark every comparator, equality, and hash lambda `noexcept`:
+    ```cpp
+    loia::sort(items.begin(), items.end(), [](const Item &a, const Item &b) noexcept {
+        return a.id < b.id;
+    });
+    ```
+  - Include `noexcept` in function-pointer comparator types: `loia::BTreeSet<int, bool (*)(int, int) noexcept>`.
+- **Standard-library functors & keys**: `std::greater<T>` and `std::pair<A, B>` comparisons may not satisfy `NothrowLtComparable` / `NothrowEqComparable` (and `std::pair` pulls `<utility>`). Prefer `loia::Pair<A, B>` for composite keys and write `noexcept` functors.
+- **Transparent lookup (`using is_transparent = void;`)**: Heterogeneous calls (`c(k, key)` and `c(key, k)` for ordered containers; `h(key)`, `eq(k, key)`, and `eq(key, k)` for hash containers) must also be `noexcept`.
+- **Recursive types**: When a recursive type uses a defaulted comparison operator, explicitly spell `noexcept`:
+  ```cpp
+  struct Node {
+      loia::Vec<loia::Box<Node>> children;
+      bool operator==(const Node &) const noexcept = default;
+  };
+  ```
+- **Callables (`<loia/fn.h>`, `<loia/unique_fn.h>`)**: `FnRef<R(Args...) [const] [noexcept]>` and `UniqueFn<R(Args...) [const] [noexcept]>` distinguish `noexcept` call signatures from throwing ones; non-`noexcept` signatures remain open to throwing consumer callbacks.
+
+---
+
+## Trivial Relocatability
+
+`loia::TriviallyRelocatable<T>` (`loia::is_trivially_relocatable_v<T>` in `<loia/traits.h>`) enables `realloc_array`, `mem_copy`, and `mem_move` fast paths in `Vec`, `SmallVec`, `Ring`, and `UniqueFn`.
+
+A type qualifies if any of the following hold:
+
+1. **Explicit specialization**: `template <> struct loia::IsTriviallyRelocatable<MyType> : loia::true_type {};`
+2. **Inheritance-safe intrusive opt-in**: `using trivially_relocatable_self = MyType;` inside `MyType` (automatically ignored by derived classes where `trivially_relocatable_self` does not match `Derived`).
+3. **Trivially copyable**: `__is_trivially_copyable(T) && is_move_constructible_v<T> && is_destructible_v<T>`.
+4. **Plain aggregates**: Base-free aggregates without reference members whose fields are all `TriviallyRelocatable` (detected automatically via Clang structured-binding packs).
+5. **Container propagation**: `Pair`, `Tuple`, `Array`, `Optional`, `Expected`, `Variant`, `ErrorSet`, `Vec`, `SmallVec`, `Ring`, `String`, `Box`, `Arc`, `Weak`, `BTree*`, `Flat*`, `Hash*`, and `SegmentedHash*` propagate relocatability from their elements/functors (`Vec`, `String`, `Box`, `Arc`, `Weak` are unconditionally `TriviallyRelocatable`).
+
+**Invariant**: A `TriviallyRelocatable` type must never store pointers into its own inline buffer (self-referential SSO/SBO types must not opt in).
+
+---
+
+## Incomplete and Recursive Types
+
+`loia` avoids class-head `requires` constraints on containers and wrappers because class-head `requires` prevents naming `Vec<Fwd> f();`, `Optional<Fwd> *`, or `BTreeMap<Fwd, Fwd> *` and causes compilers to memoize concept checks as `false` while `Fwd` is incomplete. Instead, `loia` uses `static_assert` inside class bodies or deferred inside destructors and member operations.
+
+- **Works with incomplete `I` or recursive `Node`**:
+  - `Box<I>`, `Optional<Box<I>>`, `Arc<I>`, `Weak<I>`, `Optional<I &>` (and `Expected<I &, E>`, `Variant<I &, ...>`)
+  - Pointer, reference, and function declarations naming `Vec<I>`, `Ring<I>`, `Optional<I>`, `BTreeMap<I, I>`, `HashMap<int, I>`, etc.
+  - Recursive definitions through indirection:
+    - `struct Node { loia::Vec<loia::Box<Node>> children; bool operator==(const Node &) const noexcept = default; };`
+- **Does not work with incomplete `I` by value**:
+  - Instantiating `Vec<I>`, `Ring<I>`, `SmallVec<I, N>`, `FlatSet<I>`, `FlatMap<K, I>`, `BTreeMap<K, I>`, `HashMap<K, I>`, `SegmentedHashMap<K, I>`, `Optional<I>`, `Expected<I, E>`, or `Variant<I, ...>` as by-value members while `I` is incomplete (`Vec`/`Ring`/`Flat*`/`BTree*`/`Hash*` evaluate copyability constraints such as `Vec(const Vec &) requires(is_copy_constructible_v<T>)` at class instantiation). Break the cycle with `Box<I>` or `Arc<I>`.
+- **Concept memoization pitfall**: Never evaluate `NothrowEqComparable<Node>` or `NothrowRelocatable<Node>` while `Node` is still incomplete (for example, do not place `static_assert(NothrowEqComparable<Node>)` inside `Node`'s own body, and spell `noexcept` explicitly on `Node::operator==` so `= default` does not probe `Box<Node>::operator==` mid-definition).
+
+---
+
+## Diagnostics Cookbook
+
+| Compiler error | Cause | Fix |
+| --- | --- | --- |
+| `no matching function for call to 'sort'` / `'lower_bound'` / `'equal'` (`NothrowBinaryPredicate` / `NothrowElementOrder` not satisfied) | Comparator lambda or functor is missing `noexcept`, or returns a proxy without `noexcept` conversion to `bool`. | Add `noexcept` to the lambda or `operator()`, e.g. `[](const T &a, const T &b) noexcept { ... }`. |
+| `no match for 'operator=='` or `'operator<'` on `Pair`, `Optional`, `Expected`, `Variant`, `Vec`, etc. | Element/member `operator==` or `operator<` is not `noexcept`. | Mark element comparison operators `noexcept` (including `noexcept = default`). |
+| `static_assert` failed: `NothrowHasher` or `NothrowBinaryPredicate` in `HashMap` / `BTreeMap` / `FlatSet` | Custom `Hash`, `Eq`, or `Compare` functor lacks `noexcept`, function pointer omits `noexcept`, `std::greater` is used, or key `operator<`/`operator==` is non-`noexcept`. | Add `noexcept` to functor `operator()`, use `bool (*)(K, K) noexcept`, replace `std::pair` keys with `loia::Pair`, and mark key comparisons `noexcept`. |
+| `static_assert` failed: `NothrowRelocatable` or `NothrowMoveOrImmovable` | Type has a throwing destructor (`~T()`), throwing move, or a user-declared copy ctor/assign that suppressed implicit `noexcept` move. | Mark `~T() noexcept` and explicitly `= default` (or mark `noexcept`) move ctor and move assignment. |
+| `operator==` fails to compile or is not found on recursive `struct Node` | `= default` omitted `noexcept`, triggering a recursive constraint check while `Node` is incomplete. | Write `bool operator==(const Node &) const noexcept = default;`. |

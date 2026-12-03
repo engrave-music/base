@@ -210,55 +210,6 @@ CopyBox make_copy_box(CopyVar child) {
     return CopyBox(p);
 }
 
-#if defined(__cpp_exceptions)
-struct ThrowOnMove {
-    static inline int alive = 0;
-    static inline bool should_throw_ctor = false;
-    static inline bool should_throw_move = false;
-
-    int value;
-
-    explicit ThrowOnMove(int v) : value(v) {
-        if (should_throw_ctor) throw 101;
-        ++alive;
-    }
-
-    ThrowOnMove(const ThrowOnMove &o) : value(o.value) {
-        if (should_throw_ctor) throw 102;
-        ++alive;
-    }
-
-    ThrowOnMove(ThrowOnMove &&o) : value(o.value) {
-        if (should_throw_move) throw 103;
-        ++alive;
-    }
-
-    ThrowOnMove &operator=(const ThrowOnMove &o) {
-        if (should_throw_ctor) throw 104;
-        value = o.value;
-        return *this;
-    }
-
-    ThrowOnMove &operator=(ThrowOnMove &&o) {
-        if (should_throw_move) throw 105;
-        value = o.value;
-        return *this;
-    }
-
-    ~ThrowOnMove() noexcept { --alive; }
-
-    friend bool operator==(const ThrowOnMove &a, const ThrowOnMove &b) noexcept { return a.value == b.value; }
-
-    friend bool operator<(const ThrowOnMove &a, const ThrowOnMove &b) noexcept { return a.value < b.value; }
-
-    static void reset() noexcept {
-        alive = 0;
-        should_throw_ctor = false;
-        should_throw_move = false;
-    }
-};
-#endif
-
 // Static assertions for Variant traits and constexpr behavior.
 static_assert(loia::variant_size_v<loia::Variant<int, double, char>> == 3);
 static_assert(loia::variant_size_v<const loia::Variant<int, double>> == 2);
@@ -509,7 +460,6 @@ TEST(VariantTest, MonostateAndDefaultConstruction) {
 
     loia::Variant<loia::Monostate, NoDefault> v;
     EXPECT_EQ(v.index(), 0u);
-    EXPECT_FALSE(v.valueless_by_exception());
     EXPECT_TRUE(v.is<loia::Monostate>());
     EXPECT_TRUE(loia::holds_alternative<loia::Monostate>(v));
     EXPECT_FALSE(v.is<NoDefault>());
@@ -929,54 +879,72 @@ TEST(VariantTest, LargeVariant48And64Alternatives) {
 }
 
 #if defined(__cpp_exceptions)
-TEST(VariantTest, ExceptionSafetyValuelessState) {
-    ThrowOnMove::reset();
+struct ThrowOnCtorNothrowMove {
+    static inline bool should_throw_ctor = false;
+    static inline bool should_throw_copy = false;
+    static inline int alive = 0;
+
+    int value = 0;
+
+    explicit ThrowOnCtorNothrowMove(int v) : value(v) {
+        if (should_throw_ctor) throw 1;
+        ++alive;
+    }
+
+    ThrowOnCtorNothrowMove(const ThrowOnCtorNothrowMove &o) : value(o.value) {
+        if (should_throw_copy) throw 2;
+        ++alive;
+    }
+
+    ThrowOnCtorNothrowMove(ThrowOnCtorNothrowMove &&o) noexcept : value(o.value) { ++alive; }
+
+    ThrowOnCtorNothrowMove &operator=(const ThrowOnCtorNothrowMove &o) {
+        if (should_throw_copy) throw 3;
+        value = o.value;
+        return *this;
+    }
+
+    ThrowOnCtorNothrowMove &operator=(ThrowOnCtorNothrowMove &&o) noexcept {
+        value = o.value;
+        return *this;
+    }
+
+    ~ThrowOnCtorNothrowMove() noexcept { --alive; }
+
+    static void reset() noexcept {
+        should_throw_ctor = false;
+        should_throw_copy = false;
+        alive = 0;
+    }
+};
+
+TEST(VariantTest, StrongExceptionSafetyNeverValueless) {
+    ThrowOnCtorNothrowMove::reset();
     {
-        loia::Variant<int, ThrowOnMove> v(123);
+        loia::Variant<int, ThrowOnCtorNothrowMove> v(123);
         // Throwing constructor before move-in preserves previous alternative (strong guarantee).
-        ThrowOnMove::should_throw_ctor = true;
-        EXPECT_THROW(v.emplace<ThrowOnMove>(99), int);
-        EXPECT_FALSE(v.valueless_by_exception());
+        ThrowOnCtorNothrowMove::should_throw_ctor = true;
+        EXPECT_THROW(v.emplace<ThrowOnCtorNothrowMove>(99), int);
         EXPECT_EQ(v.index(), 0u);
         EXPECT_EQ(v.as<int>(), 123);
-        EXPECT_EQ(ThrowOnMove::alive, 0);
+        EXPECT_EQ(ThrowOnCtorNothrowMove::alive, 0);
 
-        // Throwing move-into-storage after destroying old alternative enters valueless state.
-        ThrowOnMove::should_throw_ctor = false;
-        ThrowOnMove::should_throw_move = true;
-        EXPECT_THROW(v.emplace<ThrowOnMove>(99), int);
-        EXPECT_TRUE(v.valueless_by_exception());
-        EXPECT_EQ(v.index(), loia::kVariantNpos);
-        EXPECT_EQ(v.get_if<int>(), nullptr);
-        EXPECT_EQ(v.get_if<ThrowOnMove>(), nullptr);
-        EXPECT_EQ(ThrowOnMove::alive, 0);
-
-        // Copy & compare valueless variants safely.
-        ThrowOnMove::should_throw_move = false;
-        loia::Variant<int, ThrowOnMove> v_copy(v);
-        EXPECT_TRUE(v_copy.valueless_by_exception());
-        EXPECT_TRUE(v == v_copy);
-        EXPECT_FALSE(v < v_copy);
-
-        loia::Variant<int, ThrowOnMove> valid(5);
-        EXPECT_TRUE(v < valid);
-        EXPECT_FALSE(valid < v);
-        EXPECT_TRUE(v != valid);
-
-        // Recover via assignment / emplace.
-        ThrowOnMove::should_throw_ctor = false;
-        v = 42;
-        EXPECT_FALSE(v.valueless_by_exception());
+        // Throwing copy assignment across alternatives preserves previous alternative.
+        ThrowOnCtorNothrowMove::should_throw_ctor = false;
+        loia::Variant<int, ThrowOnCtorNothrowMove> rhs(loia::in_place_type<ThrowOnCtorNothrowMove>, 77);
+        ThrowOnCtorNothrowMove::should_throw_copy = true;
+        EXPECT_THROW(v = rhs, int);
         EXPECT_EQ(v.index(), 0u);
-        EXPECT_EQ(v.as<int>(), 42);
+        EXPECT_EQ(v.as<int>(), 123);
+        EXPECT_EQ(ThrowOnCtorNothrowMove::alive, 1);
 
-        // Swap with valueless.
-        v.swap(v_copy);
-        EXPECT_TRUE(v.valueless_by_exception());
-        EXPECT_FALSE(v_copy.valueless_by_exception());
-        EXPECT_EQ(v_copy.as<int>(), 42);
+        // Successful move-assignment is unconditionally noexcept.
+        static_assert(noexcept(v = loia::move(rhs)));
+        v = loia::move(rhs);
+        EXPECT_EQ(v.index(), 1u);
+        EXPECT_EQ(v.as<ThrowOnCtorNothrowMove>().value, 77);
     }
-    EXPECT_EQ(ThrowOnMove::alive, 0);
+    EXPECT_EQ(ThrowOnCtorNothrowMove::alive, 0);
 }
 #endif
 
@@ -1156,16 +1124,19 @@ namespace {
 
 struct ErrNotFound {
     friend constexpr bool operator==(ErrNotFound, ErrNotFound) noexcept { return true; }
+
     friend constexpr bool operator<(ErrNotFound, ErrNotFound) noexcept { return false; }
 };
 
 struct ErrTimeout {
     friend constexpr bool operator==(ErrTimeout, ErrTimeout) noexcept { return true; }
+
     friend constexpr bool operator<(ErrTimeout, ErrTimeout) noexcept { return false; }
 };
 
 struct ErrDenied {
     friend constexpr bool operator==(ErrDenied, ErrDenied) noexcept { return true; }
+
     friend constexpr bool operator<(ErrDenied, ErrDenied) noexcept { return false; }
 };
 
@@ -1173,6 +1144,7 @@ struct ErrWithCode {
     int code = 0;
 
     friend constexpr bool operator==(ErrWithCode a, ErrWithCode b) noexcept { return a.code == b.code; }
+
     friend constexpr bool operator<(ErrWithCode a, ErrWithCode b) noexcept { return a.code < b.code; }
 };
 
@@ -1180,6 +1152,7 @@ struct ErrMoveOnly {
     loia::Box<int> payload;
 
     explicit ErrMoveOnly(int v) : payload(loia::make_box<int>(v)) {}
+
     ErrMoveOnly(const ErrMoveOnly &) = delete;
     ErrMoveOnly &operator=(const ErrMoveOnly &) = delete;
     ErrMoveOnly(ErrMoveOnly &&) noexcept = default;
@@ -1216,8 +1189,9 @@ static_assert(sizeof(loia::Variant<void, int &>) == sizeof(void *));
 static_assert(sizeof(loia::Variant<int &, loia::Monostate, loia::Never>) == sizeof(void *));
 static_assert(sizeof(loia::ErrorSet<ErrNotFound, ErrTimeout, ErrDenied>) == 1);
 
-static_assert(loia::Variant<int, double>::kNeverValueless);
-static_assert(loia::Variant<int, loia::String>::kNeverValueless);
+static_assert(loia::is_nothrow_move_constructible_v<loia::Variant<int, double>>);
+static_assert(loia::is_nothrow_move_constructible_v<loia::Variant<int, loia::String>>);
+static_assert(loia::is_nothrow_move_assignable_v<loia::Variant<int, loia::String>>);
 static_assert(loia::is_trivially_copyable_v<loia::Variant<int &, loia::Monostate>>);
 static_assert(loia::is_trivially_copyable_v<loia::Variant<loia::Monostate, EmptyA, EmptyB>>);
 static_assert(loia::is_trivially_copyable_v<loia::Variant<int, loia::Never>>);
@@ -1296,7 +1270,6 @@ TEST(VariantImprovementsTest, ReferenceVoidNeverAndNiches) {
     // Variant<Never, int> never requires a Never branch in visitors.
     loia::Variant<loia::Never, int> infallible(loia::in_place_index<1>, 42);
     EXPECT_EQ(infallible.index(), 1u);
-    EXPECT_FALSE(infallible.valueless_by_exception());
     EXPECT_EQ(infallible.visit([](int x) { return x * 2; }), 84);
     EXPECT_EQ(infallible.visit_with_index([](int x, auto info) {
         static_assert(info.index == 1);
@@ -1315,7 +1288,7 @@ TEST(VariantImprovementsTest, VisitWithIndexAndLargeBinaryTree) {
             if constexpr (kIdx == 2) {
                 return kIdx * 100 + val.size();
             } else {
-                (void)val;
+                (void) val;
                 return kIdx * 100;
             }
         },
@@ -1432,38 +1405,25 @@ TEST(ErrorSetTest, SubsetWideningAndExpectedIntegration) {
 
 namespace {
 
-struct ThrowingMoveType {
+struct ThrowingCopyOnFlag {
+    static inline bool throw_copy = false;
     int v = 0;
 
-    ThrowingMoveType() noexcept = default;
-    explicit ThrowingMoveType(int x) noexcept : v(x) {}
-    ThrowingMoveType(const ThrowingMoveType &o) noexcept : v(o.v) {}
-    ThrowingMoveType(ThrowingMoveType &&o) noexcept(false) : v(o.v) {}
-    ThrowingMoveType &operator=(const ThrowingMoveType &o) noexcept {
-        v = o.v;
-        return *this;
-    }
-    ThrowingMoveType &operator=(ThrowingMoveType &&o) noexcept(false) {
-        v = o.v;
-        return *this;
-    }
-};
+    explicit ThrowingCopyOnFlag(int x) noexcept : v(x) {}
 
-struct ThrowingMoveOnFlag {
-    static inline bool throw_move = false;
-    int v = 0;
+    ThrowingCopyOnFlag(const ThrowingCopyOnFlag &o) : v(o.v) {
+        if (throw_copy) throw 99;
+    }
 
-    explicit ThrowingMoveOnFlag(int x) noexcept : v(x) {}
-    ThrowingMoveOnFlag(const ThrowingMoveOnFlag &o) noexcept : v(o.v) {}
-    ThrowingMoveOnFlag &operator=(const ThrowingMoveOnFlag &o) noexcept {
+    ThrowingCopyOnFlag &operator=(const ThrowingCopyOnFlag &o) {
+        if (throw_copy) throw 99;
         v = o.v;
         return *this;
     }
-    ThrowingMoveOnFlag(ThrowingMoveOnFlag &&o) : v(o.v) {
-        if (throw_move) throw 99;
-    }
-    ThrowingMoveOnFlag &operator=(ThrowingMoveOnFlag &&o) {
-        if (throw_move) throw 99;
+
+    ThrowingCopyOnFlag(ThrowingCopyOnFlag &&o) noexcept : v(o.v) {}
+
+    ThrowingCopyOnFlag &operator=(ThrowingCopyOnFlag &&o) noexcept {
         v = o.v;
         return *this;
     }
@@ -1505,10 +1465,6 @@ struct ObservableEmpty {
 template <class V, class F>
 concept CanMemberVisit = requires(V &&v, F &&f) { loia::forward<V>(v).visit(loia::forward<F>(f)); };
 
-// Variant<ThrowingMoveType> layout is independent of -fno-exceptions (always retains discriminant).
-static_assert(!loia::Variant<ThrowingMoveType>::kNeverValueless);
-static_assert(sizeof(loia::Variant<ThrowingMoveType>) == 8);
-
 // Member visit and ErrorSet::visit reject incomplete visitors via SFINAE constraints.
 static_assert(!CanMemberVisit<loia::Variant<int, loia::String> &, decltype([](int) {})>);
 static_assert(!CanMemberVisit<loia::ErrorSet<ErrNotFound, ErrTimeout> &, decltype([](ErrNotFound) {})>);
@@ -1548,16 +1504,95 @@ TEST(VariantReviewRegressionsTest, VoidRefVisitObservableEmptyAndErrorSetSafety)
         EXPECT_EQ(dst.get<0>(), 7);
     }
 
-    // ErrorSet::operator= propagates throwing move in noexcept and throws instead of terminating.
+    // ErrorSet::operator= propagates throwing copy in noexcept and throws instead of terminating.
     {
-        loia::ErrorSet<int, ThrowingMoveOnFlag> es(1);
-        ThrowingMoveOnFlag src(5);
+        loia::ErrorSet<int, ThrowingCopyOnFlag> es(1);
+        ThrowingCopyOnFlag src(5);
         static_assert(!noexcept(es = src));
-        ThrowingMoveOnFlag::throw_move = true;
+        ThrowingCopyOnFlag::throw_copy = true;
         EXPECT_THROW(es = src, int);
-        ThrowingMoveOnFlag::throw_move = false;
+        EXPECT_TRUE(es.holds<int>());
+        EXPECT_EQ(es.get<int>(), 1);
+        ThrowingCopyOnFlag::throw_copy = false;
         es = src;
-        ASSERT_TRUE(es.holds<ThrowingMoveOnFlag>());
-        EXPECT_EQ(es.get<ThrowingMoveOnFlag>().v, 5);
+        ASSERT_TRUE(es.holds<ThrowingCopyOnFlag>());
+        EXPECT_EQ(es.get<ThrowingCopyOnFlag>().v, 5);
+    }
+
+    // Nothrow comparison contract: vocabulary/sum types require noexcept == and < and are unconditionally noexcept.
+    {
+        struct ThrowingCmp {
+            int v = 0;
+
+            bool operator==(const ThrowingCmp &b) const { return v == b.v; }
+
+            bool operator<(const ThrowingCmp &b) const { return v < b.v; }
+        };
+
+        struct ThrowingBoolProxy {
+            operator bool() const { return true; }
+        };
+
+        struct ThrowingProxyCmp {
+            ThrowingBoolProxy operator==(const ThrowingProxyCmp &) const noexcept { return {}; }
+
+            ThrowingBoolProxy operator<(const ThrowingProxyCmp &) const noexcept { return {}; }
+        };
+
+        auto has_eq = []<class T>(loia::type_identity<T>) consteval { return requires(const T &a, const T &b) { a == b; }; };
+        auto has_lt = []<class T>(loia::type_identity<T>) consteval { return requires(const T &a, const T &b) { a < b; }; };
+
+        static_assert(noexcept(loia::Pair<int, loia::String>{} == loia::Pair<int, loia::String>{}));
+        static_assert(noexcept(loia::Pair<int, loia::String>{} < loia::Pair<int, loia::String>{}));
+        static_assert(noexcept(loia::Tuple<int, loia::String>{} == loia::Tuple<int, loia::String>{}));
+        static_assert(noexcept(loia::Tuple<int, loia::String>{} < loia::Tuple<int, loia::String>{}));
+        static_assert(noexcept(loia::Variant<int, loia::String>{} == loia::Variant<int, loia::String>{}));
+        static_assert(noexcept(loia::Variant<int, loia::String>{} < loia::Variant<int, loia::String>{}));
+        static_assert(noexcept(loia::ErrorSet<int, loia::String>{} == loia::ErrorSet<int, loia::String>{}));
+        static_assert(noexcept(loia::ErrorSet<int, loia::String>{} < loia::ErrorSet<int, loia::String>{}));
+
+        static_assert(!has_eq(loia::type_identity<loia::Pair<int, ThrowingCmp>>{}));
+        static_assert(!has_lt(loia::type_identity<loia::Pair<int, ThrowingCmp>>{}));
+        static_assert(!has_eq(loia::type_identity<loia::Tuple<int, ThrowingCmp>>{}));
+        static_assert(!has_lt(loia::type_identity<loia::Tuple<int, ThrowingCmp>>{}));
+        static_assert(!has_eq(loia::type_identity<loia::Variant<int, ThrowingCmp>>{}));
+        static_assert(!has_lt(loia::type_identity<loia::Variant<int, ThrowingCmp>>{}));
+        static_assert(!has_eq(loia::type_identity<loia::ErrorSet<int, ThrowingCmp>>{}));
+        static_assert(!has_lt(loia::type_identity<loia::ErrorSet<int, ThrowingCmp>>{}));
+
+        static_assert(!loia::NothrowEqComparable<ThrowingProxyCmp>);
+        static_assert(!loia::NothrowLtComparable<ThrowingProxyCmp>);
+        static_assert(!has_eq(loia::type_identity<loia::Pair<int, ThrowingProxyCmp>>{}));
+        static_assert(!has_lt(loia::type_identity<loia::Variant<int, ThrowingProxyCmp>>{}));
+
+        // Reference-holding Variant/Pair/Tuple must invoke the checked const & comparison overload.
+        struct MutableThrowRef {
+            int v = 0;
+
+            bool operator==(MutableThrowRef &) { throw 101; }
+
+            bool operator<(MutableThrowRef &) { throw 102; }
+
+            bool operator==(const MutableThrowRef &o) const noexcept { return v == o.v; }
+
+            bool operator<(const MutableThrowRef &o) const noexcept { return v < o.v; }
+        };
+
+        MutableThrowRef m1{1};
+        MutableThrowRef m2{2};
+        loia::Variant<MutableThrowRef &> vr1(m1);
+        loia::Variant<MutableThrowRef &> vr2(m2);
+        EXPECT_FALSE(vr1 == vr2);
+        EXPECT_TRUE(vr1 < vr2);
+
+        loia::Pair<MutableThrowRef &, int> pr1{m1, 10};
+        loia::Pair<MutableThrowRef &, int> pr2{m2, 10};
+        EXPECT_FALSE(pr1 == pr2);
+        EXPECT_TRUE(pr1 < pr2);
+
+        loia::Tuple<MutableThrowRef &, int> tr1(m1, 10);
+        loia::Tuple<MutableThrowRef &, int> tr2(m2, 10);
+        EXPECT_FALSE(tr1 == tr2);
+        EXPECT_TRUE(tr1 < tr2);
     }
 }

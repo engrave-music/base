@@ -196,7 +196,7 @@ bool is_valid_utf8(StrView text) noexcept {
     return true;
 }
 
-String to_generic(StrView path) {
+String to_generic(StrView path) noexcept {
     String result(path);
 #if defined(_WIN32)
     for (char &c : result) {
@@ -222,7 +222,7 @@ bool has_root_directory(StrView path) noexcept {
     return r.root_end > r.root_name_end;
 }
 
-String join(StrView base, StrView child) {
+String join(StrView base, StrView child) noexcept {
     if (child.empty()) return String(base);
     if (base.empty() || is_absolute(child)) return String(child);
 #if defined(_WIN32)
@@ -250,9 +250,9 @@ String join(StrView base, StrView child) {
     return result;
 }
 
-String join(StrView a, StrView b, StrView c) { return join(join(a, b), c); }
+String join(StrView a, StrView b, StrView c) noexcept { return join(join(a, b), c); }
 
-String join(Span<const StrView> parts) {
+String join(Span<const StrView> parts) noexcept {
     if (parts.empty()) return {};
     String result(parts[0]);
     for (usize i = 1; i < parts.size(); ++i) {
@@ -305,7 +305,7 @@ StrView stem(StrView path) noexcept {
     return fn.substr(0, fn.size() - ext.size());
 }
 
-String lexically_normal(StrView path) {
+String lexically_normal(StrView path) noexcept {
     if (path.empty()) return {};
     const String generic = to_generic(path);
     const RootSpan r = parse_root(generic);
@@ -357,7 +357,7 @@ String lexically_normal(StrView path) {
     return result;
 }
 
-String lexically_relative(StrView path, StrView base) {
+String lexically_relative(StrView path, StrView base) noexcept {
     const String norm_p = lexically_normal(path);
     const String norm_b = lexically_normal(base);
     RootSpan rp{};

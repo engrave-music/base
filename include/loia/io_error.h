@@ -65,6 +65,8 @@ constexpr StrView io_error_code_name(IoErrorCode code) noexcept {
 }
 
 struct IoError {
+    using trivially_relocatable_self = IoError;
+
     IoErrorCode code = IoErrorCode::Other;
     i32 os_error = 0;
     String message;
@@ -77,6 +79,6 @@ using IoResult = Expected<T, IoError>;
 
 // Converts a platform OS error code (Win32 GetLastError() on Windows, POSIX errno elsewhere)
 // into a mapped IoError with human-readable message text.
-IoError io_error_from_os(i32 os_error, StrView context = {});
+IoError io_error_from_os(i32 os_error, StrView context = {}) noexcept;
 
 } // namespace loia

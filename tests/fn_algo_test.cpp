@@ -319,10 +319,31 @@ template <class It>
 concept CanEqual3 = requires(It a, It b, It c) { loia::equal(a, b, c); };
 
 template <class It>
-concept CanEqual3Pred = requires(It a, It b, It c) { loia::equal(a, b, c, [](int x, int y) { return x == y; }); };
+concept CanEqual3Pred = requires(It a, It b, It c) { loia::equal(a, b, c, [](int x, int y) noexcept { return x == y; }); };
 
 static_assert(!CanEqual3<const int *>);
 static_assert(!CanEqual3Pred<const int *>);
+
+template <class Comp>
+concept CanSortComp = requires(int *p, Comp c) { loia::sort(p, p, c); };
+
+template <class Comp>
+concept CanStableSortComp = requires(int *p, Comp c) { loia::stable_sort(p, p, c); };
+
+template <class Comp>
+concept CanLowerBoundComp = requires(int *p, Comp c) { loia::lower_bound(p, p, 0, c); };
+
+template <class Eq>
+concept CanEqualPred = requires(int *p, Eq eq) { loia::equal(p, p, p, p, eq); };
+
+static_assert(!CanSortComp<decltype([](int a, int b) { return a < b; })>);
+static_assert(CanSortComp<decltype([](int a, int b) noexcept { return a < b; })>);
+static_assert(!CanStableSortComp<decltype([](int a, int b) { return a < b; })>);
+static_assert(CanStableSortComp<decltype([](int a, int b) noexcept { return a < b; })>);
+static_assert(!CanLowerBoundComp<decltype([](int a, int b) { return a < b; })>);
+static_assert(CanLowerBoundComp<decltype([](int a, int b) noexcept { return a < b; })>);
+static_assert(!CanEqualPred<decltype([](int a, int b) { return a == b; })>);
+static_assert(CanEqualPred<decltype([](int a, int b) noexcept { return a == b; })>);
 
 // Constexpr algorithm verification.
 constexpr bool constexpr_algo_checks() {
@@ -346,7 +367,8 @@ constexpr bool constexpr_algo_checks() {
     if (!loia::equal(arr.as_span(), arr_copy.as_span())) return false;
     if (!loia::equal(arr.span(), arr_copy.span())) return false;
     if (loia::equal(arr.as_span(), arr_copy.as_span().first(5))) return false;
-    if (!loia::equal(arr.as_span().first(4), loia::Span<const int>(arr_copy.data(), 4), [](int a, int b) { return a == b; })) return false;
+    if (!loia::equal(arr.as_span().first(4), loia::Span<const int>(arr_copy.data(), 4), [](int a, int b) noexcept { return a == b; }))
+        return false;
 
     // Array::get returns Optional<T &> / Optional<const T &>.
     loia::Optional<int &> g0 = arr.get(0);
@@ -372,7 +394,7 @@ constexpr bool constexpr_algo_checks() {
     for (int i = 0; i < 20; ++i) {
         pairs[static_cast<loia::usize>(i)] = {19 - (i % 5), i};
     }
-    auto by_first = [](const loia::Pair<int, int> &a, const loia::Pair<int, int> &b) { return a.first < b.first; };
+    auto by_first = [](const loia::Pair<int, int> &a, const loia::Pair<int, int> &b) noexcept { return a.first < b.first; };
 
     auto p_ins = pairs;
     loia::insertion_sort(p_ins.begin(), p_ins.end(), by_first);
@@ -419,7 +441,7 @@ TEST(AlgoTest, QueriesBoundsCopyFillReverseLexCompare) {
     EXPECT_TRUE(loia::equal(a.begin(), a.end(), b.begin(), b.end()));
     EXPECT_TRUE(loia::equal(a.as_span(), b.as_span()));
     EXPECT_FALSE(loia::equal(a.as_span(), b.as_span().first(6)));
-    EXPECT_TRUE(loia::equal(a.as_span(), b.as_span(), [](int x, int y) { return x == y; }));
+    EXPECT_TRUE(loia::equal(a.as_span(), b.as_span(), [](int x, int y) noexcept { return x == y; }));
 
     EXPECT_EQ(loia::find_index(a.as_span(), 2), 1u);
     EXPECT_EQ(loia::find_index(a.as_span(), 9), 6u);
@@ -480,7 +502,7 @@ TEST(AlgoTest, IntrosortMatchesStdSortAcrossPatterns) {
     verify(rnd);
 
     // Custom descending comparator.
-    loia::sort(rnd.begin(), rnd.end(), [](int a, int b) { return a > b; });
+    loia::sort(rnd.begin(), rnd.end(), [](int a, int b) noexcept { return a > b; });
     for (loia::usize i = 1; i < rnd.size(); ++i) {
         EXPECT_GE(rnd[i - 1], rnd[i]);
     }
@@ -570,7 +592,7 @@ TEST(AlgoTest, InsertionSortAndStableSortPreserveRelativeOrder) {
         bool operator==(const Item &) const = default;
     };
 
-    auto by_key = [](const Item &a, const Item &b) { return a.key < b.key; };
+    auto by_key = [](const Item &a, const Item &b) noexcept { return a.key < b.key; };
 
     auto check_size = [&](loia::usize n) {
         std::vector<Item> src(n);
@@ -635,7 +657,7 @@ TEST(AlgoTest, InsertionSortAndStableSortPreserveRelativeOrder) {
         MoveItem &operator=(MoveItem &&) noexcept = default;
     };
 
-    auto by_move_key = [](const MoveItem &a, const MoveItem &b) { return a.key < b.key; };
+    auto by_move_key = [](const MoveItem &a, const MoveItem &b) noexcept { return a.key < b.key; };
 
     std::vector<MoveItem> m1;
     std::vector<MoveItem> m2;
@@ -730,6 +752,53 @@ TEST(AlgoTest, AdlSwapDispatchesToHiddenFriendAndAvoidsStdAmbiguity) {
     loia::sort(views.begin(), views.end());
     EXPECT_EQ(views[0], "alpha");
     EXPECT_EQ(views[2], "charlie");
+}
+
+struct ExplicitThrowingBoolProxy {
+    bool value = false;
+
+    operator int() const noexcept { return value ? 1 : 0; }
+
+    explicit operator bool() const { return value; }
+};
+
+struct ExplicitThrowingLtElem {
+    int v = 0;
+
+    ExplicitThrowingBoolProxy operator<(const ExplicitThrowingLtElem &o) const noexcept { return {v < o.v}; }
+};
+
+template <class T>
+concept CanLess = requires(const T &a, const T &b) { loia::Less{}(a, b); };
+
+static_assert(!CanLess<ExplicitThrowingLtElem>);
+static_assert(!loia::NothrowLtComparable<ExplicitThrowingLtElem>);
+
+TEST(AlgoTest, MutableSpanDefaultComparisonsInvokeConstOverloads) {
+    struct MutableThrowConstNothrowEq {
+        int v = 0;
+
+        bool operator==(MutableThrowConstNothrowEq &o) {
+            (void) o;
+#if defined(__cpp_exceptions)
+            throw 42;
+#else
+            __builtin_trap();
+#endif
+        }
+
+        bool operator==(const MutableThrowConstNothrowEq &o) const noexcept { return v == o.v; }
+    };
+
+    loia::Array<MutableThrowConstNothrowEq, 3> a = {{{1}, {2}, {3}}};
+    loia::Array<MutableThrowConstNothrowEq, 3> b = {{{1}, {2}, {3}}};
+    loia::Span<MutableThrowConstNothrowEq> sa = a.as_span();
+    loia::Span<MutableThrowConstNothrowEq> sb = b.as_span();
+    EXPECT_TRUE(loia::equal(sa, sb));
+    EXPECT_TRUE(loia::equal(sa.begin(), sa.end(), sb.begin(), sb.end()));
+    EXPECT_EQ(loia::find(sa, MutableThrowConstNothrowEq{2}), &a[1]);
+    EXPECT_EQ(loia::find_index(sa, MutableThrowConstNothrowEq{3}), 2u);
+    EXPECT_TRUE(loia::contains(sa, MutableThrowConstNothrowEq{1}));
 }
 
 } // namespace

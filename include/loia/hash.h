@@ -157,15 +157,19 @@ inline constexpr bool is_avalanching_v = requires { typename remove_cvref_t<H>::
 template <class T>
 inline constexpr bool is_transparent_v = requires { typename remove_cvref_t<T>::is_transparent; };
 
+template <class H, class K>
+concept NothrowHasher = requires(H &h, K &&k) {
+    { h(static_cast<K &&>(k)) } noexcept -> NothrowConvertibleTo<u64>;
+    { static_cast<u64>(h(static_cast<K &&>(k))) } noexcept;
+};
+
 template <class T, class Enable = void>
 struct Hash {};
 
 namespace detail {
 
 template <class T>
-concept Hashable = is_default_constructible_v<Hash<remove_cv_t<T>>> && requires(const Hash<remove_cv_t<T>> &h, const T &v) {
-    { h(v) } -> ConvertibleTo<u64>;
-};
+concept Hashable = is_nothrow_default_constructible_v<Hash<remove_cv_t<T>>> && NothrowHasher<const Hash<remove_cv_t<T>>, const T &>;
 
 } // namespace detail
 
@@ -262,9 +266,10 @@ template <class A, class B>
 struct Hash<Pair<A, B>, enable_if_t<detail::Hashable<A> && detail::Hashable<B>>> {
     using is_avalanching = void;
 
-    [[nodiscard]] constexpr u64 operator()(const Pair<A, B> &p) const
-        noexcept(noexcept(Hash<remove_cv_t<A>>{}(p.first)) && noexcept(Hash<remove_cv_t<B>>{}(p.second))) {
-        return hash_combine(static_cast<u64>(Hash<remove_cv_t<A>>{}(p.first)), static_cast<u64>(Hash<remove_cv_t<B>>{}(p.second)));
+    [[nodiscard]] constexpr u64 operator()(const Pair<A, B> &p) const noexcept {
+        const Hash<remove_cv_t<A>> ha{};
+        const Hash<remove_cv_t<B>> hb{};
+        return hash_combine(static_cast<u64>(ha(p.first)), static_cast<u64>(hb(p.second)));
     }
 };
 
@@ -272,16 +277,24 @@ template <class... Ts>
 struct Hash<Tuple<Ts...>, enable_if_t<(detail::Hashable<Ts> && ...)>> {
     using is_avalanching = void;
 
-    [[nodiscard]] constexpr u64 operator()(const Tuple<Ts...> &t) const { return hash_tuple_impl(t, MakeIndexSeq<sizeof...(Ts)>{}); }
+    [[nodiscard]] constexpr u64 operator()(const Tuple<Ts...> &t) const noexcept {
+        return hash_tuple_impl(t, MakeIndexSeq<sizeof...(Ts)>{});
+    }
 
 private:
+    template <class T>
+    static constexpr u64 hash_elem(const T &v) noexcept {
+        const Hash<remove_cv_t<T>> h{};
+        return static_cast<u64>(h(v));
+    }
+
     template <usize... Is>
-    static constexpr u64 hash_tuple_impl([[maybe_unused]] const Tuple<Ts...> &t, IndexSeq<Is...>) {
+    static constexpr u64 hash_tuple_impl([[maybe_unused]] const Tuple<Ts...> &t, IndexSeq<Is...>) noexcept {
         if constexpr (sizeof...(Ts) == 0) {
             return hash_u64(0);
         } else {
             u64 h = detail::kDefaultHashSeed;
-            ((h = hash_combine(h, static_cast<u64>(Hash<remove_cv_t<Ts>>{}(detail::adl_tuple_get<Is>(t))))), ...);
+            ((h = hash_combine(h, hash_elem(detail::adl_tuple_get<Is>(t)))), ...);
             return h;
         }
     }
@@ -322,7 +335,9 @@ struct TransparentStrEqual {
 
 template <class T = void>
 struct EqualTo {
-    [[nodiscard]] constexpr bool operator()(const T &a, const T &b) const noexcept(noexcept(static_cast<bool>(a == b))) {
+    [[nodiscard]] constexpr bool operator()(const T &a, const T &b) const noexcept
+        requires(NothrowEqComparable<T>)
+    {
         return static_cast<bool>(a == b);
     }
 };
@@ -332,7 +347,8 @@ struct EqualTo<void> {
     using is_transparent = void;
 
     template <class A, class B>
-    [[nodiscard]] constexpr bool operator()(const A &a, const B &b) const noexcept(noexcept(static_cast<bool>(a == b))) {
+        requires(NothrowEqComparable<A, B>)
+    [[nodiscard]] constexpr bool operator()(const A &a, const B &b) const noexcept {
         return static_cast<bool>(a == b);
     }
 };

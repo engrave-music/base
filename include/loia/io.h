@@ -14,22 +14,22 @@ namespace io {
 // Direct unbuffered OS writes (bypassing C stdio buffering). On Windows, raw bytes
 // are written without '\n' -> '\r\n' translation. On POSIX, callers writing to pipes
 // should ignore SIGPIPE to observe IoErrorCode::BrokenPipe instead of signal termination.
-IoResult<void> write_stdout(Span<const u8> bytes);
+IoResult<void> write_stdout(Span<const u8> bytes) noexcept;
 
-inline IoResult<void> write_stdout(StrView text) { return write_stdout(text.as_bytes()); }
+inline IoResult<void> write_stdout(StrView text) noexcept { return write_stdout(text.as_bytes()); }
 
-IoResult<void> write_stderr(Span<const u8> bytes);
+IoResult<void> write_stderr(Span<const u8> bytes) noexcept;
 
-inline IoResult<void> write_stderr(StrView text) { return write_stderr(text.as_bytes()); }
+inline IoResult<void> write_stderr(StrView text) noexcept { return write_stderr(text.as_bytes()); }
 
 // No-ops for loia::io (writes are unbuffered); these do not flush CRT stdout/stderr.
-IoResult<void> flush_stdout();
-IoResult<void> flush_stderr();
+IoResult<void> flush_stdout() noexcept;
+IoResult<void> flush_stderr() noexcept;
 
 // Configures CRT stream mode (_O_BINARY) on Windows for interop with C stdio callers;
 // no-ops on POSIX.
-IoResult<void> set_stdout_binary();
-IoResult<void> set_stdin_binary();
+IoResult<void> set_stdout_binary() noexcept;
+IoResult<void> set_stdin_binary() noexcept;
 
 // Best-effort formatted writes that discard write errors (use write_stdout/write_stderr
 // for checked writes).
@@ -50,7 +50,7 @@ inline void println(FormatString<type_identity_t<Args>...> fmt, const Args &...a
     loia::ignore = write_stdout(buf.view());
 }
 
-inline void println() { loia::ignore = write_stdout(StrView("\n", 1)); }
+inline void println() noexcept { loia::ignore = write_stdout(StrView("\n", 1)); }
 
 template <class... Args>
 inline void eprint(FormatString<type_identity_t<Args>...> fmt, const Args &...args) {
@@ -69,7 +69,7 @@ inline void eprintln(FormatString<type_identity_t<Args>...> fmt, const Args &...
     loia::ignore = write_stderr(buf.view());
 }
 
-inline void eprintln() { loia::ignore = write_stderr(StrView("\n", 1)); }
+inline void eprintln() noexcept { loia::ignore = write_stderr(StrView("\n", 1)); }
 
 } // namespace io
 

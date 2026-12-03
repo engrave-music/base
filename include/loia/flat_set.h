@@ -16,10 +16,9 @@ template <class C>
 concept IsTransparent = requires { typename C::is_transparent; };
 
 template <class C, class K, class Key>
-concept TransparentComparable = IsTransparent<C> && !SameAs<remove_cvref_t<Key>, K> && requires(const C &c, const K &k, const Key &key) {
-    { c(k, key) } -> ConvertibleTo<bool>;
-    { c(key, k) } -> ConvertibleTo<bool>;
-};
+concept TransparentComparable =
+    IsTransparent<C> && !SameAs<remove_cvref_t<Key>, K> && NothrowBinaryPredicate<const C, const K &, const Key &> &&
+    NothrowBinaryPredicate<const C, const Key &, const K &>;
 
 template <class K, class Key>
 inline constexpr bool NeedsArithmeticKeyMaterialization =
@@ -57,7 +56,11 @@ struct TransparentStrLess {
 
 template <class K>
 struct KeyLess {
-    [[nodiscard]] constexpr bool operator()(const K &a, const K &b) const noexcept(noexcept(Less{}(a, b))) { return Less{}(a, b); }
+    [[nodiscard]] constexpr bool operator()(const K &a, const K &b) const noexcept
+        requires(NothrowBinaryPredicate<Less, const K &>)
+    {
+        return Less{}(a, b);
+    }
 };
 
 template <class K>
@@ -251,11 +254,9 @@ public:
         return *this;
     }
 
-    FlatSet(FlatSet &&other) noexcept(is_nothrow_move_constructible_v<Compare>) : comp_(loia::move(other.comp_)) {
-        data_ = loia::move(other.data_);
-    }
+    FlatSet(FlatSet &&other) noexcept : comp_(loia::move(other.comp_)) { data_ = loia::move(other.data_); }
 
-    FlatSet &operator=(FlatSet &&other) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) {
+    FlatSet &operator=(FlatSet &&other) noexcept {
         if (this == loia::addressof(other)) return *this;
         Compare new_comp = loia::move(other.comp_);
         Vec<K> new_data = loia::move(other.data_);
@@ -264,7 +265,11 @@ public:
         return *this;
     }
 
-    constexpr ~FlatSet() noexcept = default;
+    constexpr ~FlatSet() noexcept {
+        static_assert(NothrowMoveOrImmovable<Compare>,
+                      "loia::FlatSet forbids throwing destructors and throwing move operations for comparator");
+        static_assert(NothrowBinaryPredicate<const Compare, const K &>, "loia::FlatSet requires a noexcept comparator");
+    }
 
     [[nodiscard]] constexpr const_iterator begin() const noexcept [[clang::lifetimebound]] { return data_.begin(); }
 
@@ -304,9 +309,9 @@ public:
 
     [[nodiscard]] static constexpr usize max_size() noexcept { return Vec<K>::max_size(); }
 
-    void reserve(usize min_cap) { data_.reserve(min_cap); }
+    void reserve(usize min_cap) noexcept { data_.reserve(min_cap); }
 
-    void shrink_to_fit() noexcept(TriviallyRelocatable<K> || is_nothrow_move_constructible_v<K>) { data_.shrink_to_fit(); }
+    void shrink_to_fit() noexcept { data_.shrink_to_fit(); }
 
     void clear() noexcept { data_.clear(); }
 
@@ -314,53 +319,53 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return comp_; }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return lower_bound_impl(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return lower_bound_impl(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return lower_bound_impl(k);
     }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return upper_bound_impl(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return upper_bound_impl(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return upper_bound_impl(k);
     }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return equal_range_impl(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return equal_range_impl(k);
     }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_impl(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_impl(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return find_impl(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return find_impl(k) != end(); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return find_impl(k) != end(); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return find_impl(k) != end();
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
@@ -370,7 +375,7 @@ public:
         return insert_val_impl(val);
     }
 
-    Pair<iterator, bool> insert(K &&val)
+    Pair<iterator, bool> insert(K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
         return insert_val_impl(loia::move(val));
@@ -382,10 +387,10 @@ public:
         return emplace_hint(hint, val);
     }
 
-    iterator insert(const_iterator hint, K &&val)
+    iterator insert(const_iterator hint, K &&val) noexcept
         requires(is_move_constructible_v<K>)
     {
-        return emplace_hint(hint, loia::move(val));
+        return insert_hint_impl(hint, loia::move(val));
     }
 
     template <class InputIt>
@@ -398,10 +403,9 @@ public:
                     tmp.emplace_back(*first);
                 }
                 if (tmp.size() > 1) {
-                    loia::stable_sort(tmp.begin(), tmp.end(), [this](const K &a, const K &b) { return static_cast<bool>(comp_(a, b)); });
-                    K *new_end = loia::unique(tmp.begin(), tmp.end(), [this](const K &a, const K &b) {
-                        return !static_cast<bool>(comp_(a, b)) && !static_cast<bool>(comp_(b, a));
-                    });
+                    loia::stable_sort(tmp.begin(), tmp.end(), [this](const K &a, const K &b) noexcept { return less_keys(a, b); });
+                    K *new_end = loia::unique(tmp.begin(), tmp.end(),
+                                              [this](const K &a, const K &b) noexcept { return !less_keys(a, b) && !less_keys(b, a); });
                     loia::ignore = tmp.erase(new_end, tmp.end());
                 }
                 data_.swap(tmp);
@@ -427,17 +431,15 @@ public:
         return insert_hint_impl(hint, loia::move(staged));
     }
 
-    iterator erase(const_iterator pos) noexcept(TriviallyRelocatable<K> || is_nothrow_move_constructible_v<K>) { return data_.erase(pos); }
+    iterator erase(const_iterator pos) noexcept { return data_.erase(pos); }
 
-    iterator erase(const_iterator first, const_iterator last) noexcept(TriviallyRelocatable<K> || is_nothrow_move_constructible_v<K>) {
-        return data_.erase(first, last);
-    }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return data_.erase(first, last); }
 
-    usize erase(const K &k) { return erase_key_impl(k); }
+    usize erase(const K &k) noexcept { return erase_key_impl(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return erase_key_impl(k);
     }
 
@@ -447,80 +449,109 @@ public:
     }
 
     void swap(FlatSet &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(comp_, other.comp_))) {
-        data_.swap(other.data_);
         detail::adl_swap_impl::adl_swap(comp_, other.comp_);
+        data_.swap(other.data_);
     }
 
-    friend bool operator==(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ == rhs.data_; }
+    friend bool operator==(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowEqComparable<K>)
+    {
+        return lhs.data_ == rhs.data_;
+    }
 
-    friend bool operator!=(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ != rhs.data_; }
+    friend bool operator!=(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowEqComparable<K>)
+    {
+        return lhs.data_ != rhs.data_;
+    }
 
-    friend bool operator<(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ < rhs.data_; }
+    friend bool operator<(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowLtComparable<K>)
+    {
+        return lhs.data_ < rhs.data_;
+    }
 
-    friend bool operator<=(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ <= rhs.data_; }
+    friend bool operator<=(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowLtComparable<K>)
+    {
+        return lhs.data_ <= rhs.data_;
+    }
 
-    friend bool operator>(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ > rhs.data_; }
+    friend bool operator>(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowLtComparable<K>)
+    {
+        return lhs.data_ > rhs.data_;
+    }
 
-    friend bool operator>=(const FlatSet &lhs, const FlatSet &rhs) { return lhs.data_ >= rhs.data_; }
+    friend bool operator>=(const FlatSet &lhs, const FlatSet &rhs) noexcept
+        requires(NothrowLtComparable<K>)
+    {
+        return lhs.data_ >= rhs.data_;
+    }
 
 private:
+    template <class A, class B>
+    [[nodiscard]] constexpr bool less_keys(const A &a, const B &b) const noexcept {
+        return static_cast<bool>(comp_(a, b));
+    }
+
     template <class Key>
-    [[nodiscard]] const_iterator lower_bound_impl(const Key &k) const {
+    [[nodiscard]] const_iterator lower_bound_impl(const Key &k) const noexcept {
         return loia::lower_bound(data_.begin(), data_.end(), k,
-                                 [this](const K &elem, const Key &key) { return static_cast<bool>(comp_(elem, key)); });
+                                 [this](const K &elem, const Key &key) noexcept { return less_keys(elem, key); });
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator upper_bound_impl(const Key &k) const {
+    [[nodiscard]] const_iterator upper_bound_impl(const Key &k) const noexcept {
         return loia::upper_bound(data_.begin(), data_.end(), k,
-                                 [this](const Key &key, const K &elem) { return static_cast<bool>(comp_(key, elem)); });
+                                 [this](const Key &key, const K &elem) noexcept { return less_keys(key, elem); });
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator find_impl(const Key &k) const {
+    [[nodiscard]] const_iterator find_impl(const Key &k) const noexcept {
         const_iterator it = lower_bound_impl(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, *it))) {
+        if (it != data_.end() && !less_keys(k, *it)) {
             return it;
         }
         return data_.end();
     }
 
     template <class Key>
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_impl(const Key &k) const {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_impl(const Key &k) const noexcept {
         const_iterator it = lower_bound_impl(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, *it))) {
+        if (it != data_.end() && !less_keys(k, *it)) {
             return Pair<const_iterator, const_iterator>{it, it + 1};
         }
         return Pair<const_iterator, const_iterator>{it, it};
     }
 
     template <class U>
-    Pair<iterator, bool> insert_val_impl(U &&val) {
+    Pair<iterator, bool> insert_val_impl(U &&val) noexcept(is_nothrow_constructible_v<K, U &&>) {
         const_iterator pos = lower_bound_impl(val);
-        if (pos != data_.end() && !static_cast<bool>(comp_(val, *pos))) {
+        if (pos != data_.end() && !less_keys(val, *pos)) {
             return Pair<iterator, bool>{pos, false};
         }
         return Pair<iterator, bool>{data_.insert(pos, loia::forward<U>(val)), true};
     }
 
-    iterator insert_hint_impl(const_iterator hint, K &&val) {
+    iterator insert_hint_impl(const_iterator hint, K &&val) noexcept {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_(*(hint - 1), val));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(val, *hint));
+        const bool after_prev = (hint == data_.begin()) || less_keys(*(hint - 1), val);
+        const bool before_next = (hint == data_.end()) || less_keys(val, *hint);
         if (after_prev && before_next) {
             return data_.insert(hint, loia::move(val));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(val, *hint)) && !static_cast<bool>(comp_(*hint, val))) {
+        if (hint != data_.end() && !less_keys(val, *hint) && !less_keys(*hint, val)) {
             return hint;
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_(*(hint - 1), val)) && !static_cast<bool>(comp_(val, *(hint - 1)))) {
+        if (hint != data_.begin() && !less_keys(*(hint - 1), val) && !less_keys(val, *(hint - 1))) {
             return hint - 1;
         }
         return insert_val_impl(loia::move(val)).first;
     }
 
     template <class Key>
-    usize erase_key_impl(const Key &k) {
+    usize erase_key_impl(const Key &k) noexcept {
         const_iterator it = find_impl(k);
         if (it == data_.end()) return 0;
         loia::ignore = data_.erase(it);
@@ -564,7 +595,9 @@ public:
     struct value_compare {
         Compare comp{};
 
-        constexpr bool operator()(const value_type &a, const value_type &b) const { return static_cast<bool>(comp(a.first, b.first)); }
+        constexpr bool operator()(const value_type &a, const value_type &b) const noexcept {
+            return static_cast<bool>(comp(a.first, b.first));
+        }
     };
 
     constexpr FlatMap() noexcept(is_nothrow_default_constructible_v<Compare>)
@@ -604,11 +637,9 @@ public:
         return *this;
     }
 
-    FlatMap(FlatMap &&other) noexcept(is_nothrow_move_constructible_v<Compare>) : comp_(loia::move(other.comp_)) {
-        data_ = loia::move(other.data_);
-    }
+    FlatMap(FlatMap &&other) noexcept : comp_(loia::move(other.comp_)) { data_ = loia::move(other.data_); }
 
-    FlatMap &operator=(FlatMap &&other) noexcept(is_nothrow_move_constructible_v<Compare> && is_nothrow_move_assignable_v<Compare>) {
+    FlatMap &operator=(FlatMap &&other) noexcept {
         if (this == loia::addressof(other)) return *this;
         Compare new_comp = loia::move(other.comp_);
         Vec<value_type> new_data = loia::move(other.data_);
@@ -617,7 +648,11 @@ public:
         return *this;
     }
 
-    constexpr ~FlatMap() noexcept = default;
+    constexpr ~FlatMap() noexcept {
+        static_assert(NothrowMoveOrImmovable<Compare>,
+                      "loia::FlatMap forbids throwing destructors and throwing move operations for comparator");
+        static_assert(NothrowBinaryPredicate<const Compare, const K &>, "loia::FlatMap requires a noexcept comparator");
+    }
 
     [[nodiscard]] constexpr iterator begin() noexcept [[clang::lifetimebound]] { return data_.begin(); }
 
@@ -675,11 +710,9 @@ public:
 
     [[nodiscard]] static constexpr usize max_size() noexcept { return Vec<value_type>::max_size(); }
 
-    void reserve(usize min_cap) { data_.reserve(min_cap); }
+    void reserve(usize min_cap) noexcept { data_.reserve(min_cap); }
 
-    void shrink_to_fit() noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
-        data_.shrink_to_fit();
-    }
+    void shrink_to_fit() noexcept { data_.shrink_to_fit(); }
 
     void clear() noexcept { data_.clear(); }
 
@@ -687,117 +720,117 @@ public:
 
     [[nodiscard]] constexpr value_compare value_comp() const { return value_compare{comp_}; }
 
-    [[nodiscard]] iterator lower_bound(const K &k) [[clang::lifetimebound]] { return lower_bound_mut(k); }
+    [[nodiscard]] iterator lower_bound(const K &k) noexcept [[clang::lifetimebound]] { return lower_bound_mut(k); }
 
-    [[nodiscard]] const_iterator lower_bound(const K &k) const [[clang::lifetimebound]] { return lower_bound_const(k); }
+    [[nodiscard]] const_iterator lower_bound(const K &k) const noexcept [[clang::lifetimebound]] { return lower_bound_const(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator lower_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator lower_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return lower_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator lower_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator lower_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return lower_bound_const(k);
     }
 
-    [[nodiscard]] iterator upper_bound(const K &k) [[clang::lifetimebound]] { return upper_bound_mut(k); }
+    [[nodiscard]] iterator upper_bound(const K &k) noexcept [[clang::lifetimebound]] { return upper_bound_mut(k); }
 
-    [[nodiscard]] const_iterator upper_bound(const K &k) const [[clang::lifetimebound]] { return upper_bound_const(k); }
+    [[nodiscard]] const_iterator upper_bound(const K &k) const noexcept [[clang::lifetimebound]] { return upper_bound_const(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator upper_bound(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator upper_bound(const Key &k) noexcept [[clang::lifetimebound]] {
         return upper_bound_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator upper_bound(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator upper_bound(const Key &k) const noexcept [[clang::lifetimebound]] {
         return upper_bound_const(k);
     }
 
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) [[clang::lifetimebound]] { return equal_range_mut(k); }
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const K &k) noexcept [[clang::lifetimebound]] { return equal_range_mut(k); }
 
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const K &k) const noexcept [[clang::lifetimebound]] {
         return equal_range_const(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<iterator, iterator> equal_range(const Key &k) noexcept [[clang::lifetimebound]] {
         return equal_range_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range(const Key &k) const noexcept [[clang::lifetimebound]] {
         return equal_range_const(k);
     }
 
-    [[nodiscard]] iterator find(const K &k) [[clang::lifetimebound]] { return find_mut(k); }
+    [[nodiscard]] iterator find(const K &k) noexcept [[clang::lifetimebound]] { return find_mut(k); }
 
-    [[nodiscard]] const_iterator find(const K &k) const [[clang::lifetimebound]] { return find_const(k); }
+    [[nodiscard]] const_iterator find(const K &k) const noexcept [[clang::lifetimebound]] { return find_const(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] iterator find(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] iterator find(const Key &k) noexcept [[clang::lifetimebound]] {
         return find_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const_iterator find(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const_iterator find(const Key &k) const noexcept [[clang::lifetimebound]] {
         return find_const(k);
     }
 
-    [[nodiscard]] bool contains(const K &k) const { return find_const(k) != end(); }
+    [[nodiscard]] bool contains(const K &k) const noexcept { return find_const(k) != end(); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] bool contains(const Key &k) const {
+    [[nodiscard]] bool contains(const Key &k) const noexcept {
         return find_const(k) != end();
     }
 
-    [[nodiscard]] usize count(const K &k) const { return contains(k) ? 1 : 0; }
+    [[nodiscard]] usize count(const K &k) const noexcept { return contains(k) ? 1 : 0; }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] usize count(const Key &k) const {
+    [[nodiscard]] usize count(const Key &k) const noexcept {
         return contains(k) ? 1 : 0;
     }
 
-    [[nodiscard]] V &at(const K &k) [[clang::lifetimebound]] { return at_mut(k); }
+    [[nodiscard]] V &at(const K &k) noexcept [[clang::lifetimebound]] { return at_mut(k); }
 
-    [[nodiscard]] const V &at(const K &k) const [[clang::lifetimebound]] { return at_const(k); }
+    [[nodiscard]] const V &at(const K &k) const noexcept [[clang::lifetimebound]] { return at_const(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] V &at(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] V &at(const Key &k) noexcept [[clang::lifetimebound]] {
         return at_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] const V &at(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] const V &at(const Key &k) const noexcept [[clang::lifetimebound]] {
         return at_const(k);
     }
 
-    [[nodiscard]] Optional<V &> get(const K &k) [[clang::lifetimebound]] { return get_mut(k); }
+    [[nodiscard]] Optional<V &> get(const K &k) noexcept [[clang::lifetimebound]] { return get_mut(k); }
 
-    [[nodiscard]] Optional<const V &> get(const K &k) const [[clang::lifetimebound]] { return get_const(k); }
+    [[nodiscard]] Optional<const V &> get(const K &k) const noexcept [[clang::lifetimebound]] { return get_const(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Optional<V &> get(const Key &k) [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<V &> get(const Key &k) noexcept [[clang::lifetimebound]] {
         return get_mut(k);
     }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key>)
-    [[nodiscard]] Optional<const V &> get(const Key &k) const [[clang::lifetimebound]] {
+    [[nodiscard]] Optional<const V &> get(const Key &k) const noexcept [[clang::lifetimebound]] {
         return get_const(k);
     }
 
@@ -826,7 +859,7 @@ public:
         return insert_val_impl(val);
     }
 
-    Pair<iterator, bool> insert(value_type &&val)
+    Pair<iterator, bool> insert(value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
         return insert_val_impl(loia::move(val));
@@ -845,10 +878,10 @@ public:
         return emplace_hint(hint, val);
     }
 
-    iterator insert(const_iterator hint, value_type &&val)
+    iterator insert(const_iterator hint, value_type &&val) noexcept
         requires(is_move_constructible_v<value_type>)
     {
-        return emplace_hint(hint, loia::move(val));
+        return insert_hint_impl(hint, loia::move(val));
     }
 
     template <class P>
@@ -870,11 +903,10 @@ public:
                         value_type{K(loia::forward<decltype(elem)>(elem).first), V(loia::forward<decltype(elem)>(elem).second)});
                 }
                 if (tmp.size() > 1) {
-                    loia::stable_sort(tmp.begin(), tmp.end(), [this](const value_type &a, const value_type &b) {
-                        return static_cast<bool>(comp_(a.first, b.first));
-                    });
-                    value_type *new_end = loia::unique(tmp.begin(), tmp.end(), [this](const value_type &a, const value_type &b) {
-                        return !static_cast<bool>(comp_(a.first, b.first)) && !static_cast<bool>(comp_(b.first, a.first));
+                    loia::stable_sort(tmp.begin(), tmp.end(),
+                                      [this](const value_type &a, const value_type &b) noexcept { return less_keys(a.first, b.first); });
+                    value_type *new_end = loia::unique(tmp.begin(), tmp.end(), [this](const value_type &a, const value_type &b) noexcept {
+                        return !less_keys(a.first, b.first) && !less_keys(b.first, a.first);
                     });
                     loia::ignore = tmp.erase(new_end, tmp.end());
                 }
@@ -1024,25 +1056,18 @@ public:
         }
     }
 
-    iterator erase(iterator pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
-        return data_.erase(pos);
-    }
+    iterator erase(iterator pos) noexcept { return data_.erase(pos); }
 
-    iterator erase(const_iterator pos) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
-        return data_.erase(pos);
-    }
+    iterator erase(const_iterator pos) noexcept { return data_.erase(pos); }
 
-    iterator erase(const_iterator first,
-                   const_iterator last) noexcept(TriviallyRelocatable<value_type> || is_nothrow_move_constructible_v<value_type>) {
-        return data_.erase(first, last);
-    }
+    iterator erase(const_iterator first, const_iterator last) noexcept { return data_.erase(first, last); }
 
-    usize erase(const K &k) { return erase_key_impl(k); }
+    usize erase(const K &k) noexcept { return erase_key_impl(k); }
 
     template <class Key>
         requires(detail::flat_detail::TransparentComparable<Compare, K, Key> && !is_convertible_v<Key &&, iterator> &&
                  !is_convertible_v<Key &&, const_iterator>)
-    usize erase(const Key &k) {
+    usize erase(const Key &k) noexcept {
         return erase_key_impl(k);
     }
 
@@ -1052,132 +1077,160 @@ public:
     }
 
     void swap(FlatMap &other) noexcept(noexcept(detail::adl_swap_impl::adl_swap(comp_, other.comp_))) {
-        data_.swap(other.data_);
         detail::adl_swap_impl::adl_swap(comp_, other.comp_);
+        data_.swap(other.data_);
     }
 
-    friend bool operator==(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ == rhs.data_; }
+    friend bool operator==(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.data_ == rhs.data_;
+    }
 
-    friend bool operator!=(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ != rhs.data_; }
+    friend bool operator!=(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowEqComparable<value_type>)
+    {
+        return lhs.data_ != rhs.data_;
+    }
 
-    friend bool operator<(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ < rhs.data_; }
+    friend bool operator<(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.data_ < rhs.data_;
+    }
 
-    friend bool operator<=(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ <= rhs.data_; }
+    friend bool operator<=(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.data_ <= rhs.data_;
+    }
 
-    friend bool operator>(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ > rhs.data_; }
+    friend bool operator>(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.data_ > rhs.data_;
+    }
 
-    friend bool operator>=(const FlatMap &lhs, const FlatMap &rhs) { return lhs.data_ >= rhs.data_; }
+    friend bool operator>=(const FlatMap &lhs, const FlatMap &rhs) noexcept
+        requires(NothrowLtComparable<value_type>)
+    {
+        return lhs.data_ >= rhs.data_;
+    }
 
 private:
+    template <class A, class B>
+    [[nodiscard]] constexpr bool less_keys(const A &a, const B &b) const noexcept {
+        return static_cast<bool>(comp_(a, b));
+    }
+
     template <class Key>
-    [[nodiscard]] iterator lower_bound_mut(const Key &k) {
+    [[nodiscard]] iterator lower_bound_mut(const Key &k) noexcept {
         return loia::lower_bound(data_.begin(), data_.end(), k,
-                                 [this](const value_type &elem, const Key &key) { return static_cast<bool>(comp_(elem.first, key)); });
+                                 [this](const value_type &elem, const Key &key) noexcept { return less_keys(elem.first, key); });
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator lower_bound_const(const Key &k) const {
+    [[nodiscard]] const_iterator lower_bound_const(const Key &k) const noexcept {
         return loia::lower_bound(data_.begin(), data_.end(), k,
-                                 [this](const value_type &elem, const Key &key) { return static_cast<bool>(comp_(elem.first, key)); });
+                                 [this](const value_type &elem, const Key &key) noexcept { return less_keys(elem.first, key); });
     }
 
     template <class Key>
-    [[nodiscard]] iterator upper_bound_mut(const Key &k) {
+    [[nodiscard]] iterator upper_bound_mut(const Key &k) noexcept {
         return loia::upper_bound(data_.begin(), data_.end(), k,
-                                 [this](const Key &key, const value_type &elem) { return static_cast<bool>(comp_(key, elem.first)); });
+                                 [this](const Key &key, const value_type &elem) noexcept { return less_keys(key, elem.first); });
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator upper_bound_const(const Key &k) const {
+    [[nodiscard]] const_iterator upper_bound_const(const Key &k) const noexcept {
         return loia::upper_bound(data_.begin(), data_.end(), k,
-                                 [this](const Key &key, const value_type &elem) { return static_cast<bool>(comp_(key, elem.first)); });
+                                 [this](const Key &key, const value_type &elem) noexcept { return less_keys(key, elem.first); });
     }
 
     template <class Key>
-    [[nodiscard]] iterator find_mut(const Key &k) {
+    [[nodiscard]] iterator find_mut(const Key &k) noexcept {
         iterator it = lower_bound_mut(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, it->first))) {
+        if (it != data_.end() && !less_keys(k, it->first)) {
             return it;
         }
         return data_.end();
     }
 
     template <class Key>
-    [[nodiscard]] const_iterator find_const(const Key &k) const {
+    [[nodiscard]] const_iterator find_const(const Key &k) const noexcept {
         const_iterator it = lower_bound_const(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, it->first))) {
+        if (it != data_.end() && !less_keys(k, it->first)) {
             return it;
         }
         return data_.end();
     }
 
     template <class Key>
-    [[nodiscard]] Pair<iterator, iterator> equal_range_mut(const Key &k) {
+    [[nodiscard]] Pair<iterator, iterator> equal_range_mut(const Key &k) noexcept {
         iterator it = lower_bound_mut(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, it->first))) {
+        if (it != data_.end() && !less_keys(k, it->first)) {
             return Pair<iterator, iterator>{it, it + 1};
         }
         return Pair<iterator, iterator>{it, it};
     }
 
     template <class Key>
-    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_const(const Key &k) const {
+    [[nodiscard]] Pair<const_iterator, const_iterator> equal_range_const(const Key &k) const noexcept {
         const_iterator it = lower_bound_const(k);
-        if (it != data_.end() && !static_cast<bool>(comp_(k, it->first))) {
+        if (it != data_.end() && !less_keys(k, it->first)) {
             return Pair<const_iterator, const_iterator>{it, it + 1};
         }
         return Pair<const_iterator, const_iterator>{it, it};
     }
 
     template <class Key>
-    [[nodiscard]] V &at_mut(const Key &k) {
+    [[nodiscard]] V &at_mut(const Key &k) noexcept {
         iterator it = find_mut(k);
         if (it == data_.end()) __builtin_trap();
         return it->second;
     }
 
     template <class Key>
-    [[nodiscard]] const V &at_const(const Key &k) const {
+    [[nodiscard]] const V &at_const(const Key &k) const noexcept {
         const_iterator it = find_const(k);
         if (it == data_.end()) __builtin_trap();
         return it->second;
     }
 
     template <class Key>
-    [[nodiscard]] Optional<V &> get_mut(const Key &k) {
+    [[nodiscard]] Optional<V &> get_mut(const Key &k) noexcept {
         iterator it = find_mut(k);
         if (it == data_.end()) return nullopt;
         return it->second;
     }
 
     template <class Key>
-    [[nodiscard]] Optional<const V &> get_const(const Key &k) const {
+    [[nodiscard]] Optional<const V &> get_const(const Key &k) const noexcept {
         const_iterator it = find_const(k);
         if (it == data_.end()) return nullopt;
         return it->second;
     }
 
     template <class U>
-    Pair<iterator, bool> insert_val_impl(U &&val) {
+    Pair<iterator, bool> insert_val_impl(U &&val) noexcept(is_nothrow_constructible_v<value_type, U &&>) {
         iterator pos = lower_bound_mut(val.first);
-        if (pos != data_.end() && !static_cast<bool>(comp_(val.first, pos->first))) {
+        if (pos != data_.end() && !less_keys(val.first, pos->first)) {
             return Pair<iterator, bool>{pos, false};
         }
         return Pair<iterator, bool>{data_.insert(pos, loia::forward<U>(val)), true};
     }
 
-    iterator insert_hint_impl(const_iterator hint, value_type &&val) {
+    iterator insert_hint_impl(const_iterator hint, value_type &&val) noexcept {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, val.first));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(val.first, hint->first));
+        const bool after_prev = (hint == data_.begin()) || less_keys((hint - 1)->first, val.first);
+        const bool before_next = (hint == data_.end()) || less_keys(val.first, hint->first);
         if (after_prev && before_next) {
             return data_.insert(hint, loia::move(val));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(val.first, hint->first)) && !static_cast<bool>(comp_(hint->first, val.first))) {
+        if (hint != data_.end() && !less_keys(val.first, hint->first) && !less_keys(hint->first, val.first)) {
             return data_.begin() + (hint - data_.begin());
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, val.first)) &&
-            !static_cast<bool>(comp_(val.first, (hint - 1)->first))) {
+        if (hint != data_.begin() && !less_keys((hint - 1)->first, val.first) && !less_keys(val.first, (hint - 1)->first)) {
             return data_.begin() + ((hint - 1) - data_.begin());
         }
         return insert_val_impl(loia::move(val)).first;
@@ -1186,7 +1239,7 @@ private:
     template <class KeyArg, class... Args>
     Pair<iterator, bool> try_emplace_impl(KeyArg &&k, Args &&...args) {
         iterator pos = lower_bound_mut(k);
-        if (pos != data_.end() && !static_cast<bool>(comp_(k, pos->first))) {
+        if (pos != data_.end() && !less_keys(k, pos->first)) {
             return Pair<iterator, bool>{pos, false};
         }
         value_type staged{loia::forward<KeyArg>(k), V(loia::forward<Args>(args)...)};
@@ -1196,7 +1249,7 @@ private:
     template <class Key, class... Args>
     Pair<iterator, bool> try_emplace_transparent_impl(Key &&k, Args &&...args) {
         iterator pos = lower_bound_mut(k);
-        if (pos != data_.end() && !static_cast<bool>(comp_(k, pos->first))) {
+        if (pos != data_.end() && !less_keys(k, pos->first)) {
             return Pair<iterator, bool>{pos, false};
         }
         value_type staged{K(loia::forward<Key>(k)), V(loia::forward<Args>(args)...)};
@@ -1206,7 +1259,7 @@ private:
     template <class KeyArg, class M>
     Pair<iterator, bool> insert_or_assign_impl(KeyArg &&k, M &&v) {
         iterator pos = lower_bound_mut(k);
-        if (pos != data_.end() && !static_cast<bool>(comp_(k, pos->first))) {
+        if (pos != data_.end() && !less_keys(k, pos->first)) {
             pos->second = loia::forward<M>(v);
             return Pair<iterator, bool>{pos, false};
         }
@@ -1217,7 +1270,7 @@ private:
     template <class Key, class M>
     Pair<iterator, bool> insert_or_assign_transparent_impl(Key &&k, M &&v) {
         iterator pos = lower_bound_mut(k);
-        if (pos != data_.end() && !static_cast<bool>(comp_(k, pos->first))) {
+        if (pos != data_.end() && !less_keys(k, pos->first)) {
             pos->second = loia::forward<M>(v);
             return Pair<iterator, bool>{pos, false};
         }
@@ -1228,16 +1281,16 @@ private:
     template <class KeyArg, class... Args>
     iterator try_emplace_hint_impl(const_iterator hint, KeyArg &&k, Args &&...args) {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
+        const bool after_prev = (hint == data_.begin()) || less_keys((hint - 1)->first, k);
+        const bool before_next = (hint == data_.end()) || less_keys(k, hint->first);
         if (after_prev && before_next) {
             value_type staged{loia::forward<KeyArg>(k), V(loia::forward<Args>(args)...)};
             return data_.insert(hint, loia::move(staged));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
+        if (hint != data_.end() && !less_keys(k, hint->first) && !less_keys(hint->first, k)) {
             return data_.begin() + (hint - data_.begin());
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
+        if (hint != data_.begin() && !less_keys((hint - 1)->first, k) && !less_keys(k, (hint - 1)->first)) {
             return data_.begin() + ((hint - 1) - data_.begin());
         }
         return try_emplace_impl(loia::forward<KeyArg>(k), loia::forward<Args>(args)...).first;
@@ -1246,16 +1299,16 @@ private:
     template <class Key, class... Args>
     iterator try_emplace_hint_transparent_impl(const_iterator hint, Key &&k, Args &&...args) {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
+        const bool after_prev = (hint == data_.begin()) || less_keys((hint - 1)->first, k);
+        const bool before_next = (hint == data_.end()) || less_keys(k, hint->first);
         if (after_prev && before_next) {
             value_type staged{K(loia::forward<Key>(k)), V(loia::forward<Args>(args)...)};
             return data_.insert(hint, loia::move(staged));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
+        if (hint != data_.end() && !less_keys(k, hint->first) && !less_keys(hint->first, k)) {
             return data_.begin() + (hint - data_.begin());
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
+        if (hint != data_.begin() && !less_keys((hint - 1)->first, k) && !less_keys(k, (hint - 1)->first)) {
             return data_.begin() + ((hint - 1) - data_.begin());
         }
         return try_emplace_transparent_impl(loia::forward<Key>(k), loia::forward<Args>(args)...).first;
@@ -1264,18 +1317,18 @@ private:
     template <class KeyArg, class M>
     iterator insert_or_assign_hint_impl(const_iterator hint, KeyArg &&k, M &&v) {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
+        const bool after_prev = (hint == data_.begin()) || less_keys((hint - 1)->first, k);
+        const bool before_next = (hint == data_.end()) || less_keys(k, hint->first);
         if (after_prev && before_next) {
             value_type staged{loia::forward<KeyArg>(k), V(loia::forward<M>(v))};
             return data_.insert(hint, loia::move(staged));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
+        if (hint != data_.end() && !less_keys(k, hint->first) && !less_keys(hint->first, k)) {
             iterator it = data_.begin() + (hint - data_.begin());
             it->second = loia::forward<M>(v);
             return it;
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
+        if (hint != data_.begin() && !less_keys((hint - 1)->first, k) && !less_keys(k, (hint - 1)->first)) {
             iterator it = data_.begin() + ((hint - 1) - data_.begin());
             it->second = loia::forward<M>(v);
             return it;
@@ -1286,18 +1339,18 @@ private:
     template <class Key, class M>
     iterator insert_or_assign_hint_transparent_impl(const_iterator hint, Key &&k, M &&v) {
         detail::debug_assert(hint >= data_.begin() && hint <= data_.end());
-        const bool after_prev = (hint == data_.begin()) || static_cast<bool>(comp_((hint - 1)->first, k));
-        const bool before_next = (hint == data_.end()) || static_cast<bool>(comp_(k, hint->first));
+        const bool after_prev = (hint == data_.begin()) || less_keys((hint - 1)->first, k);
+        const bool before_next = (hint == data_.end()) || less_keys(k, hint->first);
         if (after_prev && before_next) {
             value_type staged{K(loia::forward<Key>(k)), V(loia::forward<M>(v))};
             return data_.insert(hint, loia::move(staged));
         }
-        if (hint != data_.end() && !static_cast<bool>(comp_(k, hint->first)) && !static_cast<bool>(comp_(hint->first, k))) {
+        if (hint != data_.end() && !less_keys(k, hint->first) && !less_keys(hint->first, k)) {
             iterator it = data_.begin() + (hint - data_.begin());
             it->second = loia::forward<M>(v);
             return it;
         }
-        if (hint != data_.begin() && !static_cast<bool>(comp_((hint - 1)->first, k)) && !static_cast<bool>(comp_(k, (hint - 1)->first))) {
+        if (hint != data_.begin() && !less_keys((hint - 1)->first, k) && !less_keys(k, (hint - 1)->first)) {
             iterator it = data_.begin() + ((hint - 1) - data_.begin());
             it->second = loia::forward<M>(v);
             return it;
@@ -1306,7 +1359,7 @@ private:
     }
 
     template <class Key>
-    usize erase_key_impl(const Key &k) {
+    usize erase_key_impl(const Key &k) noexcept {
         iterator it = find_mut(k);
         if (it == data_.end()) return 0;
         loia::ignore = data_.erase(it);
