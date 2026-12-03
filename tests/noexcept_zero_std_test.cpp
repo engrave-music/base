@@ -570,5 +570,42 @@ int main() {
         if (!loia::io::flush_stderr().is_ok()) return 128;
     }
 
+    // Sum-type improvements under -fno-exceptions and zero std headers.
+    {
+        struct E1 {
+            constexpr bool operator==(E1) const noexcept { return true; }
+        };
+        struct E2 {
+            constexpr bool operator==(E2) const noexcept { return true; }
+        };
+        static_assert(sizeof(loia::Variant<loia::Monostate, E1, E2>) == 1);
+        static_assert(sizeof(loia::Variant<int &, loia::Monostate>) == sizeof(void *));
+        static_assert(sizeof(loia::Variant<int, loia::Never>) == sizeof(int));
+        static_assert(sizeof(loia::Optional<E1>) == 1);
+        static_assert(sizeof(loia::Optional<void>) == 1);
+        static_assert(sizeof(loia::Expected<int, loia::Never>) == sizeof(int));
+        static_assert(sizeof(loia::Expected<int &, E1>) == sizeof(void *));
+        static_assert(sizeof(loia::Expected<void, E1>) == 1);
+        static_assert(sizeof(loia::ErrorSet<E1, E2>) == 1);
+
+        int x = 11;
+        loia::Variant<loia::Monostate, int &> vr(x);
+        if (vr.visit_with_index([](auto &&, auto info) noexcept { return info.index; }) != 1u) return 130;
+        loia::unsafe_get<1>(vr) = 22;
+        if (x != 22) return 131;
+
+        loia::Optional<int> oi = 5;
+        auto ok_exp = oi.filter([](int v) noexcept { return v == 5; }).ok_or(E1{});
+        if (!ok_exp.is_ok() || *ok_exp != 5) return 132;
+
+        loia::Expected<int, loia::Never> inf(33);
+        loia::Expected<int, loia::ErrorSet<E1, E2>> widened = inf;
+        if (!widened.is_ok() || *widened != 33) return 133;
+
+        loia::Expected<int, E2> sub_err = loia::err(E2{});
+        loia::Expected<int, loia::ErrorSet<E1, E2>> wide_err = sub_err;
+        if (!wide_err.is_err() || !wide_err.error().holds<E2>()) return 134;
+    }
+
     return 0;
 }

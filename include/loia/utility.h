@@ -99,6 +99,42 @@ using in_place_t = InPlaceT;
 
 inline constexpr InPlaceT in_place{};
 
+struct UnexpectT {
+    explicit constexpr UnexpectT() = default;
+};
+
+using unexpect_t = UnexpectT;
+
+inline constexpr UnexpectT unexpect{};
+
+// Uninhabited bottom type for infallible sum types (e.g. Expected<T, Never>, Variant<T, Never>).
+struct Never {
+    Never() = delete;
+    Never(const Never &) = delete;
+    Never(Never &&) = delete;
+    Never &operator=(const Never &) = delete;
+    Never &operator=(Never &&) = delete;
+    ~Never() = delete;
+};
+
+template <class T>
+inline constexpr bool is_never_v = SameAs<remove_cv_t<T>, Never>;
+
+template <>
+struct IsTriviallyRelocatable<Never> : true_type {};
+
+// Unit value passed to visitors when a sum type holds a `void` alternative.
+struct Void {
+    friend constexpr bool operator==(Void, Void) noexcept { return true; }
+    friend constexpr bool operator!=(Void, Void) noexcept { return false; }
+    friend constexpr bool operator<(Void, Void) noexcept { return false; }
+    friend constexpr bool operator<=(Void, Void) noexcept { return true; }
+    friend constexpr bool operator>(Void, Void) noexcept { return false; }
+    friend constexpr bool operator>=(Void, Void) noexcept { return true; }
+};
+
+inline constexpr Void void_v{};
+
 template <class A, class B>
 struct Pair {
     using first_type = A;

@@ -10,6 +10,7 @@
 #include "loia/btree.h"
 #include "loia/charconv.h"
 #include "loia/env.h"
+#include "loia/error_set.h"
 #include "loia/expected.h"
 #include "loia/flat_set.h"
 #include "loia/fmt.h"

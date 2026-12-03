@@ -1,0 +1,547 @@
+#pragma once
+
+#include "loia/traits.h"
+#include "loia/utility.h"
+#include "loia/variant.h"
+
+namespace loia {
+
+template <class... Es>
+class ErrorSet;
+
+namespace detail {
+
+template <class T>
+inline constexpr bool is_error_set_v = false;
+
+template <class... Es>
+inline constexpr bool is_error_set_v<ErrorSet<Es...>> = true;
+
+template <class... Ts>
+inline constexpr bool error_set_all_unique_v = ((variant_type_count_v<Ts, Ts...> == 1) && ...);
+
+// Map a source error type Src into a destination ErrorSet<Dsts...>:
+// prefers exact type match (ignoring cvref), otherwise falls back to Variant overload resolution.
+template <class SrcRef, class... Dsts>
+consteval usize error_set_target_index() {
+    using Clean = remove_cvref_t<SrcRef>;
+    if constexpr (variant_type_count_v<Clean, Dsts...> == 1) {
+        return variant_find_type_index<Clean, Dsts...>();
+    } else if constexpr (VariantHasBestAlt<SrcRef, Dsts...>) {
+        return variant_best_alt_v<SrcRef, Dsts...>;
+    } else {
+        return kVariantNpos;
+    }
+}
+
+template <class SrcRef, class... Dsts>
+consteval bool error_set_elem_constructible() {
+    constexpr usize kIdx = error_set_target_index<SrcRef, Dsts...>();
+    if constexpr (kIdx == kVariantNpos) {
+        return false;
+    } else {
+        return is_constructible_v<__type_pack_element<kIdx, Dsts...>, SrcRef>;
+    }
+}
+
+template <class SrcRef, class... Dsts>
+consteval bool error_set_elem_convertible() {
+    constexpr usize kIdx = error_set_target_index<SrcRef, Dsts...>();
+    if constexpr (kIdx == kVariantNpos) {
+        return false;
+    } else {
+        return is_convertible_v<SrcRef, __type_pack_element<kIdx, Dsts...>>;
+    }
+}
+
+template <class SrcRef, class... Dsts>
+consteval bool error_set_elem_nothrow() {
+    constexpr usize kIdx = error_set_target_index<SrcRef, Dsts...>();
+    if constexpr (kIdx == kVariantNpos) {
+        return false;
+    } else {
+        return is_nothrow_constructible_v<__type_pack_element<kIdx, Dsts...>, SrcRef>;
+    }
+}
+
+template <class Set, class T>
+struct ErrorSetAppendUnique;
+
+template <class... Es, class T>
+struct ErrorSetAppendUnique<ErrorSet<Es...>, T> {
+    using type = conditional_t<(is_same_v<T, Es> || ...), ErrorSet<Es...>, ErrorSet<Es..., T>>;
+};
+
+template <class Acc, class... Items>
+struct ErrorSetMerge;
+
+template <class Acc>
+struct ErrorSetMerge<Acc> {
+    using type = Acc;
+};
+
+template <class Acc, class Head, class... Tail>
+struct ErrorSetMerge<Acc, Head, Tail...> {
+    using Next = typename ErrorSetAppendUnique<Acc, Head>::type;
+    using type = typename ErrorSetMerge<Next, Tail...>::type;
+};
+
+template <class Acc, class... Inner, class... Tail>
+struct ErrorSetMerge<Acc, ErrorSet<Inner...>, Tail...> {
+    using Next = typename ErrorSetMerge<Acc, Inner...>::type;
+    using type = typename ErrorSetMerge<Next, Tail...>::type;
+};
+
+} // namespace detail
+
+// Type-level union of ErrorSet instantiations and/or bare error types (deduplicated, order-preserving).
+template <class... Items>
+using ErrorSetUnion = typename detail::ErrorSetMerge<ErrorSet<>, Items...>::type;
+
+// Discriminated union of unique error types with automatic subset/reordered set widening.
+// Stores a loia::Variant<Es...>, inheriting 1-byte storage for empty error sets, balanced
+// binary-tree storage for payload errors, and switch-based visitation.
+template <class... Es>
+class ErrorSet {
+    static_assert(sizeof...(Es) > 0, "loia::ErrorSet requires at least one error type");
+    static_assert(detail::error_set_all_unique_v<Es...>, "loia::ErrorSet error types must be unique");
+    static_assert(((!is_reference_v<Es> && !is_void_v<Es> && !is_never_v<Es> && !is_array_v<Es> && !is_function_v<Es>) && ...),
+                  "loia::ErrorSet error types must be non-void, non-reference, inhabitable object types");
+
+    template <class... Gs>
+    friend class ErrorSet;
+
+public:
+    using variant_type = Variant<Es...>;
+    static constexpr usize kSize = sizeof...(Es);
+
+    constexpr ErrorSet() noexcept(is_nothrow_default_constructible_v<variant_type>)
+        requires(is_default_constructible_v<variant_type>)
+    = default;
+
+    constexpr ErrorSet(const ErrorSet &) = default;
+    constexpr ErrorSet(ErrorSet &&) = default;
+    constexpr ErrorSet &operator=(const ErrorSet &) = default;
+    constexpr ErrorSet &operator=(ErrorSet &&) = default;
+    constexpr ~ErrorSet() = default;
+
+    template <usize I, class... Args>
+        requires(I < kSize && is_constructible_v<__type_pack_element<I, Es...>, Args...>)
+    constexpr explicit ErrorSet(InPlaceIndexT<I>,
+                                Args &&...args) noexcept(is_nothrow_constructible_v<__type_pack_element<I, Es...>, Args...>)
+        : storage_(in_place_index<I>, loia::forward<Args>(args)...) {}
+
+    template <class E, class... Args>
+        requires(detail::variant_type_count_v<E, Es...> == 1 && is_constructible_v<E, Args...>)
+    constexpr explicit ErrorSet(InPlaceTypeT<E>, Args &&...args) noexcept(is_nothrow_constructible_v<E, Args...>)
+        : storage_(in_place_type<E>, loia::forward<Args>(args)...) {}
+
+    // Bare error construction (e.g. ErrA -> ErrorSet<ErrA, ErrB>).
+    template <class T>
+        requires(!SameAs<remove_cvref_t<T>, ErrorSet> && !detail::is_error_set_v<remove_cvref_t<T>> &&
+                 !detail::is_in_place_type_v<remove_cvref_t<T>> && !detail::is_in_place_index_v<remove_cvref_t<T>> &&
+                 detail::error_set_elem_constructible<T, Es...>())
+    constexpr explicit(!detail::error_set_elem_convertible<T, Es...>())
+        ErrorSet(T &&err) noexcept(detail::error_set_elem_nothrow<T, Es...>())
+        : storage_(in_place_index<detail::error_set_target_index<T, Es...>()>, loia::forward<T>(err)) {}
+
+    // Subset / reordered ErrorSet widening (e.g. ErrorSet<B> -> ErrorSet<A, B, C>).
+    template <class... Gs>
+        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<const Gs &, Es...>() && ...))
+    constexpr explicit(!(detail::error_set_elem_convertible<const Gs &, Es...>() && ...))
+        ErrorSet(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<const Gs &, Es...>() && ...))
+        : storage_(construct_from_subset(other)) {}
+
+    template <class... Gs>
+        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs &&, Es...>() && ...))
+    constexpr explicit(!(detail::error_set_elem_convertible<Gs &&, Es...>() && ...))
+        ErrorSet(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs &&, Es...>() && ...))
+        : storage_(construct_from_subset(loia::move(other))) {}
+
+    template <class T>
+        requires(!SameAs<remove_cvref_t<T>, ErrorSet> && !detail::is_error_set_v<remove_cvref_t<T>> &&
+                 detail::error_set_elem_constructible<T, Es...>() &&
+                 is_assignable_v<__type_pack_element<detail::error_set_target_index<T, Es...>(), Es...> &, T>)
+    constexpr ErrorSet &operator=(T &&err) noexcept(
+        detail::error_set_elem_nothrow<T, Es...>() &&
+        is_nothrow_assignable_v<__type_pack_element<detail::error_set_target_index<T, Es...>(), Es...> &, T>) {
+        constexpr usize kTarget = detail::error_set_target_index<T, Es...>();
+        if (storage_.index() == kTarget) {
+            storage_.template as<kTarget>() = loia::forward<T>(err);
+        } else {
+            storage_.template emplace<kTarget>(loia::forward<T>(err));
+        }
+        return *this;
+    }
+
+    template <class... Gs>
+        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<const Gs &, Es...>() && ...) &&
+                 is_move_assignable_v<variant_type>)
+    constexpr ErrorSet &operator=(const ErrorSet<Gs...> &other) noexcept(
+        (detail::error_set_elem_nothrow<const Gs &, Es...>() && ...) && is_nothrow_move_assignable_v<variant_type>) {
+        storage_ = construct_from_subset(other);
+        return *this;
+    }
+
+    template <class... Gs>
+        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs &&, Es...>() && ...) &&
+                 is_move_assignable_v<variant_type>)
+    constexpr ErrorSet &operator=(ErrorSet<Gs...> &&other) noexcept(
+        (detail::error_set_elem_nothrow<Gs &&, Es...>() && ...) && is_nothrow_move_assignable_v<variant_type>) {
+        storage_ = construct_from_subset(loia::move(other));
+        return *this;
+    }
+
+    template <usize I, class... Args>
+        requires(I < kSize && is_constructible_v<__type_pack_element<I, Es...>, Args...>)
+    constexpr __type_pack_element<I, Es...> &emplace(Args &&...args) noexcept(
+        noexcept(storage_.template emplace<I>(loia::forward<Args>(args)...))) {
+        return storage_.template emplace<I>(loia::forward<Args>(args)...);
+    }
+
+    template <class E, class... Args>
+        requires(detail::variant_type_count_v<E, Es...> == 1 && is_constructible_v<E, Args...>)
+    constexpr E &emplace(Args &&...args) noexcept(noexcept(storage_.template emplace<E>(loia::forward<Args>(args)...))) {
+        return storage_.template emplace<E>(loia::forward<Args>(args)...);
+    }
+
+    [[nodiscard]] constexpr usize index() const noexcept { return storage_.index(); }
+
+    [[nodiscard]] constexpr bool valueless_by_exception() const noexcept { return storage_.valueless_by_exception(); }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr bool is() const noexcept {
+        return storage_.template is<I>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr bool is() const noexcept {
+        return storage_.template is<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr bool holds() const noexcept {
+        return storage_.template holds<E>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr __type_pack_element<I, Es...> *get_if() noexcept {
+        return storage_.template get_if<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr const __type_pack_element<I, Es...> *get_if() const noexcept {
+        return storage_.template get_if<I>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr E *get_if() noexcept {
+        return storage_.template get_if<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr const E *get_if() const noexcept {
+        return storage_.template get_if<E>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr __type_pack_element<I, Es...> &as() & noexcept {
+        return storage_.template as<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr const __type_pack_element<I, Es...> &as() const & noexcept {
+        return storage_.template as<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr __type_pack_element<I, Es...> &&as() && noexcept {
+        return loia::move(storage_).template as<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr const __type_pack_element<I, Es...> &&as() const && noexcept {
+        return loia::move(storage_).template as<I>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr E &as() & noexcept {
+        return storage_.template as<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr const E &as() const & noexcept {
+        return storage_.template as<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr E &&as() && noexcept {
+        return loia::move(storage_).template as<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr const E &&as() const && noexcept {
+        return loia::move(storage_).template as<E>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr __type_pack_element<I, Es...> &get() & noexcept {
+        return storage_.template get<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr const __type_pack_element<I, Es...> &get() const & noexcept {
+        return storage_.template get<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr __type_pack_element<I, Es...> &&get() && noexcept {
+        return loia::move(storage_).template get<I>();
+    }
+
+    template <usize I>
+        requires(I < kSize)
+    [[nodiscard]] constexpr const __type_pack_element<I, Es...> &&get() const && noexcept {
+        return loia::move(storage_).template get<I>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr E &get() & noexcept {
+        return storage_.template get<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr const E &get() const & noexcept {
+        return storage_.template get<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr E &&get() && noexcept {
+        return loia::move(storage_).template get<E>();
+    }
+
+    template <class E>
+        requires(detail::variant_type_count_v<E, Es...> == 1)
+    [[nodiscard]] constexpr const E &&get() const && noexcept {
+        return loia::move(storage_).template get<E>();
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit(Visitor &&vis) & {
+        return storage_.visit(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit(Visitor &&vis) const & {
+        return storage_.visit(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit(Visitor &&vis) && {
+        return loia::move(storage_).visit(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit(Visitor &&vis) const && {
+        return loia::move(storage_).visit(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit(Visitor &&vis) & {
+        return storage_.template visit<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit(Visitor &&vis) const & {
+        return storage_.template visit<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit(Visitor &&vis) && {
+        return loia::move(storage_).template visit<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit(Visitor &&vis) const && {
+        return loia::move(storage_).template visit<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit_with_index(Visitor &&vis) & {
+        return storage_.visit_with_index(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit_with_index(Visitor &&vis) const & {
+        return storage_.visit_with_index(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit_with_index(Visitor &&vis) && {
+        return loia::move(storage_).visit_with_index(loia::forward<Visitor>(vis));
+    }
+
+    template <class Visitor>
+    constexpr decltype(auto) visit_with_index(Visitor &&vis) const && {
+        return loia::move(storage_).visit_with_index(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit_with_index(Visitor &&vis) & {
+        return storage_.template visit_with_index<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit_with_index(Visitor &&vis) const & {
+        return storage_.template visit_with_index<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit_with_index(Visitor &&vis) && {
+        return loia::move(storage_).template visit_with_index<R>(loia::forward<Visitor>(vis));
+    }
+
+    template <class R, class Visitor>
+    constexpr R visit_with_index(Visitor &&vis) const && {
+        return loia::move(storage_).template visit_with_index<R>(loia::forward<Visitor>(vis));
+    }
+
+    [[nodiscard]] constexpr variant_type &as_variant() & noexcept { return storage_; }
+    [[nodiscard]] constexpr const variant_type &as_variant() const & noexcept { return storage_; }
+    [[nodiscard]] constexpr variant_type &&as_variant() && noexcept { return loia::move(storage_); }
+    [[nodiscard]] constexpr const variant_type &&as_variant() const && noexcept { return loia::move(storage_); }
+
+    constexpr void swap(ErrorSet &other) noexcept(noexcept(storage_.swap(other.storage_)))
+        requires requires(variant_type &a, variant_type &b) { a.swap(b); }
+    {
+        storage_.swap(other.storage_);
+    }
+
+    friend constexpr bool operator==(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a == b; }
+    {
+        return lhs.storage_ == rhs.storage_;
+    }
+
+    friend constexpr bool operator!=(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a == b; }
+    {
+        return !(lhs == rhs);
+    }
+
+    friend constexpr bool operator<(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    {
+        return lhs.storage_ < rhs.storage_;
+    }
+
+    friend constexpr bool operator<=(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    {
+        return !(rhs < lhs);
+    }
+
+    friend constexpr bool operator>(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    {
+        return rhs < lhs;
+    }
+
+    friend constexpr bool operator>=(const ErrorSet &lhs, const ErrorSet &rhs)
+        requires requires(const variant_type &a, const variant_type &b) { a < b; }
+    {
+        return !(lhs < rhs);
+    }
+
+private:
+    template <class... Gs>
+    static constexpr variant_type construct_from_subset(const ErrorSet<Gs...> &other) noexcept(
+        (detail::error_set_elem_nothrow<const Gs &, Es...>() && ...)) {
+        return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
+            using G = __type_pack_element<I, Gs...>;
+            constexpr usize kTarget = detail::error_set_target_index<const G &, Es...>();
+            return variant_type(in_place_index<kTarget>, other.template as<I>());
+        });
+    }
+
+    template <class... Gs>
+    static constexpr variant_type construct_from_subset(ErrorSet<Gs...> &&other) noexcept(
+        (detail::error_set_elem_nothrow<Gs &&, Es...>() && ...)) {
+        return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
+            using G = __type_pack_element<I, Gs...>;
+            constexpr usize kTarget = detail::error_set_target_index<G &&, Es...>();
+            return variant_type(in_place_index<kTarget>, loia::move(other).template as<I>());
+        });
+    }
+
+    variant_type storage_;
+};
+
+template <class... Es, class E>
+    requires(detail::variant_type_count_v<E, Es...> == 1 &&
+             requires(const E &a, const E &b) {
+                 { a == b } -> ConvertibleTo<bool>;
+             })
+[[nodiscard]] constexpr bool operator==(const ErrorSet<Es...> &set, const E &err) {
+    const E *p = set.template get_if<E>();
+    return p != nullptr && static_cast<bool>(*p == err);
+}
+
+template <class E, class... Es>
+    requires(detail::variant_type_count_v<E, Es...> == 1 &&
+             requires(const E &a, const E &b) {
+                 { a == b } -> ConvertibleTo<bool>;
+             })
+[[nodiscard]] constexpr bool operator==(const E &err, const ErrorSet<Es...> &set) {
+    return set == err;
+}
+
+template <class... Es, class E>
+    requires(detail::variant_type_count_v<E, Es...> == 1 &&
+             requires(const E &a, const E &b) {
+                 { a == b } -> ConvertibleTo<bool>;
+             })
+[[nodiscard]] constexpr bool operator!=(const ErrorSet<Es...> &set, const E &err) {
+    return !(set == err);
+}
+
+template <class E, class... Es>
+    requires(detail::variant_type_count_v<E, Es...> == 1 &&
+             requires(const E &a, const E &b) {
+                 { a == b } -> ConvertibleTo<bool>;
+             })
+[[nodiscard]] constexpr bool operator!=(const E &err, const ErrorSet<Es...> &set) {
+    return !(set == err);
+}
+
+template <class... Es>
+    requires requires(ErrorSet<Es...> &a, ErrorSet<Es...> &b) { a.swap(b); }
+constexpr void swap(ErrorSet<Es...> &lhs, ErrorSet<Es...> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
+    lhs.swap(rhs);
+}
+
+template <class... Es>
+struct IsTriviallyRelocatable<ErrorSet<Es...>> : bool_constant<(is_trivially_relocatable_v<Es> && ...)> {};
+
+} // namespace loia

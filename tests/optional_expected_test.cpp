@@ -2,6 +2,7 @@
 #include <loia/expected.h>
 #include <loia/optional.h>
 #include <loia/string.h>
+#include <loia/variant.h>
 
 namespace {
 
@@ -1135,6 +1136,225 @@ TEST(ExpectedTest, ExpectedRefHelpersAndRelaxedEmplace) {
         EXPECT_EQ(r2.error(), 99);
     }
     EXPECT_EQ(MoveOnlyTracked::alive, 0);
+}
+
+struct EmptyVal {
+    friend constexpr bool operator==(EmptyVal, EmptyVal) noexcept { return true; }
+};
+
+struct EmptyErr {
+    friend constexpr bool operator==(EmptyErr, EmptyErr) noexcept { return true; }
+};
+
+// Layout & niche guarantees across Windows MSVC ABI and Linux Itanium ABI.
+static_assert(sizeof(loia::Optional<EmptyVal>) == 1);
+static_assert(sizeof(loia::Optional<loia::Monostate>) == 1);
+static_assert(sizeof(loia::Optional<void>) == 1);
+static_assert(loia::is_trivially_copyable_v<loia::Optional<EmptyVal>>);
+static_assert(loia::is_trivially_copyable_v<loia::Optional<void>>);
+static_assert(loia::is_trivially_relocatable_v<loia::Optional<void>>);
+
+static_assert(sizeof(loia::Expected<int, loia::Never>) == sizeof(int));
+static_assert(sizeof(loia::Expected<void, loia::Never>) == 1);
+static_assert(sizeof(loia::Expected<int &, loia::Never>) == sizeof(void *));
+static_assert(sizeof(loia::Expected<void, void>) == 1);
+static_assert(sizeof(loia::Expected<void, EmptyErr>) == 1);
+static_assert(sizeof(loia::Expected<EmptyVal, EmptyErr>) == 1);
+static_assert(sizeof(loia::Expected<EmptyVal, void>) == 1);
+static_assert(sizeof(loia::Expected<int &, void>) == sizeof(void *));
+static_assert(sizeof(loia::Expected<int &, EmptyErr>) == sizeof(void *));
+
+// Expected<bool, E> still rejects Expected<int, E>, while allowing Expected<bool, G> (e.g. Never).
+static_assert(loia::is_convertible_v<loia::Expected<bool, loia::Never>, loia::Expected<bool, int>>);
+static_assert(!loia::is_constructible_v<loia::Expected<bool, int>, loia::Expected<int, loia::Never>>);
+
+// Rvalue borrowing views are deleted to prevent dangling references.
+template <class O>
+concept CanRvalueAsRef = requires(O o) { loia::move(o).as_ref(); };
+template <class O>
+concept CanRvalueAsCref = requires(O o) { loia::move(o).as_cref(); };
+template <class E>
+concept CanRvalueOkRef = requires(E e) { loia::move(e).ok_ref(); };
+template <class E>
+concept CanRvalueErrRef = requires(E e) { loia::move(e).err_ref(); };
+
+static_assert(!CanRvalueAsRef<loia::Optional<int>>);
+static_assert(!CanRvalueAsCref<loia::Optional<int>>);
+static_assert(!CanRvalueOkRef<loia::Expected<int, int>>);
+static_assert(!CanRvalueErrRef<loia::Expected<int, int>>);
+
+TEST(OptionalImprovementsTest, EmptyNicheVoidAndMonadics) {
+    // 1-byte Optional<EmptyVal>.
+    loia::Optional<EmptyVal> oe;
+    EXPECT_FALSE(oe.has_value());
+    oe.emplace();
+    EXPECT_TRUE(oe.has_value());
+    EXPECT_EQ(*oe, EmptyVal{});
+    oe.reset();
+    EXPECT_FALSE(oe.has_value());
+
+    // Optional<void>.
+    loia::Optional<void> ov;
+    EXPECT_FALSE(ov.has_value());
+    EXPECT_EQ(ov, loia::nullopt);
+    ov.emplace();
+    EXPECT_TRUE(ov.has_value());
+    EXPECT_NE(ov, loia::nullopt);
+    *ov;
+    ov.value();
+    auto ov_t = ov.transform([] { return 42; });
+    static_assert(loia::SameAs<decltype(ov_t), loia::Optional<int>>);
+    EXPECT_EQ(ov_t, 42);
+    auto ov_e = ov.ok_or(7);
+    static_assert(loia::SameAs<decltype(ov_e), loia::Expected<void, int>>);
+    EXPECT_TRUE(ov_e.is_ok());
+    ov.reset();
+    EXPECT_EQ(ov.ok_or(7).error(), 7);
+
+    // Optional<T>::transform returning void yields Optional<void>.
+    int side = 0;
+    loia::Optional<int> oi = 10;
+    auto tv = oi.transform([&](int v) { side = v; });
+    static_assert(loia::SameAs<decltype(tv), loia::Optional<void>>);
+    EXPECT_TRUE(tv.has_value());
+    EXPECT_EQ(side, 10);
+
+    // filter, inspect, flatten, as_ref, copied, from_ptr, ok_or, ok_or_else, transpose.
+    EXPECT_EQ(oi.filter([](int v) { return v > 5; }), 10);
+    EXPECT_EQ(oi.filter([](int v) { return v > 20; }), loia::nullopt);
+
+    int inspected = 0;
+    oi.inspect([&](int &v) {
+        inspected = v;
+        v += 1;
+    });
+    EXPECT_EQ(inspected, 10);
+    EXPECT_EQ(*oi, 11);
+
+    loia::Optional<loia::Optional<int>> nested(loia::in_place, 55);
+    EXPECT_EQ(nested.flatten(), 55);
+    nested = loia::Optional<int>(loia::nullopt);
+    EXPECT_EQ(nested.flatten(), loia::nullopt);
+
+    auto oref = oi.as_ref();
+    static_assert(loia::SameAs<decltype(oref), loia::Optional<int &>>);
+    ASSERT_TRUE(oref.has_value());
+    *oref = 99;
+    EXPECT_EQ(*oi, 99);
+    EXPECT_EQ(oref.copied(), 99);
+
+    int target = 7;
+    EXPECT_EQ(loia::Optional<int &>::from_ptr(nullptr), loia::nullopt);
+    auto from_p = loia::Optional<int &>::from_ptr(&target);
+    ASSERT_TRUE(from_p.has_value());
+    EXPECT_EQ(&(*from_p), &target);
+
+    EXPECT_EQ(oi.ok_or(404).value(), 99);
+    loia::Optional<int> none;
+    EXPECT_EQ(none.ok_or_else([] { return 404; }).error(), 404);
+
+    // Optional<Expected<int, int>>::transpose -> Expected<Optional<int>, int>.
+    loia::Optional<loia::Expected<int, int>> opt_ok(loia::in_place, 12);
+    auto tr_ok = opt_ok.transpose();
+    ASSERT_TRUE(tr_ok.is_ok());
+    EXPECT_EQ(*tr_ok, 12);
+
+    loia::Optional<loia::Expected<int, int>> opt_err(loia::in_place, loia::unexpect, 500);
+    auto tr_err = opt_err.transpose();
+    ASSERT_TRUE(tr_err.is_err());
+    EXPECT_EQ(tr_err.error(), 500);
+
+    loia::Optional<loia::Expected<int, int>> opt_none;
+    auto tr_none = opt_none.transpose();
+    ASSERT_TRUE(tr_none.is_ok());
+    EXPECT_EQ(*tr_none, loia::nullopt);
+}
+
+TEST(ExpectedImprovementsTest, NeverVoidEmptyNichesAndMonadics) {
+    // Infallible Expected<int, Never> implicitly widens into Expected<int, String>.
+    loia::Expected<int, loia::Never> inf_v(42);
+    EXPECT_TRUE(inf_v.is_ok());
+    EXPECT_FALSE(inf_v.is_err());
+    EXPECT_EQ(inf_v.value(), 42);
+    loia::Expected<int, loia::String> widened = inf_v;
+    EXPECT_TRUE(widened.is_ok());
+    EXPECT_EQ(*widened, 42);
+
+    loia::Expected<void, loia::Never> inf_void;
+    loia::Expected<void, int> widened_void = inf_void;
+    EXPECT_TRUE(widened_void.is_ok());
+
+    int ref_x = 123;
+    loia::Expected<int &, loia::Never> inf_ref(ref_x);
+    loia::Expected<int &, EmptyErr> widened_ref = inf_ref;
+    EXPECT_TRUE(widened_ref.is_ok());
+    EXPECT_EQ(&(*widened_ref), &ref_x);
+
+    // Expected<T, void> and Expected<T &, EmptyErr> pointer-niche.
+    loia::Expected<int, void> ev_ok(7);
+    loia::Expected<int, void> ev_err = loia::err();
+    EXPECT_TRUE(ev_ok.is_ok());
+    EXPECT_TRUE(ev_err.is_err());
+    EXPECT_EQ(ev_err, loia::err());
+    EXPECT_TRUE(ev_err.err().has_value());
+    EXPECT_EQ(ev_err.transform_error([] { return 99; }).error(), 99);
+
+    loia::Expected<int &, EmptyErr> ref_niche(loia::unexpect);
+    EXPECT_TRUE(ref_niche.is_err());
+    EXPECT_EQ(ref_niche.error(), EmptyErr{});
+    ref_niche.emplace(ref_x);
+    EXPECT_TRUE(ref_niche.is_ok());
+    EXPECT_EQ(&(*ref_niche), &ref_x);
+
+    // ok_ref, err_ref, error_or_else, inspect, inspect_error, flatten, transpose.
+    loia::Expected<int, int> ok_e(10);
+    loia::Expected<int, int> err_e(loia::unexpect, 20);
+    ASSERT_TRUE(ok_e.ok_ref().has_value());
+    *ok_e.ok_ref() = 15;
+    EXPECT_EQ(*ok_e, 15);
+    EXPECT_FALSE(ok_e.err_ref().has_value());
+
+    ASSERT_TRUE(err_e.err_ref().has_value());
+    *err_e.err_ref() = 25;
+    EXPECT_EQ(err_e.error(), 25);
+    EXPECT_EQ(ok_e.error_or_else([](int v) { return v + 100; }), 115);
+
+    int log = 0;
+    ok_e.inspect([&](int &v) { log += v; }).inspect_error([&](int &) { log += 1000; });
+    EXPECT_EQ(log, 15);
+    err_e.inspect([&](int &) { log += 1000; }).inspect_error([&](int &e) { log += e; });
+    EXPECT_EQ(log, 40);
+
+    // flatten: Expected<Expected<int, int>, int> -> Expected<int, int>.
+    loia::Expected<loia::Expected<int, int>, int> nested_ok(loia::in_place, 88);
+    EXPECT_EQ(nested_ok.flatten().value(), 88);
+    loia::Expected<loia::Expected<int, int>, int> nested_inner_err(loia::in_place, loia::unexpect, 33);
+    EXPECT_EQ(nested_inner_err.flatten().error(), 33);
+    loia::Expected<loia::Expected<int, int>, int> nested_outer_err(loia::unexpect, 44);
+    EXPECT_EQ(nested_outer_err.flatten().error(), 44);
+
+    // transpose: Expected<Optional<int>, int> -> Optional<Expected<int, int>>.
+    loia::Expected<loia::Optional<int>, int> eo_some(loia::in_place, 5);
+    auto t_some = eo_some.transpose();
+    ASSERT_TRUE(t_some.has_value());
+    EXPECT_EQ(t_some->value(), 5);
+
+    loia::Expected<loia::Optional<int>, int> eo_none(loia::in_place, loia::nullopt);
+    EXPECT_FALSE(eo_none.transpose().has_value());
+
+    loia::Expected<loia::Optional<int>, int> eo_err(loia::unexpect, 77);
+    auto t_err = eo_err.transpose();
+    ASSERT_TRUE(t_err.has_value());
+    EXPECT_EQ(t_err->error(), 77);
+
+    // Constexpr end-to-end check.
+    constexpr int kExpConst = []() constexpr {
+        loia::Expected<int, loia::Never> a(10);
+        loia::Expected<int, EmptyErr> b = a;
+        return b.transform([](int x) { return x + 5; }).value();
+    }();
+    static_assert(kExpConst == 15);
+    EXPECT_EQ(kExpConst, 15);
 }
 
 } // namespace

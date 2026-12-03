@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <loia/box.h>
+#include <loia/error_set.h>
+#include <loia/expected.h>
 #include <loia/string.h>
 #include <loia/tuple.h>
 #include <loia/variant.h>
@@ -1148,4 +1150,282 @@ TEST(TupleTest, ApplyMakeFromTupleSwapAndComparisons) {
     auto e2 = loia::make_tuple(EmptyA{}, 2);
     EXPECT_TRUE(e1 < e2);
     EXPECT_FALSE(e1 == e2);
+}
+
+namespace {
+
+struct ErrNotFound {
+    friend constexpr bool operator==(ErrNotFound, ErrNotFound) noexcept { return true; }
+    friend constexpr bool operator<(ErrNotFound, ErrNotFound) noexcept { return false; }
+};
+
+struct ErrTimeout {
+    friend constexpr bool operator==(ErrTimeout, ErrTimeout) noexcept { return true; }
+    friend constexpr bool operator<(ErrTimeout, ErrTimeout) noexcept { return false; }
+};
+
+struct ErrDenied {
+    friend constexpr bool operator==(ErrDenied, ErrDenied) noexcept { return true; }
+    friend constexpr bool operator<(ErrDenied, ErrDenied) noexcept { return false; }
+};
+
+struct ErrWithCode {
+    int code = 0;
+
+    friend constexpr bool operator==(ErrWithCode a, ErrWithCode b) noexcept { return a.code == b.code; }
+    friend constexpr bool operator<(ErrWithCode a, ErrWithCode b) noexcept { return a.code < b.code; }
+};
+
+struct ErrMoveOnly {
+    loia::Box<int> payload;
+
+    explicit ErrMoveOnly(int v) : payload(loia::make_box<int>(v)) {}
+    ErrMoveOnly(const ErrMoveOnly &) = delete;
+    ErrMoveOnly &operator=(const ErrMoveOnly &) = delete;
+    ErrMoveOnly(ErrMoveOnly &&) noexcept = default;
+    ErrMoveOnly &operator=(ErrMoveOnly &&) noexcept = default;
+};
+
+template <loia::usize N>
+struct EmptyTagAlt {};
+
+template <class Seq>
+struct MakeEmptyVariant;
+
+template <loia::usize... Is>
+struct MakeEmptyVariant<loia::IndexSeq<Is...>> {
+    using type = loia::Variant<EmptyTagAlt<Is>...>;
+};
+
+using EmptyVariant256 = typename MakeEmptyVariant<loia::MakeIndexSeq<256>>::type;
+using Variant128 = typename MakeBigVariant<loia::MakeIndexSeq<128>>::type;
+
+// Layout and niche guarantees across Windows MSVC ABI and Linux Itanium ABI.
+static_assert(sizeof(loia::Variant<int>) == sizeof(int));
+static_assert(sizeof(loia::Variant<int, loia::Never>) == sizeof(int));
+static_assert(sizeof(loia::Variant<loia::Never, int>) == sizeof(int));
+static_assert(sizeof(loia::Variant<loia::Monostate, EmptyA, EmptyB>) == 1);
+static_assert(sizeof(loia::Variant<loia::Monostate, loia::Monostate>) == 1);
+static_assert(sizeof(loia::Variant<void, void>) == 1);
+static_assert(sizeof(loia::Variant<void, loia::Monostate, EmptyA>) == 1);
+static_assert(sizeof(EmptyVariant256) == 1);
+static_assert(sizeof(loia::Variant<int &, loia::Monostate>) == sizeof(void *));
+static_assert(sizeof(loia::Variant<loia::Monostate, int &>) == sizeof(void *));
+static_assert(sizeof(loia::Variant<int &, void>) == sizeof(void *));
+static_assert(sizeof(loia::Variant<void, int &>) == sizeof(void *));
+static_assert(sizeof(loia::Variant<int &, loia::Monostate, loia::Never>) == sizeof(void *));
+static_assert(sizeof(loia::ErrorSet<ErrNotFound, ErrTimeout, ErrDenied>) == 1);
+
+static_assert(loia::Variant<int, double>::kNeverValueless);
+static_assert(loia::Variant<int, loia::String>::kNeverValueless);
+static_assert(loia::is_trivially_copyable_v<loia::Variant<int &, loia::Monostate>>);
+static_assert(loia::is_trivially_copyable_v<loia::Variant<loia::Monostate, EmptyA, EmptyB>>);
+static_assert(loia::is_trivially_copyable_v<loia::Variant<int, loia::Never>>);
+static_assert(loia::is_trivially_relocatable_v<loia::Variant<int &, loia::String, void, loia::Never>>);
+static_assert(loia::is_trivially_relocatable_v<loia::ErrorSet<ErrNotFound, ErrWithCode, loia::Box<int>>>);
+static_assert(!loia::is_trivially_relocatable_v<loia::ErrorSet<ErrNotFound, ErrWithCode, ErrMoveOnly>>);
+
+// Temporary binding to reference alternatives is rejected at compile time.
+static_assert(!loia::is_constructible_v<loia::Variant<int &, loia::Monostate>, int>);
+static_assert(!loia::is_constructible_v<loia::Variant<const int &, loia::Monostate>, int>);
+static_assert(!loia::is_constructible_v<loia::Variant<loia::Never, int>>);
+static_assert(!loia::is_constructible_v<loia::Variant<int, loia::Never>, loia::InPlaceIndexT<1>>);
+
+static_assert(loia::SameAs<loia::ErrorSetUnion<loia::ErrorSet<ErrNotFound, ErrTimeout>, loia::ErrorSet<ErrTimeout, ErrDenied>, ErrWithCode>,
+                           loia::ErrorSet<ErrNotFound, ErrTimeout, ErrDenied, ErrWithCode>>);
+
+} // namespace
+
+TEST(VariantImprovementsTest, ReferenceVoidNeverAndNiches) {
+    // Pointer-niche Variant<int &, Monostate> and Variant<void, int &>.
+    int a = 10;
+    int b = 25;
+    loia::Variant<loia::Monostate, int &> vref;
+    EXPECT_EQ(vref.index(), 0u);
+    EXPECT_TRUE(vref.holds<loia::Monostate>());
+    EXPECT_EQ(vref.get_if<int &>(), nullptr);
+
+    vref = a;
+    EXPECT_EQ(vref.index(), 1u);
+    EXPECT_TRUE(vref.holds<int &>());
+    ASSERT_NE(vref.get_if<int &>(), nullptr);
+    EXPECT_EQ(vref.get_if<int &>(), &a);
+    EXPECT_EQ(&vref.get<int &>(), &a);
+    vref.get<1>() = 15;
+    EXPECT_EQ(a, 15);
+
+    // Rebinding reference alternative does not mutate old referent.
+    vref = b;
+    EXPECT_EQ(a, 15);
+    EXPECT_EQ(&loia::unsafe_get<1>(vref), &b);
+    loia::unsafe_get<int &>(vref) = 30;
+    EXPECT_EQ(b, 30);
+
+    // Const Variant<..., int &> still yields mutable int & (reference semantics).
+    const auto &cvref = vref;
+    cvref.get<int &>() = 35;
+    EXPECT_EQ(b, 35);
+
+    // Swap pointer-niche variants.
+    loia::Variant<loia::Monostate, int &> vempty;
+    loia::swap(vref, vempty);
+    EXPECT_TRUE(vref.is<0>());
+    EXPECT_TRUE(vempty.is<1>());
+    EXPECT_EQ(&vempty.as<1>(), &b);
+
+    // Non-niche mixed reference + non-trivial object Variant.
+    loia::Variant<int &, loia::String, void> mixed(loia::in_place_type<void>);
+    EXPECT_EQ(mixed.index(), 2u);
+    EXPECT_TRUE(mixed.holds<void>());
+    mixed.get<void>();
+    mixed.emplace<loia::String>("hello");
+    EXPECT_EQ(mixed.get<loia::String>().view(), "hello");
+    mixed.emplace<int &>(a);
+    EXPECT_EQ(&mixed.get<0>(), &a);
+    mixed.emplace<void>();
+    EXPECT_EQ(mixed.index(), 2u);
+
+    // Visiting void passes loia::Void.
+    const int visited = mixed.visit(loia::Overloaded{
+        [](int &x) { return x; },
+        [](const loia::String &s) { return static_cast<int>(s.size()); },
+        [](loia::Void) { return -7; },
+    });
+    EXPECT_EQ(visited, -7);
+
+    // Variant<Never, int> never requires a Never branch in visitors.
+    loia::Variant<loia::Never, int> infallible(loia::in_place_index<1>, 42);
+    EXPECT_EQ(infallible.index(), 1u);
+    EXPECT_FALSE(infallible.valueless_by_exception());
+    EXPECT_EQ(infallible.visit([](int x) { return x * 2; }), 84);
+    EXPECT_EQ(infallible.visit_with_index([](int x, auto info) {
+        static_assert(info.index == 1);
+        static_assert(loia::SameAs<typename decltype(info)::alternative_type, int>);
+        return x + static_cast<int>(info);
+    }),
+              43);
+}
+
+TEST(VariantImprovementsTest, VisitWithIndexAndLargeBinaryTree) {
+    // Member & free visit_with_index with both deduced and explicit return types.
+    loia::Variant<int, double, loia::String> v(loia::String("abc"));
+    const loia::usize seen = loia::visit_with_index(
+        [](const auto &val, auto info) -> loia::usize {
+            constexpr loia::usize kIdx = info;
+            if constexpr (kIdx == 2) {
+                return kIdx * 100 + val.size();
+            } else {
+                (void)val;
+                return kIdx * 100;
+            }
+        },
+        v);
+    EXPECT_EQ(seen, 203u);
+
+    const long explicit_r = v.visit_with_index<long>([](const auto &, auto info) { return static_cast<int>(info.index + 10); });
+    EXPECT_EQ(explicit_r, 12L);
+
+    // Lockstep same-index check using visit_with_index + unsafe_get.
+    loia::Variant<int, double, loia::String> v2(loia::String("xyz"));
+    const bool same_and_eq = v.visit_with_index([&](const auto &lhs, auto info) -> bool {
+        if (v2.index() != info.index) return false;
+        return lhs == loia::unsafe_get<info.index>(v2);
+    });
+    EXPECT_FALSE(same_and_eq);
+    v2 = loia::String("abc");
+    const bool same_and_eq2 = v.visit_with_index([&](const auto &lhs, auto info) -> bool {
+        if (v2.index() != info.index) return false;
+        return lhs == loia::unsafe_get<info.index>(v2);
+    });
+    EXPECT_TRUE(same_and_eq2);
+
+    // 128-alternative payload variant (binary-tree union depth 7) and 256-alternative 1-byte empty variant.
+    Variant128 big(loia::in_place_index<127>, 999);
+    EXPECT_EQ(big.index(), 127u);
+    EXPECT_EQ(big.get<127>().payload, 999);
+    const int big_sum = big.visit_with_index([](const auto &alt, auto info) { return alt.payload + static_cast<int>(info.index); });
+    EXPECT_EQ(big_sum, 1126);
+    big.emplace<63>(500);
+    EXPECT_EQ(big.index(), 63u);
+    EXPECT_EQ(loia::unsafe_get<63>(big).payload, 500);
+
+    EmptyVariant256 ev(loia::in_place_index<255>);
+    EXPECT_EQ(ev.index(), 255u);
+    EXPECT_EQ(ev.visit_with_index([](const auto &, auto info) { return info.index; }), 255u);
+    ev.emplace<0>();
+    EXPECT_EQ(ev.index(), 0u);
+
+    // Constexpr evaluation of empty-mode, ptr-niche, void, Never, and visit_with_index.
+    constexpr int kConstRes = []() constexpr {
+        loia::Variant<loia::Monostate, EmptyA, EmptyB> e(loia::in_place_index<2>);
+        loia::Variant<void, int> vi(loia::in_place_index<0>);
+        vi.emplace<1>(20);
+        int local = 7;
+        loia::Variant<int &, loia::Monostate> refv(local);
+        refv.get<0>() += 3;
+        return static_cast<int>(e.index()) + vi.get<1>() + local;
+    }();
+    static_assert(kConstRes == 32);
+    EXPECT_EQ(kConstRes, 32);
+}
+
+TEST(ErrorSetTest, SubsetWideningAndExpectedIntegration) {
+    using AllErr = loia::ErrorSet<ErrNotFound, ErrTimeout, ErrDenied, ErrWithCode>;
+    using SubErr = loia::ErrorSet<ErrDenied, ErrNotFound>;
+
+    // Single error -> ErrorSet, and subset/reordered ErrorSet -> superset ErrorSet.
+    AllErr e1 = ErrTimeout{};
+    EXPECT_TRUE(e1.holds<ErrTimeout>());
+    EXPECT_EQ(e1, ErrTimeout{});
+    EXPECT_NE(e1, ErrDenied{});
+    EXPECT_TRUE(AllErr(ErrNotFound{}) < e1);
+    EXPECT_TRUE(AllErr(ErrWithCode{1}) < AllErr(ErrWithCode{2}));
+    EXPECT_TRUE(AllErr(ErrWithCode{2}) == AllErr(ErrWithCode{2}));
+    EXPECT_TRUE(AllErr(ErrNotFound{}) == AllErr(ErrNotFound{}));
+
+    SubErr sub = ErrDenied{};
+    AllErr widened = sub;
+    EXPECT_TRUE(widened.holds<ErrDenied>());
+    EXPECT_EQ(widened.index(), 2u);
+
+    sub = ErrNotFound{};
+    widened = sub;
+    EXPECT_TRUE(widened.holds<ErrNotFound>());
+    EXPECT_EQ(widened.index(), 0u);
+
+    // Payload error propagation inside Expected<int, ErrorSet<...>>.
+    auto step_parse = [](bool fail) -> loia::Expected<int, ErrWithCode> {
+        if (fail) return loia::err(ErrWithCode{42});
+        return 10;
+    };
+    auto step_auth = [](int v, bool fail) -> loia::Expected<int, SubErr> {
+        if (fail) return loia::err(SubErr(ErrDenied{}));
+        return v * 2;
+    };
+    auto pipeline = [&](bool fail_parse, bool fail_auth) -> loia::Expected<int, AllErr> {
+        auto r1 = step_parse(fail_parse);
+        if (r1.is_err()) return r1;
+        auto r2 = step_auth(*r1, fail_auth);
+        if (r2.is_err()) return r2;
+        return *r2;
+    };
+
+    auto ok_res = pipeline(false, false);
+    ASSERT_TRUE(ok_res.is_ok());
+    EXPECT_EQ(*ok_res, 20);
+
+    auto parse_err = pipeline(true, false);
+    ASSERT_TRUE(parse_err.is_err());
+    ASSERT_TRUE(parse_err.error().holds<ErrWithCode>());
+    EXPECT_EQ(parse_err.error().get<ErrWithCode>().code, 42);
+
+    auto auth_err = pipeline(false, true);
+    ASSERT_TRUE(auth_err.is_err());
+    EXPECT_TRUE(auth_err.error().holds<ErrDenied>());
+
+    // Move-only error payloads widen cleanly by move.
+    loia::ErrorSet<ErrMoveOnly> small_mo(ErrMoveOnly(77));
+    loia::ErrorSet<ErrNotFound, ErrMoveOnly> wide_mo = loia::move(small_mo);
+    ASSERT_TRUE(wide_mo.holds<ErrMoveOnly>());
+    EXPECT_EQ(*wide_mo.get<ErrMoveOnly>().payload, 77);
 }

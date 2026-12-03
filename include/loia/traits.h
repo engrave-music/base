@@ -284,6 +284,12 @@ template <class T>
 inline constexpr bool is_union_v = __is_union(T);
 
 template <class T>
+inline constexpr bool is_empty_v = __is_empty(T);
+
+template <class T>
+inline constexpr bool is_final_v = __is_final(T);
+
+template <class T>
 inline constexpr bool is_object_v = !is_function_v<T> && !is_reference_v<T> && !is_void_v<T>;
 
 template <class Base, class Derived>
@@ -406,6 +412,19 @@ inline constexpr bool is_nothrow_move_assignable_v = __is_nothrow_assignable(add
 
 template <class T>
 inline constexpr bool is_nothrow_destructible_v = __is_nothrow_destructible(T);
+
+namespace detail {
+
+// Stateless trivial empty class whose SMFs are all trivial no-ops, safe to
+// elide from active union storage via [[no_unique_address]] / [[msvc::no_unique_address]].
+template <class T>
+inline constexpr bool is_stateless_empty_v =
+    is_empty_v<T> && !is_volatile_v<T> && is_trivially_default_constructible_v<remove_const_t<T>> &&
+    is_trivially_copy_constructible_v<remove_const_t<T>> && is_trivially_move_constructible_v<remove_const_t<T>> &&
+    is_trivially_copy_assignable_v<remove_const_t<T>> && is_trivially_move_assignable_v<remove_const_t<T>> &&
+    is_trivially_destructible_v<remove_const_t<T>>;
+
+} // namespace detail
 
 namespace detail {
 
