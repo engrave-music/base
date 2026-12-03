@@ -51,13 +51,21 @@ struct VariantAlternativeInfo : integral_constant<usize, I> {
 
 inline constexpr usize kVariantNpos = ~usize{0};
 
+template <class T>
+concept VariantAlternativeType = !is_rvalue_reference_v<T> && !is_array_v<T> && !is_function_v<T> && (!is_void_v<T> || SameAs<T, void>);
+
 template <class... Ts>
+concept ValidVariantTypes = sizeof...(Ts) > 0 && sizeof...(Ts) < 65535 && (VariantAlternativeType<Ts> && ...) && ((!is_never_v<Ts>) || ...);
+
+template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 class Variant;
 
 template <class T>
 struct VariantSize;
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 struct VariantSize<Variant<Ts...>> : integral_constant<usize, sizeof...(Ts)> {};
 
 template <class T>
@@ -76,7 +84,7 @@ template <usize I, class T>
 struct VariantAlternative;
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts))
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts))
 struct VariantAlternative<I, Variant<Ts...>> {
     using type = __type_pack_element<I, Ts...>;
 };
@@ -117,6 +125,7 @@ template <class T>
 inline constexpr bool is_variant_v = false;
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 inline constexpr bool is_variant_v<Variant<Ts...>> = true;
 
 template <class T>
@@ -1550,16 +1559,19 @@ private:
 
 struct VariantAccess {
     template <usize I, class... Ts>
+        requires ValidVariantTypes<Ts...>
     [[nodiscard]] static constexpr decltype(auto) get_unchecked(Variant<Ts...> &v) noexcept {
         return v.storage_.template get_lref<I>();
     }
 
     template <usize I, class... Ts>
+        requires ValidVariantTypes<Ts...>
     [[nodiscard]] static constexpr decltype(auto) get_unchecked(const Variant<Ts...> &v) noexcept {
         return v.storage_.template get_lref<I>();
     }
 
     template <usize I, class... Ts>
+        requires ValidVariantTypes<Ts...>
     [[nodiscard]] static constexpr decltype(auto) get_unchecked(Variant<Ts...> &&v) noexcept {
         using Ti = __type_pack_element<I, Ts...>;
         if constexpr (is_void_v<Ti>) {
@@ -1572,6 +1584,7 @@ struct VariantAccess {
     }
 
     template <usize I, class... Ts>
+        requires ValidVariantTypes<Ts...>
     [[nodiscard]] static constexpr decltype(auto) get_unchecked(const Variant<Ts...> &&v) noexcept {
         using Ti = __type_pack_element<I, Ts...>;
         if constexpr (is_void_v<Ti>) {
@@ -1714,13 +1727,8 @@ consteval bool variant_member_visit_idx_r_ok() {
 } // namespace detail
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 class Variant {
-    static_assert(sizeof...(Ts) > 0, "loia::Variant requires at least one alternative");
-    static_assert(sizeof...(Ts) < 65535, "loia::Variant supports at most 65534 alternatives");
-    static_assert(((!is_rvalue_reference_v<Ts> && !is_array_v<Ts> && !is_function_v<Ts>) && ...),
-                  "loia::Variant alternatives cannot be rvalue references, arrays, or functions");
-    static_assert(((!is_void_v<Ts> || SameAs<Ts, void>) && ...), "loia::Variant void alternative must be unqualified void");
-    static_assert(detail::variant_live_count<Ts...>() > 0, "loia::Variant requires at least one inhabitable (non-Never) alternative");
     static_assert((((is_reference_v<Ts> || is_void_v<Ts> || is_never_v<Ts>) || NothrowMoveOrImmovable<Ts>) && ...),
                   "loia::Variant forbids throwing destructors and throwing move operations");
 
@@ -2292,133 +2300,135 @@ private:
 };
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1)
 [[nodiscard]] constexpr bool holds_alternative(const Variant<Ts...> &v) noexcept {
     return v.template is<T>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::lref_type get(Variant<Ts...> &v) noexcept {
     return v.template get<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::clref_type get(const Variant<Ts...> &v) noexcept {
     return v.template get<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::rref_type get(Variant<Ts...> &&v) noexcept {
     return loia::move(v).template get<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::crref_type
 get(const Variant<Ts...> &&v) noexcept {
     return loia::move(v).template get<I>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::lref_type get(Variant<Ts...> &v) noexcept {
     return v.template get<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::clref_type get(const Variant<Ts...> &v) noexcept {
     return v.template get<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::rref_type get(Variant<Ts...> &&v) noexcept {
     return loia::move(v).template get<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::crref_type get(const Variant<Ts...> &&v) noexcept {
     return loia::move(v).template get<T>();
 }
 
 // Debug-asserted unchecked getters (zero runtime branch in release builds).
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::lref_type unsafe_get(Variant<Ts...> &v) noexcept {
     return v.template as<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::clref_type
 unsafe_get(const Variant<Ts...> &v) noexcept {
     return v.template as<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::rref_type
 unsafe_get(Variant<Ts...> &&v) noexcept {
     return loia::move(v).template as<I>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::crref_type
 unsafe_get(const Variant<Ts...> &&v) noexcept {
     return loia::move(v).template as<I>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::lref_type unsafe_get(Variant<Ts...> &v) noexcept {
     return v.template as<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::clref_type unsafe_get(const Variant<Ts...> &v) noexcept {
     return v.template as<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::rref_type unsafe_get(Variant<Ts...> &&v) noexcept {
     return loia::move(v).template as<T>();
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::crref_type unsafe_get(const Variant<Ts...> &&v) noexcept {
     return loia::move(v).template as<T>();
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_void_v<__type_pack_element<I, Ts...>> && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_void_v<__type_pack_element<I, Ts...>> &&
+             !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::ptr_type get_if(Variant<Ts...> *v) noexcept {
     return v != nullptr ? v->template get_if<I>() : nullptr;
 }
 
 template <usize I, class... Ts>
-    requires(I < sizeof...(Ts) && !is_void_v<__type_pack_element<I, Ts...>> && !is_never_v<__type_pack_element<I, Ts...>>)
+    requires(ValidVariantTypes<Ts...> && I < sizeof...(Ts) && !is_void_v<__type_pack_element<I, Ts...>> &&
+             !is_never_v<__type_pack_element<I, Ts...>>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<__type_pack_element<I, Ts...>>::cptr_type
 get_if(const Variant<Ts...> *v) noexcept {
     return v != nullptr ? v->template get_if<I>() : nullptr;
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_void_v<T> && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_void_v<T> && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::ptr_type get_if(Variant<Ts...> *v) noexcept {
     return loia::get_if<detail::variant_find_type_index<T, Ts...>()>(v);
 }
 
 template <class T, class... Ts>
-    requires(detail::variant_type_count_v<T, Ts...> == 1 && !is_void_v<T> && !is_never_v<T>)
+    requires(ValidVariantTypes<Ts...> && detail::variant_type_count_v<T, Ts...> == 1 && !is_void_v<T> && !is_never_v<T>)
 [[nodiscard]] constexpr typename detail::VariantAltTraits<T>::cptr_type get_if(const Variant<Ts...> *v) noexcept {
     return loia::get_if<detail::variant_find_type_index<T, Ts...>()>(v);
 }
@@ -2429,6 +2439,7 @@ template <class Var>
 struct VariantFirstLiveHelper;
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 struct VariantFirstLiveHelper<Variant<Ts...>> {
     static constexpr usize index = variant_first_live_index<Ts...>();
 };
@@ -2507,7 +2518,7 @@ struct VisitWithIndexCheck {
     static constexpr bool value = check_all(MakeIndexSeq<variant_size_v<remove_cvref_t<Var>>>{});
 };
 
-template <bool RequireExact, class R, class Visitor, class V1, class... Rest>
+template <class R, class Visitor, class V1, class... Rest>
 constexpr R visit_multi(Visitor &&vis, V1 &&v1, Rest &&...rest) {
     using V1Clean = remove_cvref_t<V1>;
     constexpr usize kN = variant_size_v<V1Clean>;
@@ -2516,14 +2527,6 @@ constexpr R visit_multi(Visitor &&vis, V1 &&v1, Rest &&...rest) {
         if constexpr (is_never_v<AltT>) {
             loia::unreachable();
         } else if constexpr (sizeof...(Rest) == 0) {
-            using BranchRet = invoke_result_t<Visitor, visit_alt_arg_t<I, V1>>;
-            if constexpr (RequireExact) {
-                static_assert(SameAs<R, BranchRet>,
-                              "loia::visit visitor must return the exact same type and value category for all alternatives");
-            } else if constexpr (is_reference_v<R>) {
-                static_assert(!reference_converts_from_temporary_v<R, BranchRet>,
-                              "loia::visit<R> cannot bind a reference return type to a temporary");
-            }
             if constexpr (is_void_v<R>) {
                 loia::invoke(loia::forward<Visitor>(vis), VariantAccess::template get_visit_arg<I>(loia::forward<V1>(v1)));
                 return;
@@ -2535,12 +2538,12 @@ constexpr R visit_multi(Visitor &&vis, V1 &&v1, Rest &&...rest) {
             auto bound = [&]<class... TailArgs>(TailArgs &&...tail_args) -> decltype(auto) {
                 return loia::invoke(loia::forward<Visitor>(vis), static_cast<decltype(elem)>(elem), loia::forward<TailArgs>(tail_args)...);
             };
-            return visit_multi<RequireExact, R>(bound, loia::forward<Rest>(rest)...);
+            return visit_multi<R>(bound, loia::forward<Rest>(rest)...);
         }
     });
 }
 
-template <bool RequireExact, class R, class Visitor, class Var>
+template <class R, class Visitor, class Var>
 constexpr R visit_with_index_impl(Visitor &&vis, Var &&var) {
     using VarClean = remove_cvref_t<Var>;
     constexpr usize kN = variant_size_v<VarClean>;
@@ -2550,14 +2553,6 @@ constexpr R visit_with_index_impl(Visitor &&vis, Var &&var) {
             loia::unreachable();
         } else {
             using Info = VariantAlternativeInfo<I, AltT>;
-            using BranchRet = invoke_result_t<Visitor, visit_alt_arg_t<I, Var>, Info>;
-            if constexpr (RequireExact) {
-                static_assert(SameAs<R, BranchRet>,
-                              "loia::visit_with_index visitor must return the exact same type and value category for all alternatives");
-            } else if constexpr (is_reference_v<R>) {
-                static_assert(!reference_converts_from_temporary_v<R, BranchRet>,
-                              "loia::visit_with_index<R> cannot bind a reference return type to a temporary");
-            }
             if constexpr (is_void_v<R>) {
                 loia::invoke(loia::forward<Visitor>(vis), VariantAccess::template get_visit_arg<I>(loia::forward<Var>(var)), Info{});
                 return;
@@ -2583,16 +2578,12 @@ template <class Visitor, class... Vars>
                                 Visitor, detail::VisitTypeList<>, Vars...>::value)
 constexpr decltype(auto) visit(Visitor &&vis, Vars &&...vars) {
     using R = invoke_result_t<Visitor, detail::visit_alt_arg_t<detail::variant_first_live_v<Vars>, Vars>...>;
-    return detail::visit_multi<true, R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
+    return detail::visit_multi<R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
 }
 
 template <class R, class Visitor>
     requires(is_invocable_v<Visitor> && detail::visit_branch_return_ok_v<false, R, invoke_result_t<Visitor>>)
 constexpr R visit(Visitor &&vis) {
-    if constexpr (is_reference_v<R>) {
-        static_assert(!reference_converts_from_temporary_v<R, invoke_result_t<Visitor>>,
-                      "loia::visit<R> cannot bind a reference return type to a temporary");
-    }
     if constexpr (is_void_v<R>) {
         loia::invoke(loia::forward<Visitor>(vis));
         return;
@@ -2605,7 +2596,7 @@ template <class R, class Visitor, class... Vars>
     requires(sizeof...(Vars) >= 1 && (detail::is_variant_v<remove_cvref_t<Vars>> && ...) &&
              detail::VisitCheck<false, R, Visitor, detail::VisitTypeList<>, Vars...>::value)
 constexpr R visit(Visitor &&vis, Vars &&...vars) {
-    return detail::visit_multi<false, R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
+    return detail::visit_multi<R>(loia::forward<Visitor>(vis), loia::forward<Vars>(vars)...);
 }
 
 template <class Visitor, class Var>
@@ -2619,18 +2610,19 @@ template <class Visitor, class Var>
 constexpr decltype(auto) visit_with_index(Visitor &&vis, Var &&var) {
     using R = invoke_result_t<Visitor, detail::visit_alt_arg_t<detail::variant_first_live_v<Var>, Var>,
                               detail::visit_alt_info_t<detail::variant_first_live_v<Var>, Var>>;
-    return detail::visit_with_index_impl<true, R>(loia::forward<Visitor>(vis), loia::forward<Var>(var));
+    return detail::visit_with_index_impl<R>(loia::forward<Visitor>(vis), loia::forward<Var>(var));
 }
 
 template <class R, class Visitor, class Var>
     requires(detail::is_variant_v<remove_cvref_t<Var>> && detail::VisitWithIndexCheck<false, R, Visitor, Var>::value)
 constexpr R visit_with_index(Visitor &&vis, Var &&var) {
-    return detail::visit_with_index_impl<false, R>(loia::forward<Visitor>(vis), loia::forward<Var>(var));
+    return detail::visit_with_index_impl<R>(loia::forward<Visitor>(vis), loia::forward<Var>(var));
 }
 
 // Member visit / visit_with_index definitions.
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_ok<Visitor, Variant<Ts...> &, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) & {
@@ -2638,6 +2630,7 @@ constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_ok<Visitor, const Variant<Ts...> &, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) const & {
@@ -2645,6 +2638,7 @@ constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) const & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_ok<Visitor, Variant<Ts...> &&, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) && {
@@ -2652,6 +2646,7 @@ constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_ok<Visitor, const Variant<Ts...> &&, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) const && {
@@ -2659,6 +2654,7 @@ constexpr decltype(auto) Variant<Ts...>::visit(Visitor &&vis) const && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_r_ok<R, Visitor, Variant<Ts...> &, Ts...>())
 constexpr R Variant<Ts...>::visit(Visitor &&vis) & {
@@ -2666,6 +2662,7 @@ constexpr R Variant<Ts...>::visit(Visitor &&vis) & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_r_ok<R, Visitor, const Variant<Ts...> &, Ts...>())
 constexpr R Variant<Ts...>::visit(Visitor &&vis) const & {
@@ -2673,6 +2670,7 @@ constexpr R Variant<Ts...>::visit(Visitor &&vis) const & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_r_ok<R, Visitor, Variant<Ts...> &&, Ts...>())
 constexpr R Variant<Ts...>::visit(Visitor &&vis) && {
@@ -2680,6 +2678,7 @@ constexpr R Variant<Ts...>::visit(Visitor &&vis) && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_r_ok<R, Visitor, const Variant<Ts...> &&, Ts...>())
 constexpr R Variant<Ts...>::visit(Visitor &&vis) const && {
@@ -2687,6 +2686,7 @@ constexpr R Variant<Ts...>::visit(Visitor &&vis) const && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_idx_ok<Visitor, Variant<Ts...> &, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) & {
@@ -2694,6 +2694,7 @@ constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_idx_ok<Visitor, const Variant<Ts...> &, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) const & {
@@ -2701,6 +2702,7 @@ constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) const &
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_idx_ok<Visitor, Variant<Ts...> &&, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) && {
@@ -2708,6 +2710,7 @@ constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class Visitor>
     requires(detail::variant_member_visit_idx_ok<Visitor, const Variant<Ts...> &&, Ts...>())
 constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) const && {
@@ -2715,6 +2718,7 @@ constexpr decltype(auto) Variant<Ts...>::visit_with_index(Visitor &&vis) const &
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_idx_r_ok<R, Visitor, Variant<Ts...> &, Ts...>())
 constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) & {
@@ -2722,6 +2726,7 @@ constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_idx_r_ok<R, Visitor, const Variant<Ts...> &, Ts...>())
 constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) const & {
@@ -2729,6 +2734,7 @@ constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) const & {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_idx_r_ok<R, Visitor, Variant<Ts...> &&, Ts...>())
 constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) && {
@@ -2736,6 +2742,7 @@ constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) && {
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 template <class R, class Visitor>
     requires(detail::variant_member_visit_idx_r_ok<R, Visitor, const Variant<Ts...> &&, Ts...>())
 constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) const && {
@@ -2743,13 +2750,13 @@ constexpr R Variant<Ts...>::visit_with_index(Visitor &&vis) const && {
 }
 
 template <class... Ts>
-    requires requires(Variant<Ts...> &a, Variant<Ts...> &b) { a.swap(b); }
+    requires(ValidVariantTypes<Ts...> && requires(Variant<Ts...> &a, Variant<Ts...> &b) { a.swap(b); })
 constexpr void swap(Variant<Ts...> &lhs, Variant<Ts...> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
     lhs.swap(rhs);
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_eq_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_eq_comparable && ...))
 [[nodiscard]] constexpr bool operator==(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     if (lhs.index() != rhs.index()) return false;
     return detail::visit_index<bool, sizeof...(Ts)>(lhs.index(), [&]<usize I>() -> bool {
@@ -2766,13 +2773,13 @@ template <class... Ts>
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_eq_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_eq_comparable && ...))
 [[nodiscard]] constexpr bool operator!=(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     return !(lhs == rhs);
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
 [[nodiscard]] constexpr bool operator<(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     if (lhs.index() < rhs.index()) return true;
     if (lhs.index() > rhs.index()) return false;
@@ -2790,24 +2797,25 @@ template <class... Ts>
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
 [[nodiscard]] constexpr bool operator<=(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     return !(rhs < lhs);
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
 [[nodiscard]] constexpr bool operator>(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     return rhs < lhs;
 }
 
 template <class... Ts>
-    requires((detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
+    requires(ValidVariantTypes<Ts...> && (detail::VariantAltTraits<Ts>::nothrow_lt_comparable && ...))
 [[nodiscard]] constexpr bool operator>=(const Variant<Ts...> &lhs, const Variant<Ts...> &rhs) noexcept {
     return !(lhs < rhs);
 }
 
 template <class... Ts>
+    requires ValidVariantTypes<Ts...>
 struct IsTriviallyRelocatable<Variant<Ts...>> : bool_constant<(detail::VariantAltTraits<Ts>::trivially_relocatable && ...)> {};
 
 } // namespace loia

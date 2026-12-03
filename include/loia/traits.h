@@ -627,6 +627,12 @@ template <class F, class... Args>
 concept Invocable = is_invocable_v<F, Args...>;
 
 template <class T>
+concept ObjectType = is_object_v<T>;
+
+template <class T>
+concept SingleObjectType = is_object_v<T> && !is_array_v<T>;
+
+template <class T>
 concept Movable = is_object_v<T> && is_move_constructible_v<T> && is_move_assignable_v<T> && is_destructible_v<T>;
 
 template <class T>

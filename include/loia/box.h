@@ -9,12 +9,8 @@ namespace loia {
 
 // Non-null, deep-const single-object owning heap pointer.
 // Moved-from instances are in a destroy-only state until reassigned or destroyed.
-template <class T>
+template <SingleObjectType T>
 struct Box {
-    static_assert(!is_reference_v<T>, "loia::Box cannot hold a reference type");
-    static_assert(!is_void_v<T>, "loia::Box cannot hold void");
-    static_assert(!is_array_v<T>, "loia::Box cannot hold an array type");
-
     friend class Optional<Box<T>>;
 
     using element_type = T;
@@ -103,25 +99,25 @@ private:
     T *ptr_;
 };
 
-template <class T>
+template <SingleObjectType T>
 constexpr void swap(Box<T> &lhs, Box<T> &rhs) noexcept {
     lhs.swap(rhs);
 }
 
-template <class T, class U>
+template <SingleObjectType T, SingleObjectType U>
     requires NothrowEqComparable<T, U>
 [[nodiscard]] constexpr bool operator==(const Box<T> &lhs, const Box<U> &rhs) noexcept {
     return static_cast<bool>(*lhs == *rhs);
 }
 
-template <class T, class U>
+template <SingleObjectType T, SingleObjectType U>
     requires NothrowEqComparable<T, U>
 [[nodiscard]] constexpr bool operator!=(const Box<T> &lhs, const Box<U> &rhs) noexcept {
     return !(lhs == rhs);
 }
 
-template <class T, class... Args>
-    requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_constructible_v<T, Args...>)
+template <SingleObjectType T, class... Args>
+    requires(is_constructible_v<T, Args...>)
 [[nodiscard]] Box<T> make_box(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
     void *mem = loia::alloc_bytes(sizeof(T), alignof(T));
     if (mem == nullptr) loia::oom_abort();
@@ -131,11 +127,11 @@ template <class T, class... Args>
     return Box<T>::from_raw(obj);
 }
 
-template <class T>
+template <SingleObjectType T>
 struct IsTriviallyRelocatable<Box<T>> : true_type {};
 
 // Niche-optimized Optional<Box<T>> reusing Box's null sentinel (sizeof == sizeof(void *)).
-template <class T>
+template <SingleObjectType T>
 class Optional<Box<T>> {
     template <class U>
     friend class Optional;
@@ -277,34 +273,35 @@ public:
     Optional<const Box<T> &> as_cref() const && = delete;
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, Box<T> &>
     [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, Box<T> &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return has_value() ? loia::invoke(loia::forward<F>(f), box_) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, const Box<T> &>
     [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const Box<T> &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return has_value() ? loia::invoke(loia::forward<F>(f), box_) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, Box<T> &&>
     [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, Box<T> &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return has_value() ? loia::invoke(loia::forward<F>(f), loia::move(box_)) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, const Box<T> &&>
     [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const Box<T> &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return has_value() ? loia::invoke(loia::forward<F>(f), loia::move(box_)) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, Box<T> &>
     [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, Box<T> &>>;
         if (!has_value()) return Optional<U>{};
@@ -317,6 +314,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, const Box<T> &>
     [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const Box<T> &>>;
         if (!has_value()) return Optional<U>{};
@@ -329,6 +327,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, Box<T> &&>
     [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, Box<T> &&>>;
         if (!has_value()) return Optional<U>{};
@@ -341,6 +340,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, const Box<T> &&>
     [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const Box<T> &&>>;
         if (!has_value()) return Optional<U>{};
@@ -353,10 +353,8 @@ public:
     }
 
     template <class F>
-        requires(Invocable<F>)
+        requires detail::OptionalOrElseFn<F, Optional>
     [[nodiscard]] constexpr Optional or_else(F &&f) && {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
-                      "Optional::or_else callback must return the same Optional type");
         return has_value() ? loia::move(*this) : loia::invoke(loia::forward<F>(f));
     }
 
@@ -426,11 +424,11 @@ private:
     Box<T> box_{typename Box<T>::NicheEmptyTag{}};
 };
 
-template <class T>
+template <SingleObjectType T>
 struct IsTriviallyRelocatable<Optional<Box<T>>> : true_type {};
 
-template <class T, class... Args>
-    requires(!is_reference_v<T> && !is_void_v<T> && !is_array_v<T> && is_constructible_v<T, Args...>)
+template <SingleObjectType T, class... Args>
+    requires(is_constructible_v<T, Args...>)
 [[nodiscard]] Optional<Box<T>> try_make_box(Args &&...args) noexcept(is_nothrow_constructible_v<T, Args...>) {
     void *mem = loia::alloc_bytes(sizeof(T), alignof(T));
     if (mem == nullptr) return nullopt;

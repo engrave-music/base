@@ -9,8 +9,8 @@
 namespace loia {
 
 template <class T, usize N>
+    requires(N > 0)
 struct SmallVec {
-    static_assert(N > 0, "SmallVec inline capacity N must be > 0; use Vec<T> for dynamic-only storage");
     static_assert(NothrowRelocatable<T>, "loia::SmallVec requires nothrow-movable, nothrow-destructible element types");
 
     using value_type = T;
@@ -982,11 +982,13 @@ private:
 };
 
 template <class T, usize N>
+    requires(N > 0)
 inline void swap(SmallVec<T, N> &lhs, SmallVec<T, N> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
     lhs.swap(rhs);
 }
 
 template <class T, usize N>
+    requires(N > 0)
 struct IsTriviallyRelocatable<SmallVec<T, N>> : bool_constant<is_trivially_relocatable_v<T>> {};
 
 } // namespace loia

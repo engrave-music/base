@@ -34,6 +34,17 @@ inline constexpr bool is_optional_v = false;
 template <class T>
 inline constexpr bool is_optional_v<Optional<T>> = true;
 
+template <class F, class... Args>
+concept OptionalAndThenFn = Invocable<F, Args...> && is_optional_v<remove_cvref_t<invoke_result_t<F, Args...>>>;
+
+template <class F, class Opt>
+concept OptionalOrElseFn = Invocable<F> && SameAs<remove_cvref_t<invoke_result_t<F>>, Opt>;
+
+template <class F, class... Args>
+concept OptionalTransformFn =
+    Invocable<F, Args...> && !is_rvalue_reference_v<invoke_result_t<F, Args...>> &&
+    !SameAs<remove_cv_t<invoke_result_t<F, Args...>>, NullOptT> && !SameAs<remove_cv_t<invoke_result_t<F, Args...>>, InPlaceT>;
+
 template <class T>
 struct OptionalExpectedParts {
     static constexpr bool is_expected = false;
@@ -411,34 +422,35 @@ public:
     // Monadic operations.
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, T &>
     [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, T &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return engaged_ ? loia::invoke(loia::forward<F>(f), storage_.ref()) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, const T &>
     [[nodiscard]] constexpr auto and_then(F &&f) const & {
         using Result = remove_cvref_t<invoke_result_t<F, const T &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return engaged_ ? loia::invoke(loia::forward<F>(f), storage_.ref()) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, T &&>
     [[nodiscard]] constexpr auto and_then(F &&f) && {
         using Result = remove_cvref_t<invoke_result_t<F, T &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return engaged_ ? loia::invoke(loia::forward<F>(f), loia::move(storage_.ref())) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, const T &&>
     [[nodiscard]] constexpr auto and_then(F &&f) const && {
         using Result = remove_cvref_t<invoke_result_t<F, const T &&>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return engaged_ ? loia::invoke(loia::forward<F>(f), loia::move(storage_.ref())) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, T &>
     [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, T &>>;
         if (!engaged_) return Optional<U>{};
@@ -451,6 +463,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, const T &>
     [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const T &>>;
         if (!engaged_) return Optional<U>{};
@@ -463,6 +476,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, T &&>
     [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, T &&>>;
         if (!engaged_) return Optional<U>{};
@@ -475,6 +489,7 @@ public:
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, const T &&>
     [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const T &&>>;
         if (!engaged_) return Optional<U>{};
@@ -487,18 +502,14 @@ public:
     }
 
     template <class F>
-        requires(is_copy_constructible_v<T> && Invocable<F>)
+        requires(is_copy_constructible_v<T> && detail::OptionalOrElseFn<F, Optional>)
     [[nodiscard]] constexpr Optional or_else(F &&f) const & {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
-                      "Optional::or_else callback must return the same Optional type");
         return engaged_ ? *this : loia::invoke(loia::forward<F>(f));
     }
 
     template <class F>
-        requires(is_move_constructible_v<T> && Invocable<F>)
+        requires(is_move_constructible_v<T> && detail::OptionalOrElseFn<F, Optional>)
     [[nodiscard]] constexpr Optional or_else(F &&f) && {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
-                      "Optional::or_else callback must return the same Optional type");
         return engaged_ ? loia::move(*this) : loia::invoke(loia::forward<F>(f));
     }
 
@@ -824,13 +835,14 @@ public:
     constexpr void swap(Optional &other) noexcept { loia::swap(ptr_, other.ptr_); }
 
     template <class F>
+        requires detail::OptionalAndThenFn<F, T &>
     [[nodiscard]] constexpr auto and_then(F &&f) const {
         using Result = remove_cvref_t<invoke_result_t<F, T &>>;
-        static_assert(detail::is_optional_v<Result>, "Optional::and_then callback must return a loia::Optional");
         return ptr_ != nullptr ? loia::invoke(loia::forward<F>(f), *ptr_) : Result{};
     }
 
     template <class F>
+        requires detail::OptionalTransformFn<F, T &>
     [[nodiscard]] constexpr auto transform(F &&f) const {
         using U = remove_cv_t<invoke_result_t<F, T &>>;
         if (ptr_ == nullptr) return Optional<U>{};
@@ -843,10 +855,8 @@ public:
     }
 
     template <class F>
-        requires(Invocable<F>)
+        requires detail::OptionalOrElseFn<F, Optional>
     [[nodiscard]] constexpr Optional or_else(F &&f) const {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>,
-                      "Optional::or_else callback must return the same Optional type");
         return ptr_ != nullptr ? *this : loia::invoke(loia::forward<F>(f));
     }
 
@@ -891,10 +901,9 @@ public:
 
 private:
     template <class F, class... Args>
+        requires(Invocable<F, Args...> && is_lvalue_reference_v<invoke_result_t<F, Args...>>)
     constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Args &&...args)
-        : ptr_(loia::addressof(loia::invoke(loia::forward<F>(f), loia::forward<Args>(args)...))) {
-        static_assert(is_lvalue_reference_v<invoke_result_t<F, Args...>>, "Optional<T &>::transform cannot bind a temporary");
-    }
+        : ptr_(loia::addressof(loia::invoke(loia::forward<F>(f), loia::forward<Args>(args)...))) {}
 
     T *ptr_ = nullptr;
 };
@@ -951,15 +960,14 @@ public:
     constexpr void swap(Optional &other) noexcept { loia::swap(engaged_, other.engaged_); }
 
     template <class F>
-        requires(Invocable<F>)
+        requires detail::OptionalAndThenFn<F>
     [[nodiscard]] constexpr auto and_then(F &&f) const {
         using Result = remove_cvref_t<invoke_result_t<F>>;
-        static_assert(detail::is_optional_v<Result>, "Optional<void>::and_then callback must return a loia::Optional");
         return engaged_ ? loia::invoke(loia::forward<F>(f)) : Result{};
     }
 
     template <class F>
-        requires(Invocable<F>)
+        requires detail::OptionalTransformFn<F>
     [[nodiscard]] constexpr auto transform(F &&f) const {
         using U = remove_cv_t<invoke_result_t<F>>;
         if (!engaged_) return Optional<U>{};
@@ -972,9 +980,8 @@ public:
     }
 
     template <class F>
-        requires(Invocable<F>)
+        requires detail::OptionalOrElseFn<F, Optional>
     [[nodiscard]] constexpr Optional or_else(F &&f) const {
-        static_assert(SameAs<remove_cvref_t<invoke_result_t<F>>, Optional>, "Optional<void>::or_else callback must return Optional<void>");
         return engaged_ ? *this : loia::invoke(loia::forward<F>(f));
     }
 

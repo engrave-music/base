@@ -14,7 +14,7 @@
 | Nothrow destructor & move (`NothrowMoveOrImmovable` / `NothrowRelocatable`) | Consumer element & functor types | `static_assert` (class scope or deferred in dtor/destroy) | Compile error (`static_assert`) |
 | Nothrow `==`, `<`, `Compare`, `Hash`, `KeyEqual` (including conversion to `bool` / `u64`) | Consumer element, key & functor types | `requires` (`NothrowEqComparable`, `NothrowLtComparable`, `NothrowBinaryPredicate`, `NothrowHasher`) or `static_assert` | Overload disabled or `static_assert` failure |
 | Trivial relocatability (`TriviallyRelocatable<T>`) | Consumer types opting in | `trivially_relocatable_self`, `IsTriviallyRelocatable<T>`, aggregate probe | Undefined behavior if self-referential type opts in |
-| Incomplete & recursive type support | Both | Deferred `static_assert` in dtors/destroy helpers (no class-head `requires`) | Compile error if instantiated on incomplete by-value type |
+| Incomplete & recursive type support | Both | Deferred `static_assert` for completeness-requiring contracts; pure type-kind class-head `requires` only where completeness is not queried | Compile error if instantiated on incomplete by-value type |
 
 ---
 
@@ -173,7 +173,7 @@ A type qualifies if any of the following hold:
 
 ## Incomplete and Recursive Types
 
-`loia` avoids class-head `requires` constraints on containers and wrappers because class-head `requires` prevents naming `Vec<Fwd> f();`, `Optional<Fwd> *`, or `BTreeMap<Fwd, Fwd> *` and causes compilers to memoize concept checks as `false` while `Fwd` is incomplete. Instead, `loia` uses `static_assert` inside class bodies or deferred inside destructors and member operations.
+`loia` avoids completeness-requiring class-head `requires` constraints on containers and wrappers because evaluating completeness-sensitive concepts at template-argument formation prevents naming `Vec<Fwd> f();`, `Optional<Fwd> *`, or `BTreeMap<Fwd, Fwd> *` and causes compilers to memoize concept checks as `false` while `Fwd` is incomplete. Completeness-requiring admission contracts (`NothrowMoveOrImmovable`, `NothrowRelocatable`, `NothrowBinaryPredicate`, `NothrowHasher`, `is_nothrow_destructible_v`) therefore use `static_assert` inside class bodies or deferred inside destructors and member operations. Pure syntactic type-kind and non-type constraints that never require complete types (`SingleObjectType` on `Box`/`Arc`/`Weak`, `ObjectType` on `Ok`, `N > 0` on `SmallVec`, `ValidVariantTypes` on `Variant`, `ValidErrorSetTypes` on `ErrorSet`) are enforced on the class head so invalid template arguments SFINAE cleanly without restricting incomplete types.
 
 - **Works with incomplete `I` or recursive `Node`**:
   - `Box<I>`, `Optional<Box<I>>`, `Arc<I>`, `Weak<I>`, `Optional<I &>` (and `Expected<I &, E>`, `Variant<I &, ...>`)

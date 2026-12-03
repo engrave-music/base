@@ -271,6 +271,200 @@ static_assert(CanLowerBoundWith<decltype([](int a, int b) noexcept { return a < 
 static_assert(!CanEqualWith<decltype([](int a, int b) { return a == b; })>);
 static_assert(CanEqualWith<decltype([](int a, int b) noexcept { return a == b; })>);
 
+// SFINAE-friendly monadic constraints across Optional and Expected specializations.
+template <class T, class F>
+concept CanAndThen = requires(T &&t, F &&f) { loia::forward<T>(t).and_then(loia::forward<F>(f)); };
+
+template <class T, class F>
+concept CanOrElse = requires(T &&t, F &&f) { loia::forward<T>(t).or_else(loia::forward<F>(f)); };
+
+template <class T, class F>
+concept CanTransform = requires(T &&t, F &&f) { loia::forward<T>(t).transform(loia::forward<F>(f)); };
+
+template <class T, class F>
+concept CanTransformError = requires(T &&t, F &&f) { loia::forward<T>(t).transform_error(loia::forward<F>(f)); };
+
+// Optional<T>
+static_assert(!CanAndThen<loia::Optional<int> &, int>);
+static_assert(!CanAndThen<loia::Optional<int> &, decltype([](int) { return 1; })>);
+static_assert(CanAndThen<loia::Optional<int> &, decltype([](int v) { return loia::Optional<double>(v); })>);
+static_assert(!CanOrElse<loia::Optional<int> &, decltype([]() { return 1; })>);
+static_assert(!CanOrElse<loia::Optional<int> &, decltype([]() { return loia::Optional<double>{}; })>);
+static_assert(!CanOrElse<loia::Optional<int> &, decltype([](int) { return loia::Optional<int>{}; })>);
+static_assert(CanOrElse<loia::Optional<int> &, decltype([]() { return loia::Optional<int>{}; })>);
+static_assert(!CanTransform<loia::Optional<int> &, int>);
+static_assert(!CanTransform<loia::Optional<int> &, decltype([](int &v) -> int && { return loia::move(v); })>);
+static_assert(!CanTransform<loia::Optional<int> &, decltype([](int) { return loia::nullopt; })>);
+static_assert(CanTransform<loia::Optional<int> &, decltype([](int v) { return v + 1; })>);
+static_assert(CanTransform<loia::Optional<int> &, decltype([](int) {})>);
+static_assert(CanTransform<loia::Optional<int> &, decltype([](int &v) -> int & { return v; })>);
+
+// Optional<T &>, Optional<void>, Optional<Box<T>>, Optional<Arc<T>>, Optional<FnRef>, Optional<OffsetAlloc>
+static_assert(!CanAndThen<loia::Optional<int &> &, decltype([](int &) { return 1; })>);
+static_assert(CanAndThen<loia::Optional<int &> &, decltype([](int &v) { return loia::Optional<int>(v); })>);
+static_assert(!CanOrElse<loia::Optional<int &> &, decltype([]() { return loia::Optional<int>{}; })>);
+static_assert(CanOrElse<loia::Optional<int &> &, decltype([]() { return loia::Optional<int &>{}; })>);
+static_assert(!CanTransform<loia::Optional<int &> &, decltype([](int &v) -> int && { return loia::move(v); })>);
+static_assert(CanTransform<loia::Optional<int &> &, decltype([](int &v) -> int & { return v; })>);
+
+static_assert(!CanAndThen<loia::Optional<void> &, decltype([]() { return 1; })>);
+static_assert(!CanAndThen<loia::Optional<void> &, decltype([](int) { return loia::Optional<int>{}; })>);
+static_assert(CanAndThen<loia::Optional<void> &, decltype([]() { return loia::Optional<int>{}; })>);
+static_assert(!CanOrElse<loia::Optional<void> &, decltype([]() { return loia::Optional<int>{}; })>);
+static_assert(CanOrElse<loia::Optional<void> &, decltype([]() { return loia::Optional<void>{}; })>);
+static_assert(!CanTransform<loia::Optional<void> &, decltype([](int) { return 1; })>);
+static_assert(CanTransform<loia::Optional<void> &, decltype([]() { return 1; })>);
+
+static_assert(!CanAndThen<loia::Optional<loia::Box<int>> &, decltype([](loia::Box<int> &) { return 1; })>);
+static_assert(CanAndThen<loia::Optional<loia::Box<int>> &, decltype([](loia::Box<int> &b) { return loia::Optional<int>(*b); })>);
+static_assert(!CanOrElse<loia::Optional<loia::Box<int>> &&, decltype([]() { return 1; })>);
+static_assert(CanOrElse<loia::Optional<loia::Box<int>> &&, decltype([]() { return loia::Optional<loia::Box<int>>{}; })>);
+static_assert(
+    !CanTransform<loia::Optional<loia::Box<int>> &, decltype([](loia::Box<int> &b) -> loia::Box<int> && { return loia::move(b); })>);
+static_assert(CanTransform<loia::Optional<loia::Box<int>> &, decltype([](loia::Box<int> &b) { return *b; })>);
+
+static_assert(!CanAndThen<loia::Optional<loia::Arc<int>> &, decltype([](loia::Arc<int> &) { return 1; })>);
+static_assert(CanAndThen<loia::Optional<loia::Arc<int>> &, decltype([](loia::Arc<int> &a) { return loia::Optional<int>(*a); })>);
+static_assert(!CanOrElse<const loia::Optional<loia::Arc<int>> &, decltype([]() { return 1; })>);
+static_assert(CanOrElse<const loia::Optional<loia::Arc<int>> &, decltype([]() { return loia::Optional<loia::Arc<int>>{}; })>);
+static_assert(!CanTransform<loia::Optional<loia::Arc<int>> &, int>);
+static_assert(CanTransform<loia::Optional<loia::Arc<int>> &, decltype([](loia::Arc<int> &a) { return *a; })>);
+
+static_assert(!CanAndThen<loia::Optional<loia::FnRef<int()>> &, decltype([](loia::FnRef<int()>) { return 1; })>);
+static_assert(CanAndThen<loia::Optional<loia::FnRef<int()>> &, decltype([](loia::FnRef<int()> fn) { return loia::Optional<int>(fn()); })>);
+static_assert(!CanOrElse<loia::Optional<loia::FnRef<int()>> &, decltype([]() { return 1; })>);
+static_assert(CanOrElse<loia::Optional<loia::FnRef<int()>> &, decltype([]() { return loia::Optional<loia::FnRef<int()>>{}; })>);
+static_assert(!CanTransform<loia::Optional<loia::FnRef<int()>> &, int>);
+static_assert(CanTransform<loia::Optional<loia::FnRef<int()>> &, decltype([](loia::FnRef<int()> fn) { return fn(); })>);
+
+static_assert(!CanAndThen<loia::Optional<loia::OffsetAlloc> &, decltype([](loia::OffsetAlloc) { return 1; })>);
+static_assert(
+    CanAndThen<loia::Optional<loia::OffsetAlloc> &, decltype([](loia::OffsetAlloc a) { return loia::Optional<loia::u32>(a.offset()); })>);
+static_assert(!CanOrElse<loia::Optional<loia::OffsetAlloc> &, decltype([]() { return 1; })>);
+static_assert(CanOrElse<loia::Optional<loia::OffsetAlloc> &, decltype([]() { return loia::Optional<loia::OffsetAlloc>{}; })>);
+static_assert(!CanTransform<loia::Optional<loia::OffsetAlloc> &, int>);
+static_assert(CanTransform<loia::Optional<loia::OffsetAlloc> &, decltype([](loia::OffsetAlloc a) { return a.offset(); })>);
+
+// Expected<T, E>, Expected<void, E>, Expected<T &, E> (including E = void and E = Never)
+static_assert(!CanAndThen<loia::Expected<int, int> &, decltype([](int) { return 1; })>);
+static_assert(!CanAndThen<loia::Expected<int, int> &, decltype([](int) { return loia::Expected<double, bool>(1.0); })>);
+static_assert(CanAndThen<loia::Expected<int, int> &, decltype([](int v) { return loia::Expected<double, int>(v); })>);
+static_assert(CanAndThen<loia::Expected<int, loia::Never> &, decltype([](int v) { return loia::Expected<double, bool>(v); })>);
+
+static_assert(!CanOrElse<loia::Expected<int, int> &, decltype([](int) { return 1; })>);
+static_assert(!CanOrElse<loia::Expected<int, int> &, decltype([](int) { return loia::Expected<double, bool>(1.0); })>);
+static_assert(CanOrElse<loia::Expected<int, int> &, decltype([](int) { return loia::Expected<int, bool>(1); })>);
+static_assert(!CanOrElse<loia::Expected<int, void> &, decltype([](int) { return loia::Expected<int, bool>(1); })>);
+static_assert(CanOrElse<loia::Expected<int, void> &, decltype([]() { return loia::Expected<int, bool>(1); })>);
+static_assert(!CanOrElse<loia::Expected<int, loia::Never> &, decltype([]() { return loia::Expected<int, bool>(1); })>);
+
+static_assert(!CanTransform<loia::Expected<int, int> &, int>);
+static_assert(!CanTransform<loia::Expected<int, int> &, decltype([](int &v) -> int && { return loia::move(v); })>);
+static_assert(!CanTransform<loia::Expected<int, int> &, decltype([](int) { return loia::ok(); })>);
+static_assert(!CanTransform<loia::Expected<int, int> &, decltype([](int v) { return loia::ok(v); })>);
+static_assert(!CanTransform<loia::Expected<int, int> &, decltype([](int v) { return loia::err(v); })>);
+static_assert(CanTransform<loia::Expected<int, int> &, decltype([](int v) { return v + 1; })>);
+static_assert(CanTransform<loia::Expected<int, int> &, decltype([](int) {})>);
+static_assert(CanTransform<loia::Expected<int, int> &, decltype([](int &v) -> int & { return v; })>);
+
+static_assert(!CanTransformError<loia::Expected<int, int> &, int>);
+static_assert(!CanTransformError<loia::Expected<int, int> &, decltype([](int &e) -> int & { return e; })>);
+static_assert(CanTransformError<loia::Expected<int, int> &, decltype([](int e) { return e + 1; })>);
+static_assert(CanTransformError<loia::Expected<int, int> &, decltype([](int) {})>);
+static_assert(!CanTransformError<loia::Expected<int, void> &, decltype([](int) { return 1; })>);
+static_assert(CanTransformError<loia::Expected<int, void> &, decltype([]() { return 1; })>);
+static_assert(!CanTransformError<loia::Expected<int, loia::Never> &, decltype([]() { return 1; })>);
+
+static_assert(!CanAndThen<loia::Expected<void, int> &, decltype([]() { return 1; })>);
+static_assert(!CanAndThen<loia::Expected<void, int> &, decltype([]() { return loia::Expected<int, bool>(1); })>);
+static_assert(CanAndThen<loia::Expected<void, int> &, decltype([]() { return loia::Expected<int, int>(1); })>);
+static_assert(!CanOrElse<loia::Expected<void, int> &, decltype([](int) { return loia::Expected<int, bool>(1); })>);
+static_assert(CanOrElse<loia::Expected<void, int> &, decltype([](int) { return loia::Expected<void, bool>{}; })>);
+static_assert(CanOrElse<loia::Expected<void, void> &, decltype([]() { return loia::Expected<void, bool>{}; })>);
+
+static_assert(!CanAndThen<loia::Expected<int &, int> &, decltype([](int &) { return 1; })>);
+static_assert(!CanAndThen<loia::Expected<int &, int> &, decltype([](int &) { return loia::Expected<int, bool>(1); })>);
+static_assert(CanAndThen<loia::Expected<int &, int> &, decltype([](int &v) { return loia::Expected<int, int>(v); })>);
+static_assert(!CanOrElse<loia::Expected<int &, int> &, decltype([](int) { return loia::Expected<int, bool>(1); })>);
+static_assert(CanOrElse<loia::Expected<int &, int> &, decltype([](int) { return loia::Expected<int &, bool>(loia::err(false)); })>);
+static_assert(!CanTransform<loia::Expected<int &, int> &, decltype([](int &v) -> int && { return loia::move(v); })>);
+static_assert(CanTransform<loia::Expected<int &, int> &, decltype([](int &v) -> int & { return v; })>);
+
+// Class-head type-kind constraints (SFINAE-friendly without breaking incomplete types).
+struct IncompleteFwd;
+
+template <class T>
+concept CanFormBox = requires { typename loia::Box<T>; };
+
+template <class T>
+concept CanFormArc = requires { typename loia::Arc<T>; };
+
+template <class T>
+concept CanFormWeak = requires { typename loia::Weak<T>; };
+
+template <class T, loia::usize N>
+concept CanFormSmallVec = requires { typename loia::SmallVec<T, N>; };
+
+template <class T>
+concept CanFormOk = requires { typename loia::Ok<T>; };
+
+template <class... Ts>
+concept CanFormVariant = requires { typename loia::Variant<Ts...>; };
+
+template <class... Es>
+concept CanFormErrorSet = requires { typename loia::ErrorSet<Es...>; };
+
+template <class... Items>
+concept CanFormErrorSetUnion = requires { typename loia::ErrorSetUnion<Items...>; };
+
+static_assert(CanFormBox<int> && CanFormBox<const int> && CanFormBox<IncompleteFwd>);
+static_assert(!CanFormBox<void> && !CanFormBox<const void> && !CanFormBox<int &> && !CanFormBox<int &&> && !CanFormBox<int[2]> &&
+              !CanFormBox<int[]> && !CanFormBox<void()>);
+
+static_assert(CanFormArc<int> && CanFormArc<const int> && CanFormArc<IncompleteFwd>);
+static_assert(!CanFormArc<void> && !CanFormArc<int &> && !CanFormArc<int &&> && !CanFormArc<int[2]> && !CanFormArc<void()>);
+
+static_assert(CanFormWeak<int> && CanFormWeak<const int> && CanFormWeak<IncompleteFwd>);
+static_assert(!CanFormWeak<void> && !CanFormWeak<int &> && !CanFormWeak<int &&> && !CanFormWeak<int[2]> && !CanFormWeak<void()>);
+
+static_assert(CanFormSmallVec<int, 1> && CanFormSmallVec<IncompleteFwd, 4> && !CanFormSmallVec<int, 0>);
+
+static_assert(CanFormOk<int> && CanFormOk<const int> && CanFormOk<IncompleteFwd>);
+static_assert(!CanFormOk<void> && !CanFormOk<const void> && !CanFormOk<int &> && !CanFormOk<int &&> && !CanFormOk<void()>);
+
+static_assert(CanFormVariant<int> && CanFormVariant<void> && CanFormVariant<int &> && CanFormVariant<int, loia::Never> &&
+              CanFormVariant<IncompleteFwd>);
+static_assert(!CanFormVariant<> && !CanFormVariant<loia::Never> && !CanFormVariant<loia::Never, const loia::Never> &&
+              !CanFormVariant<const void> && !CanFormVariant<int &&> && !CanFormVariant<int[2]> && !CanFormVariant<void()>);
+
+static_assert(CanFormErrorSet<int> && CanFormErrorSet<int, double> && CanFormErrorSet<IncompleteFwd>);
+static_assert(!CanFormErrorSet<> && !CanFormErrorSet<int, int> && !CanFormErrorSet<void> && !CanFormErrorSet<int &> &&
+              !CanFormErrorSet<int &&> && !CanFormErrorSet<loia::Never> && !CanFormErrorSet<int[2]> && !CanFormErrorSet<void()>);
+
+static_assert(CanFormErrorSetUnion<int, int> &&
+              loia::SameAs<loia::ErrorSetUnion<loia::ErrorSet<int, double>, loia::ErrorSet<double, bool>, char>,
+                           loia::ErrorSet<int, double, bool, char>>);
+static_assert(!CanFormErrorSetUnion<> && !CanFormErrorSetUnion<void>);
+
+struct IncompleteHolder {
+    loia::Optional<loia::Box<IncompleteFwd>> opt_box;
+    loia::Optional<loia::Arc<IncompleteFwd>> opt_arc;
+    loia::Weak<IncompleteFwd> weak;
+    loia::Optional<IncompleteFwd &> opt_ref;
+    loia::Variant<IncompleteFwd> *var_ptr = nullptr;
+    loia::ErrorSet<IncompleteFwd> *err_ptr = nullptr;
+    loia::SmallVec<IncompleteFwd, 4> *svec_ptr = nullptr;
+    loia::Ok<IncompleteFwd> *ok_ptr = nullptr;
+
+    ~IncompleteHolder() noexcept;
+};
+
+struct IncompleteFwd {
+    int v = 0;
+};
+
+IncompleteHolder::~IncompleteHolder() noexcept = default;
+
 } // namespace
 
 int main() {

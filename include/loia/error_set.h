@@ -6,7 +6,22 @@
 
 namespace loia {
 
+namespace detail {
+
+template <class... Ts>
+inline constexpr bool error_set_all_unique_v = ((variant_type_count_v<Ts, Ts...> == 1) && ...);
+
+} // namespace detail
+
+template <class T>
+concept ErrorSetElement = SingleObjectType<T> && !is_never_v<T>;
+
 template <class... Es>
+concept ValidErrorSetTypes = sizeof...(Es) > 0 && sizeof...(Es) < 65535 && detail::error_set_all_unique_v<Es...> &&
+                             (ErrorSetElement<Es> && ...);
+
+template <class... Es>
+    requires ValidErrorSetTypes<Es...>
 class ErrorSet;
 
 namespace detail {
@@ -15,10 +30,8 @@ template <class T>
 inline constexpr bool is_error_set_v = false;
 
 template <class... Es>
+    requires ValidErrorSetTypes<Es...>
 inline constexpr bool is_error_set_v<ErrorSet<Es...>> = true;
-
-template <class... Ts>
-inline constexpr bool error_set_all_unique_v = ((variant_type_count_v<Ts, Ts...> == 1) && ...);
 
 // Map a source error alternative SrcAlt (with value-category ref SrcRef) into ErrorSet<Dsts...>:
 // prefers exact type match (preserving cv), then cv-stripped match, then Variant overload resolution.
@@ -65,12 +78,24 @@ consteval bool error_set_elem_nothrow() {
     }
 }
 
-template <class Set, class T>
+template <class... Ts>
+struct ErrorSetList {};
+
+template <class List>
+struct ErrorSetFromList;
+
+template <class... Es>
+    requires ValidErrorSetTypes<Es...>
+struct ErrorSetFromList<ErrorSetList<Es...>> {
+    using type = ErrorSet<Es...>;
+};
+
+template <class List, class T>
 struct ErrorSetAppendUnique;
 
 template <class... Es, class T>
-struct ErrorSetAppendUnique<ErrorSet<Es...>, T> {
-    using type = conditional_t<(is_same_v<T, Es> || ...), ErrorSet<Es...>, ErrorSet<Es..., T>>;
+struct ErrorSetAppendUnique<ErrorSetList<Es...>, T> {
+    using type = conditional_t<(is_same_v<T, Es> || ...), ErrorSetList<Es...>, ErrorSetList<Es..., T>>;
 };
 
 template <class Acc, class... Items>
@@ -88,6 +113,7 @@ struct ErrorSetMerge<Acc, Head, Tail...> {
 };
 
 template <class Acc, class... Inner, class... Tail>
+    requires ValidErrorSetTypes<Inner...>
 struct ErrorSetMerge<Acc, ErrorSet<Inner...>, Tail...> {
     using Next = typename ErrorSetMerge<Acc, Inner...>::type;
     using type = typename ErrorSetMerge<Next, Tail...>::type;
@@ -97,19 +123,16 @@ struct ErrorSetMerge<Acc, ErrorSet<Inner...>, Tail...> {
 
 // Type-level union of ErrorSet instantiations and/or bare error types (deduplicated, order-preserving).
 template <class... Items>
-using ErrorSetUnion = typename detail::ErrorSetMerge<ErrorSet<>, Items...>::type;
+using ErrorSetUnion = typename detail::ErrorSetFromList<typename detail::ErrorSetMerge<detail::ErrorSetList<>, Items...>::type>::type;
 
 // Discriminated union of unique error types with automatic subset/reordered set widening.
 // Stores a loia::Variant<Es...>, inheriting 1-byte storage for empty error sets, balanced
 // binary-tree storage for payload errors, and switch-based visitation.
 template <class... Es>
+    requires ValidErrorSetTypes<Es...>
 class ErrorSet {
-    static_assert(sizeof...(Es) > 0, "loia::ErrorSet requires at least one error type");
-    static_assert(detail::error_set_all_unique_v<Es...>, "loia::ErrorSet error types must be unique");
-    static_assert(((!is_reference_v<Es> && !is_void_v<Es> && !is_never_v<Es> && !is_array_v<Es> && !is_function_v<Es>) && ...),
-                  "loia::ErrorSet error types must be non-void, non-reference, inhabitable object types");
-
     template <class... Gs>
+        requires ValidErrorSetTypes<Gs...>
     friend class ErrorSet;
 
 public:
@@ -148,13 +171,15 @@ public:
 
     // Subset / reordered ErrorSet widening (e.g. ErrorSet<B> -> ErrorSet<A, B, C>).
     template <class... Gs>
-        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, const Gs &, Es...>() && ...))
+        requires(ValidErrorSetTypes<Gs...> && !SameAs<ErrorSet<Gs...>, ErrorSet> &&
+                 (detail::error_set_elem_constructible<Gs, const Gs &, Es...>() && ...))
     constexpr explicit(!(detail::error_set_elem_convertible<Gs, const Gs &, Es...>() && ...))
         ErrorSet(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...))
         : storage_(construct_from_subset(other)) {}
 
     template <class... Gs>
-        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, Gs &&, Es...>() && ...))
+        requires(ValidErrorSetTypes<Gs...> && !SameAs<ErrorSet<Gs...>, ErrorSet> &&
+                 (detail::error_set_elem_constructible<Gs, Gs &&, Es...>() && ...))
     constexpr explicit(!(detail::error_set_elem_convertible<Gs, Gs &&, Es...>() && ...))
         ErrorSet(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...))
         : storage_(construct_from_subset(loia::move(other))) {}
@@ -177,16 +202,16 @@ public:
     }
 
     template <class... Gs>
-        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, const Gs &, Es...>() && ...) &&
-                 is_move_assignable_v<variant_type>)
+        requires(ValidErrorSetTypes<Gs...> && !SameAs<ErrorSet<Gs...>, ErrorSet> &&
+                 (detail::error_set_elem_constructible<Gs, const Gs &, Es...>() && ...) && is_move_assignable_v<variant_type>)
     constexpr ErrorSet &operator=(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...)) {
         storage_ = construct_from_subset(other);
         return *this;
     }
 
     template <class... Gs>
-        requires(!SameAs<ErrorSet<Gs...>, ErrorSet> && (detail::error_set_elem_constructible<Gs, Gs &&, Es...>() && ...) &&
-                 is_move_assignable_v<variant_type>)
+        requires(ValidErrorSetTypes<Gs...> && !SameAs<ErrorSet<Gs...>, ErrorSet> &&
+                 (detail::error_set_elem_constructible<Gs, Gs &&, Es...>() && ...) && is_move_assignable_v<variant_type>)
     constexpr ErrorSet &operator=(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...)) {
         storage_ = construct_from_subset(loia::move(other));
         return *this;
@@ -493,6 +518,7 @@ public:
 
 private:
     template <class... Gs>
+        requires ValidErrorSetTypes<Gs...>
     static constexpr variant_type
     construct_from_subset(const ErrorSet<Gs...> &other) noexcept((detail::error_set_elem_nothrow<Gs, const Gs &, Es...>() && ...)) {
         return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
@@ -503,6 +529,7 @@ private:
     }
 
     template <class... Gs>
+        requires ValidErrorSetTypes<Gs...>
     static constexpr variant_type
     construct_from_subset(ErrorSet<Gs...> &&other) noexcept((detail::error_set_elem_nothrow<Gs, Gs &&, Es...>() && ...)) {
         return detail::visit_index<variant_type, sizeof...(Gs)>(other.index(), [&]<usize I>() -> variant_type {
@@ -516,37 +543,38 @@ private:
 };
 
 template <class... Es, class E>
-    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+    requires(ValidErrorSetTypes<Es...> && detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
 [[nodiscard]] constexpr bool operator==(const ErrorSet<Es...> &set, const E &err) noexcept {
     const E *p = set.template get_if<E>();
     return p != nullptr && static_cast<bool>(*p == err);
 }
 
 template <class E, class... Es>
-    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+    requires(ValidErrorSetTypes<Es...> && detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
 [[nodiscard]] constexpr bool operator==(const E &err, const ErrorSet<Es...> &set) noexcept {
     return set == err;
 }
 
 template <class... Es, class E>
-    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+    requires(ValidErrorSetTypes<Es...> && detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
 [[nodiscard]] constexpr bool operator!=(const ErrorSet<Es...> &set, const E &err) noexcept {
     return !(set == err);
 }
 
 template <class E, class... Es>
-    requires(detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
+    requires(ValidErrorSetTypes<Es...> && detail::variant_type_count_v<E, Es...> == 1 && NothrowEqComparable<E>)
 [[nodiscard]] constexpr bool operator!=(const E &err, const ErrorSet<Es...> &set) noexcept {
     return !(set == err);
 }
 
 template <class... Es>
-    requires requires(ErrorSet<Es...> &a, ErrorSet<Es...> &b) { a.swap(b); }
+    requires(ValidErrorSetTypes<Es...> && requires(ErrorSet<Es...> &a, ErrorSet<Es...> &b) { a.swap(b); })
 constexpr void swap(ErrorSet<Es...> &lhs, ErrorSet<Es...> &rhs) noexcept(noexcept(lhs.swap(rhs))) {
     lhs.swap(rhs);
 }
 
 template <class... Es>
+    requires ValidErrorSetTypes<Es...>
 struct IsTriviallyRelocatable<ErrorSet<Es...>> : bool_constant<(is_trivially_relocatable_v<Es> && ...)> {};
 
 } // namespace loia
