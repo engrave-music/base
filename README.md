@@ -64,6 +64,10 @@ See [docs/contracts.md](docs/contracts.md) for the full value, comparison, hashi
 | `loia/io.h` | Unbuffered `write_stdout` / `write_stderr` and formatted `print` / `println` / `eprint` / `eprintln`. |
 | `loia/loia.h` | Umbrella header including the core `loia` headers. |
 
+## v0.10.1
+
+- **SFINAE-friendly monadics & class-head type-kind concepts**: added `ObjectType` and `SingleObjectType` in `loia/traits.h`; converted `Optional`/`Expected` monadic `and_then`/`or_else`/`transform`/`transform_error` checks to `requires` clauses; removed redundant `Variant::visit` `static_assert`s; lifted completeness-free class-head type-kind guards onto `Box`, `Arc`, `Weak`, `SmallVec`, `Ok`, `Variant`, and `ErrorSet` while preserving incomplete-type support.
+
 ## v0.10.0
 
 - **Sum-type upgrades**: balanced binary-tree `Variant<Ts...>` storage with direct switch visitation, `T &`/`void`/`Never` alternatives, single-live/pointer/all-empty niches, `Optional<void>`, `Expected<T, void|Never>`, and `ErrorSet<Es...>` with subset widening.
