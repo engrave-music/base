@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
+#include <loia/arc.h>
+#include <loia/box.h>
 #include <loia/expected.h>
+#include <loia/fn.h>
+#include <loia/offset_allocator.h>
 #include <loia/optional.h>
 #include <loia/string.h>
 #include <loia/variant.h>
@@ -1355,6 +1359,166 @@ TEST(ExpectedImprovementsTest, NeverVoidEmptyNichesAndMonadics) {
     }();
     static_assert(kExpConst == 15);
     EXPECT_EQ(kExpConst, 15);
+}
+
+struct EmptyBase {};
+struct EmptyDerived : EmptyBase {};
+
+struct ObsEmpty {
+    static inline const void *last_ctor_this = nullptr;
+    static inline int assign_calls = 0;
+    static inline int swap_calls = 0;
+
+    ObsEmpty() noexcept = default;
+    ObsEmpty(const ObsEmpty &) noexcept = default;
+    ObsEmpty(ObsEmpty &&) noexcept = default;
+    ObsEmpty &operator=(const ObsEmpty &) noexcept = default;
+    ObsEmpty &operator=(ObsEmpty &&) noexcept = default;
+    ~ObsEmpty() noexcept = default;
+
+    explicit ObsEmpty(int) noexcept { last_ctor_this = this; }
+
+    ObsEmpty &operator=(int) noexcept {
+        ++assign_calls;
+        return *this;
+    }
+
+    friend void swap(ObsEmpty &, ObsEmpty &) noexcept { ++swap_calls; }
+
+    static void reset() noexcept {
+        last_ctor_this = nullptr;
+        assign_calls = 0;
+        swap_calls = 0;
+    }
+};
+
+TEST(SumtypeReviewRegressionsTest, VoidInspectErrorEmptyInheritanceImmovableAndNicheOptionals) {
+    // Fable P1-1: inspect_error on Expected with E = void (primary, void, and T&).
+    int err_hits = 0;
+    loia::Expected<int, void> ev_err = loia::err();
+    ev_err.inspect_error([&] { ++err_hits; });
+    static_cast<const loia::Expected<int, void> &>(ev_err).inspect_error([&] { ++err_hits; });
+    loia::Expected<void, void> evv_err = loia::err();
+    evv_err.inspect_error([&] { ++err_hits; });
+    int x = 1;
+    loia::Expected<int &, void> evr_err = loia::err();
+    evr_err.inspect_error([&] { ++err_hits; });
+    EXPECT_EQ(err_hits, 4);
+
+    // Astra P2-1 / Fable P2-1: inheritance-related empty Expected<EmptyBase, EmptyDerived>.
+    loia::Expected<EmptyBase, EmptyDerived> e_inh(loia::in_place);
+    EXPECT_TRUE(e_inh.is_ok());
+    e_inh = loia::err(EmptyDerived{});
+    EXPECT_TRUE(e_inh.is_err());
+
+    // Astra P1-4: observable empty this-address, operator=, and ADL swap in Optional & Expected.
+    ObsEmpty::reset();
+    {
+        loia::Optional<ObsEmpty> o1(loia::in_place, 1);
+        EXPECT_EQ(ObsEmpty::last_ctor_this, &o1.value());
+        o1 = 2;
+        EXPECT_EQ(ObsEmpty::assign_calls, 1);
+        loia::Optional<ObsEmpty> o2(loia::in_place);
+        loia::swap(o1, o2);
+        EXPECT_EQ(ObsEmpty::swap_calls, 1);
+
+        loia::Expected<void, ObsEmpty> e1(loia::unexpect, 3);
+        EXPECT_EQ(ObsEmpty::last_ctor_this, &e1.error());
+        loia::Expected<void, ObsEmpty> e2(loia::unexpect);
+        loia::swap(e1, e2);
+        EXPECT_EQ(ObsEmpty::swap_calls, 2);
+    }
+
+    // Astra P2-3 / Fable P2-2, P2-3, P2-4: Never transpose, and_then widening, and flatten.
+    {
+        loia::Optional<loia::Expected<int, loia::Never>> oen(loia::in_place, 42);
+        auto tr = oen.transpose();
+        static_assert(loia::SameAs<decltype(tr), loia::Expected<loia::Optional<int>, loia::Never>>);
+        EXPECT_EQ(*tr, 42);
+
+        loia::Expected<int, loia::Never> inf(10);
+        auto chained = inf.and_then([](int v) -> loia::Expected<int, int> { return v + 5; });
+        static_assert(loia::SameAs<decltype(chained), loia::Expected<int, int>>);
+        EXPECT_EQ(*chained, 15);
+
+        loia::Expected<loia::Expected<int, int>, loia::Never> nested(loia::in_place, loia::unexpect, 77);
+        auto flat = nested.flatten();
+        static_assert(loia::SameAs<decltype(flat), loia::Expected<int, int>>);
+        ASSERT_TRUE(flat.is_err());
+        EXPECT_EQ(flat.error(), 77);
+    }
+
+    // Astra P2-4 / Fable P2-6: immovable prvalue callbacks on void transform / transform_error paths.
+    {
+        loia::Optional<void> ov(loia::in_place);
+        auto oi = ov.transform([] { return Immovable(1, 2); });
+        ASSERT_TRUE(oi.has_value());
+        EXPECT_EQ(oi->a, 1);
+        EXPECT_EQ(oi->b, 2);
+
+        loia::Expected<int, void> ev(10);
+        auto ei = ev.transform([](int v) { return Immovable(v, v + 1); });
+        ASSERT_TRUE(ei.is_ok());
+        EXPECT_EQ(ei->a, 10);
+
+        loia::Expected<int, void> eve = loia::err();
+        auto eie = eve.transform_error([] { return Immovable(3, 4); });
+        ASSERT_TRUE(eie.is_err());
+        EXPECT_EQ(eie.error().a, 3);
+    }
+
+    // Astra P2-5 / Fable P2-5: ok_or("literal") and ok_or_else returning const int &.
+    {
+        loia::Optional<int> none;
+        auto e_lit = none.ok_or("missing");
+        static_assert(loia::SameAs<decltype(e_lit), loia::Expected<int, const char *>>);
+        ASSERT_TRUE(e_lit.is_err());
+        EXPECT_EQ(loia::StrView(e_lit.error()), "missing");
+
+        const int code = 404;
+        auto e_ref = none.ok_or_else([&]() -> const int & { return code; });
+        static_assert(loia::SameAs<decltype(e_ref), loia::Expected<int, int>>);
+        EXPECT_EQ(e_ref.error(), 404);
+    }
+
+    // Fable P2-13: Expected<T &, E>::copied().
+    {
+        loia::Expected<int &, int> er(x);
+        auto ec = er.copied();
+        static_assert(loia::SameAs<decltype(ec), loia::Expected<int, int>>);
+        ASSERT_TRUE(ec.is_ok());
+        EXPECT_EQ(*ec, 1);
+    }
+
+    // Fable P1-2: niche Optional specializations (Box, Arc, FnRef, OffsetAlloc) API parity.
+    {
+        auto b_ok = loia::try_make_box<int>(55).ok_or("oom");
+        static_assert(loia::SameAs<decltype(b_ok), loia::Expected<loia::Box<int>, const char *>>);
+        ASSERT_TRUE(b_ok.is_ok());
+        EXPECT_EQ(**b_ok, 55);
+
+        int touched = 0;
+        auto opt_box = loia::try_make_box<int>(9);
+        auto tv = opt_box.transform([&](const loia::Box<int> &b) { touched = *b; });
+        static_assert(loia::SameAs<decltype(tv), loia::Optional<void>>);
+        EXPECT_TRUE(tv.has_value());
+        EXPECT_EQ(touched, 9);
+        EXPECT_TRUE(opt_box.as_ref().has_value());
+        EXPECT_TRUE(loia::move(opt_box).filter([](const loia::Box<int> &b) { return *b == 9; }).has_value());
+
+        auto a_ok = loia::try_make_arc<int>(66).ok_or("oom");
+        ASSERT_TRUE(a_ok.is_ok());
+        EXPECT_EQ(**a_ok, 66);
+
+        auto fn = []() noexcept -> int { return 7; };
+        loia::Optional<loia::FnRef<int()>> ofn(fn);
+        auto fn_res = ofn.filter([](const auto &f) { return f() == 7; }).ok_or(1);
+        ASSERT_TRUE(fn_res.is_ok());
+        EXPECT_EQ((*fn_res)(), 7);
+
+        loia::Optional<loia::OffsetAlloc> oa;
+        EXPECT_EQ(oa.ok_or("no_alloc").error(), loia::StrView("no_alloc"));
+    }
 }
 
 } // namespace

@@ -723,6 +723,23 @@ public:
 
     constexpr void swap(Optional &other) noexcept { arc_.swap(other.arc_); }
 
+    [[nodiscard]] constexpr Optional<Arc<T> &> as_ref() & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<Arc<T> &>(arc_) : nullopt;
+    }
+
+    [[nodiscard]] constexpr Optional<const Arc<T> &> as_ref() const & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<const Arc<T> &>(arc_) : nullopt;
+    }
+
+    Optional<Arc<T> &> as_ref() && = delete;
+    Optional<const Arc<T> &> as_ref() const && = delete;
+
+    [[nodiscard]] constexpr Optional<const Arc<T> &> as_cref() const & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<const Arc<T> &>(arc_) : nullopt;
+    }
+
+    Optional<const Arc<T> &> as_cref() const && = delete;
+
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, Arc<T> &>>;
@@ -755,28 +772,48 @@ public:
     [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, Arc<T> &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), arc_);
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), arc_);
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), arc_);
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const Arc<T> &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), arc_);
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), arc_);
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), arc_);
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, Arc<T> &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(arc_));
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), loia::move(arc_));
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(arc_));
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const Arc<T> &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(arc_));
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), loia::move(arc_));
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(arc_));
+        }
     }
 
     template <class F>
@@ -795,10 +832,98 @@ public:
         return has_value() ? loia::move(*this) : loia::invoke(loia::forward<F>(f));
     }
 
+    template <class Pred>
+        requires(Invocable<Pred, const Arc<T> &> && ConvertibleTo<invoke_result_t<Pred, const Arc<T> &>, bool>)
+    [[nodiscard]] Optional filter(Pred &&pred) const & {
+        if (has_value() && static_cast<bool>(loia::invoke(loia::forward<Pred>(pred), arc_))) {
+            return *this;
+        }
+        return nullopt;
+    }
+
+    template <class Pred>
+        requires(Invocable<Pred, const Arc<T> &> && ConvertibleTo<invoke_result_t<Pred, const Arc<T> &>, bool>)
+    [[nodiscard]] constexpr Optional filter(Pred &&pred) && {
+        if (has_value() && static_cast<bool>(loia::invoke(loia::forward<Pred>(pred), static_cast<const Arc<T> &>(arc_)))) {
+            return loia::move(*this);
+        }
+        return nullopt;
+    }
+
+    template <class F>
+        requires(Invocable<F, Arc<T> &>)
+    constexpr Optional &inspect(F &&f) & {
+        if (has_value()) loia::invoke(loia::forward<F>(f), arc_);
+        return *this;
+    }
+
+    template <class F>
+        requires(Invocable<F, const Arc<T> &>)
+    constexpr const Optional &inspect(F &&f) const & {
+        if (has_value()) loia::invoke(loia::forward<F>(f), arc_);
+        return *this;
+    }
+
+    template <class F>
+        requires(Invocable<F, const Arc<T> &>)
+    constexpr Optional &&inspect(F &&f) && {
+        if (has_value()) loia::invoke(loia::forward<F>(f), static_cast<const Arc<T> &>(arc_));
+        return loia::move(*this);
+    }
+
+    template <class F>
+        requires(Invocable<F, const Arc<T> &>)
+    constexpr const Optional &&inspect(F &&f) const && {
+        if (has_value()) loia::invoke(loia::forward<F>(f), static_cast<const Arc<T> &>(arc_));
+        return loia::move(*this);
+    }
+
+    template <class E>
+    [[nodiscard]] Expected<Arc<T>, decay_t<E>> ok_or(E &&err) const & {
+        using ErrT = decay_t<E>;
+        if (has_value()) return Expected<Arc<T>, ErrT>(in_place, arc_);
+        return Expected<Arc<T>, ErrT>(unexpect, loia::forward<E>(err));
+    }
+
+    template <class E>
+    [[nodiscard]] constexpr Expected<Arc<T>, decay_t<E>> ok_or(E &&err) && {
+        using ErrT = decay_t<E>;
+        if (has_value()) return Expected<Arc<T>, ErrT>(in_place, loia::move(arc_));
+        return Expected<Arc<T>, ErrT>(unexpect, loia::forward<E>(err));
+    }
+
+    template <class F>
+        requires(Invocable<F>)
+    [[nodiscard]] auto ok_or_else(F &&f) const & {
+        using RawErr = invoke_result_t<F>;
+        using ErrT = conditional_t<is_void_v<RawErr>, void, decay_t<RawErr>>;
+        if (has_value()) return Expected<Arc<T>, ErrT>(in_place, arc_);
+        if constexpr (is_void_v<ErrT>) {
+            loia::invoke(loia::forward<F>(f));
+            return Expected<Arc<T>, ErrT>(unexpect);
+        } else {
+            return Expected<Arc<T>, ErrT>(unexpect, loia::invoke(loia::forward<F>(f)));
+        }
+    }
+
+    template <class F>
+        requires(Invocable<F>)
+    [[nodiscard]] constexpr auto ok_or_else(F &&f) && {
+        using RawErr = invoke_result_t<F>;
+        using ErrT = conditional_t<is_void_v<RawErr>, void, decay_t<RawErr>>;
+        if (has_value()) return Expected<Arc<T>, ErrT>(in_place, loia::move(arc_));
+        if constexpr (is_void_v<ErrT>) {
+            loia::invoke(loia::forward<F>(f));
+            return Expected<Arc<T>, ErrT>(unexpect);
+        } else {
+            return Expected<Arc<T>, ErrT>(unexpect, loia::invoke(loia::forward<F>(f)));
+        }
+    }
+
 private:
-    template <class F, class Arg>
-    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Arg &&arg)
-        : arc_(loia::invoke(loia::forward<F>(f), loia::forward<Arg>(arg))) {}
+    template <class F, class... Args>
+    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Args &&...args)
+        : arc_(loia::invoke(loia::forward<F>(f), loia::forward<Args>(args)...)) {}
 
     Arc<T> arc_{typename Arc<T>::NicheEmptyTag{}};
 };

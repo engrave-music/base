@@ -305,15 +305,22 @@ inline constexpr bool is_loia_vec_v = is_loia_vec<remove_cvref_t<T>>::value;
 struct OptionalLayoutAccess {
     template <class U>
     static inline bool engaged_offset(const Optional<U> &opt, usize &out_off) noexcept {
-        if constexpr (sizeof(opt.engaged_) != sizeof(bool)) {
+        if constexpr (!requires {
+                          opt.engaged_;
+                          opt.storage_;
+                      }) {
             return false;
+        } else {
+            if constexpr (sizeof(opt.engaged_) != sizeof(bool)) {
+                return false;
+            }
+            const auto *base_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt));
+            const auto *eng_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.engaged_));
+            const auto *val_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.storage_));
+            if (val_p != base_p) return false;
+            out_off = static_cast<usize>(eng_p - base_p);
+            return true;
         }
-        const auto *base_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt));
-        const auto *eng_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.engaged_));
-        const auto *val_p = reinterpret_cast<const unsigned char *>(__builtin_addressof(opt.storage_));
-        if (val_p != base_p) return false;
-        out_off = static_cast<usize>(eng_p - base_p);
-        return true;
     }
 };
 

@@ -143,6 +143,23 @@ public:
 
     constexpr void swap(Optional &other) noexcept { loia::swap(val_, other.val_); }
 
+    [[nodiscard]] constexpr Optional<OffsetAlloc &> as_ref() & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<OffsetAlloc &>(val_) : nullopt;
+    }
+
+    [[nodiscard]] constexpr Optional<const OffsetAlloc &> as_ref() const & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<const OffsetAlloc &>(val_) : nullopt;
+    }
+
+    Optional<OffsetAlloc &> as_ref() && = delete;
+    Optional<const OffsetAlloc &> as_ref() const && = delete;
+
+    [[nodiscard]] constexpr Optional<const OffsetAlloc &> as_cref() const & noexcept [[clang::lifetimebound]] {
+        return has_value() ? Optional<const OffsetAlloc &>(val_) : nullopt;
+    }
+
+    Optional<const OffsetAlloc &> as_cref() const && = delete;
+
     template <class F>
     [[nodiscard]] constexpr auto and_then(F &&f) & {
         using Result = remove_cvref_t<invoke_result_t<F, OffsetAlloc &>>;
@@ -175,28 +192,48 @@ public:
     [[nodiscard]] constexpr auto transform(F &&f) & {
         using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), val_);
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const & {
         using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), val_);
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), val_);
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) && {
         using U = remove_cv_t<invoke_result_t<F, OffsetAlloc &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), loia::move(val_));
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
+        }
     }
 
     template <class F>
     [[nodiscard]] constexpr auto transform(F &&f) const && {
         using U = remove_cv_t<invoke_result_t<F, const OffsetAlloc &&>>;
         if (!has_value()) return Optional<U>{};
-        return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
+        if constexpr (is_void_v<U>) {
+            loia::invoke(loia::forward<F>(f), loia::move(val_));
+            return Optional<U>(in_place);
+        } else {
+            return Optional<U>(detail::OptionalTransformTag{}, loia::forward<F>(f), loia::move(val_));
+        }
     }
 
     template <class F>
@@ -207,10 +244,68 @@ public:
         return has_value() ? *this : loia::invoke(loia::forward<F>(f));
     }
 
+    template <class Pred>
+        requires(Invocable<Pred, const OffsetAlloc &> && ConvertibleTo<invoke_result_t<Pred, const OffsetAlloc &>, bool>)
+    [[nodiscard]] constexpr Optional filter(Pred &&pred) const {
+        if (has_value() && static_cast<bool>(loia::invoke(loia::forward<Pred>(pred), val_))) {
+            return *this;
+        }
+        return nullopt;
+    }
+
+    template <class F>
+        requires(Invocable<F, OffsetAlloc &>)
+    constexpr Optional &inspect(F &&f) & {
+        if (has_value()) loia::invoke(loia::forward<F>(f), val_);
+        return *this;
+    }
+
+    template <class F>
+        requires(Invocable<F, const OffsetAlloc &>)
+    constexpr const Optional &inspect(F &&f) const & {
+        if (has_value()) loia::invoke(loia::forward<F>(f), val_);
+        return *this;
+    }
+
+    template <class F>
+        requires(Invocable<F, const OffsetAlloc &>)
+    constexpr Optional &&inspect(F &&f) && {
+        if (has_value()) loia::invoke(loia::forward<F>(f), static_cast<const OffsetAlloc &>(val_));
+        return loia::move(*this);
+    }
+
+    template <class F>
+        requires(Invocable<F, const OffsetAlloc &>)
+    constexpr const Optional &&inspect(F &&f) const && {
+        if (has_value()) loia::invoke(loia::forward<F>(f), static_cast<const OffsetAlloc &>(val_));
+        return loia::move(*this);
+    }
+
+    template <class E>
+    [[nodiscard]] constexpr Expected<OffsetAlloc, decay_t<E>> ok_or(E &&err) const {
+        using ErrT = decay_t<E>;
+        if (has_value()) return Expected<OffsetAlloc, ErrT>(in_place, val_);
+        return Expected<OffsetAlloc, ErrT>(unexpect, loia::forward<E>(err));
+    }
+
+    template <class F>
+        requires(Invocable<F>)
+    [[nodiscard]] constexpr auto ok_or_else(F &&f) const {
+        using RawErr = invoke_result_t<F>;
+        using ErrT = conditional_t<is_void_v<RawErr>, void, decay_t<RawErr>>;
+        if (has_value()) return Expected<OffsetAlloc, ErrT>(in_place, val_);
+        if constexpr (is_void_v<ErrT>) {
+            loia::invoke(loia::forward<F>(f));
+            return Expected<OffsetAlloc, ErrT>(unexpect);
+        } else {
+            return Expected<OffsetAlloc, ErrT>(unexpect, loia::invoke(loia::forward<F>(f)));
+        }
+    }
+
 private:
-    template <class F, class Arg>
-    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Arg &&arg)
-        : val_(loia::invoke(loia::forward<F>(f), loia::forward<Arg>(arg))) {}
+    template <class F, class... Args>
+    constexpr explicit Optional(detail::OptionalTransformTag, F &&f, Args &&...args)
+        : val_(loia::invoke(loia::forward<F>(f), loia::forward<Args>(args)...)) {}
 
     OffsetAlloc val_{};
 };

@@ -1429,3 +1429,135 @@ TEST(ErrorSetTest, SubsetWideningAndExpectedIntegration) {
     ASSERT_TRUE(wide_mo.holds<ErrMoveOnly>());
     EXPECT_EQ(*wide_mo.get<ErrMoveOnly>().payload, 77);
 }
+
+namespace {
+
+struct ThrowingMoveType {
+    int v = 0;
+
+    ThrowingMoveType() noexcept = default;
+    explicit ThrowingMoveType(int x) noexcept : v(x) {}
+    ThrowingMoveType(const ThrowingMoveType &o) noexcept : v(o.v) {}
+    ThrowingMoveType(ThrowingMoveType &&o) noexcept(false) : v(o.v) {}
+    ThrowingMoveType &operator=(const ThrowingMoveType &o) noexcept {
+        v = o.v;
+        return *this;
+    }
+    ThrowingMoveType &operator=(ThrowingMoveType &&o) noexcept(false) {
+        v = o.v;
+        return *this;
+    }
+};
+
+struct ThrowingMoveOnFlag {
+    static inline bool throw_move = false;
+    int v = 0;
+
+    explicit ThrowingMoveOnFlag(int x) noexcept : v(x) {}
+    ThrowingMoveOnFlag(const ThrowingMoveOnFlag &o) noexcept : v(o.v) {}
+    ThrowingMoveOnFlag &operator=(const ThrowingMoveOnFlag &o) noexcept {
+        v = o.v;
+        return *this;
+    }
+    ThrowingMoveOnFlag(ThrowingMoveOnFlag &&o) : v(o.v) {
+        if (throw_move) throw 99;
+    }
+    ThrowingMoveOnFlag &operator=(ThrowingMoveOnFlag &&o) {
+        if (throw_move) throw 99;
+        v = o.v;
+        return *this;
+    }
+};
+
+struct ObservableEmpty {
+    static inline const void *last_ctor_this = nullptr;
+    static inline int assign_calls = 0;
+    static inline int swap_calls = 0;
+    static inline bool throw_on_int_ctor = false;
+
+    ObservableEmpty() noexcept = default;
+    ObservableEmpty(const ObservableEmpty &) noexcept = default;
+    ObservableEmpty(ObservableEmpty &&) noexcept = default;
+    ObservableEmpty &operator=(const ObservableEmpty &) noexcept = default;
+    ObservableEmpty &operator=(ObservableEmpty &&) noexcept = default;
+    ~ObservableEmpty() noexcept = default;
+
+    explicit ObservableEmpty(int) {
+        if (throw_on_int_ctor) throw 77;
+        last_ctor_this = this;
+    }
+
+    ObservableEmpty &operator=(int) noexcept {
+        ++assign_calls;
+        return *this;
+    }
+
+    friend void swap(ObservableEmpty &, ObservableEmpty &) noexcept { ++swap_calls; }
+
+    static void reset() noexcept {
+        last_ctor_this = nullptr;
+        assign_calls = 0;
+        swap_calls = 0;
+        throw_on_int_ctor = false;
+    }
+};
+
+template <class V, class F>
+concept CanMemberVisit = requires(V &&v, F &&f) { loia::forward<V>(v).visit(loia::forward<F>(f)); };
+
+// Variant<ThrowingMoveType> layout is independent of -fno-exceptions (always retains discriminant).
+static_assert(!loia::Variant<ThrowingMoveType>::kNeverValueless);
+static_assert(sizeof(loia::Variant<ThrowingMoveType>) == 8);
+
+// Member visit and ErrorSet::visit reject incomplete visitors via SFINAE constraints.
+static_assert(!CanMemberVisit<loia::Variant<int, loia::String> &, decltype([](int) {})>);
+static_assert(!CanMemberVisit<loia::ErrorSet<ErrNotFound, ErrTimeout> &, decltype([](ErrNotFound) {})>);
+
+} // namespace
+
+TEST(VariantReviewRegressionsTest, VoidRefVisitObservableEmptyAndErrorSetSafety) {
+    // Visiting Variant<void> returns lvalue const Void & bound to loia::void_v (never a dangling temporary).
+    static constexpr loia::Variant<void> vv(loia::in_place_index<0>);
+    const loia::Void &vr1 = vv.visit([](const loia::Void &x) noexcept -> const loia::Void & { return x; });
+    const loia::Void &vr2 = vv.visit_with_index([](const loia::Void &x, auto) noexcept -> const loia::Void & { return x; });
+    EXPECT_EQ(&vr1, &loia::void_v);
+    EXPECT_EQ(&vr2, &loia::void_v);
+
+    // Observable empty: active assignment invokes operator=(int) (not throwing ctor), and swap invokes ADL swap.
+    ObservableEmpty::reset();
+    {
+        loia::Variant<ObservableEmpty, void> v1(loia::in_place_index<0>, 1);
+        EXPECT_EQ(ObservableEmpty::last_ctor_this, &v1.get<0>());
+
+        ObservableEmpty::throw_on_int_ctor = true;
+        loia::Variant<ObservableEmpty, void> v2(loia::in_place_index<0>);
+        v2.as<0>() = 5;
+        EXPECT_EQ(ObservableEmpty::assign_calls, 1);
+
+        // Assigning to Variant<ObservableEmpty, int> when ObservableEmpty is active uses operator=.
+        loia::Variant<ObservableEmpty, void> v3(loia::in_place_index<0>);
+        loia::swap(v1, v3);
+        EXPECT_EQ(ObservableEmpty::swap_calls, 1);
+    }
+
+    // ErrorSet<const int> -> ErrorSet<const int, int> preserves exact index 0.
+    {
+        loia::ErrorSet<const int> src(loia::in_place_index<0>, 7);
+        loia::ErrorSet<const int, int> dst = src;
+        EXPECT_EQ(dst.index(), 0u);
+        EXPECT_EQ(dst.get<0>(), 7);
+    }
+
+    // ErrorSet::operator= propagates throwing move in noexcept and throws instead of terminating.
+    {
+        loia::ErrorSet<int, ThrowingMoveOnFlag> es(1);
+        ThrowingMoveOnFlag src(5);
+        static_assert(!noexcept(es = src));
+        ThrowingMoveOnFlag::throw_move = true;
+        EXPECT_THROW(es = src, int);
+        ThrowingMoveOnFlag::throw_move = false;
+        es = src;
+        ASSERT_TRUE(es.holds<ThrowingMoveOnFlag>());
+        EXPECT_EQ(es.get<ThrowingMoveOnFlag>().v, 5);
+    }
+}

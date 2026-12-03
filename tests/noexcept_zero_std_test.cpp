@@ -578,6 +578,14 @@ int main() {
         struct E2 {
             constexpr bool operator==(E2) const noexcept { return true; }
         };
+        struct ThrowingMoveStub {
+            int v = 0;
+            ThrowingMoveStub() noexcept = default;
+            ThrowingMoveStub(const ThrowingMoveStub &) noexcept = default;
+            ThrowingMoveStub(ThrowingMoveStub &&o) noexcept(false) : v(o.v) {}
+        };
+        static_assert(!loia::Variant<ThrowingMoveStub>::kNeverValueless);
+        static_assert(sizeof(loia::Variant<ThrowingMoveStub>) == 8);
         static_assert(sizeof(loia::Variant<loia::Monostate, E1, E2>) == 1);
         static_assert(sizeof(loia::Variant<int &, loia::Monostate>) == sizeof(void *));
         static_assert(sizeof(loia::Variant<int, loia::Never>) == sizeof(int));
