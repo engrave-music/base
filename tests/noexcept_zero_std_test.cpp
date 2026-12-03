@@ -465,6 +465,31 @@ struct IncompleteFwd {
 
 IncompleteHolder::~IncompleteHolder() noexcept = default;
 
+struct AccTrait {
+    struct VTable {
+        int (*read)(const void *) noexcept;
+        void (*add)(void *, int) noexcept;
+
+        template <class T>
+            requires requires(const T &c, T &m, int d) {
+                { c.read() } noexcept -> loia::SameAs<int>;
+                { m.add(d) } noexcept -> loia::SameAs<void>;
+            }
+        static consteval VTable make() noexcept {
+            return {
+                [](const void *p) noexcept -> int { return static_cast<const T *>(p)->read(); },
+                [](void *p, int d) noexcept { static_cast<T *>(p)->add(d); },
+            };
+        }
+    };
+
+    struct Interface {
+        int read(this const auto &self) noexcept { return self.vtable()->read(self.data()); }
+
+        void add(this loia::DynMutable auto &&self, int d) noexcept { self.vtable()->add(self.data(), d); }
+    };
+};
+
 } // namespace
 
 int main() {
@@ -946,6 +971,36 @@ int main() {
         loia::Expected<int, E2> sub_err = loia::err(E2{});
         loia::Expected<int, loia::ErrorSet<E1, E2>> wide_err = sub_err;
         if (!wide_err.is_err() || !wide_err.error().holds<E2>()) return 134;
+    }
+
+    // Fat-pointer Dyn traits and call-once UniqueFn under -fno-exceptions and zero std headers.
+    {
+        struct BoxedAcc {
+            int v = 0;
+
+            int read() const noexcept { return v; }
+
+            void add(int d) noexcept { v += d; }
+        };
+
+        static_assert(sizeof(loia::DynRef<AccTrait>) == 2 * sizeof(void *));
+        static_assert(sizeof(loia::Optional<loia::DynRef<AccTrait>>) == 2 * sizeof(void *));
+        static_assert(sizeof(loia::Box<loia::Dyn<AccTrait>>) == 2 * sizeof(void *));
+        static_assert(sizeof(loia::Optional<loia::Box<loia::Dyn<AccTrait>>>) == 2 * sizeof(void *));
+
+        BoxedAcc local{10};
+        loia::DynRef<AccTrait> ref(local);
+        ref.add(5);
+        loia::DynRef<const AccTrait> cref = ref;
+        if (cref.read() != 15) return 135;
+
+        loia::Optional<loia::Box<loia::Dyn<AccTrait>>> dyn_opt = loia::try_make_box<loia::Dyn<AccTrait>, BoxedAcc>(20);
+        if (!dyn_opt.has_value()) return 136;
+        (*dyn_opt)->add(7);
+        if ((*dyn_opt)->read() != 27) return 137;
+
+        loia::UniqueFn<int() && noexcept, 32> once = [b = loia::make_box<int>(40)]() mutable noexcept { return *b + 2; };
+        if (!once || !once.is_inline() || loia::move(once)() != 42 || static_cast<bool>(once)) return 138;
     }
 
     return 0;

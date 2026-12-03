@@ -36,7 +36,8 @@ See [docs/contracts.md](docs/contracts.md) for the full value, comparison, hashi
 | `loia/variant.h` | `Variant<Ts...>` with balanced binary-tree union storage (`O(N log N)` instantiations, `O(log N)` depth), never-valueless guarantee (no `valueless_by_exception`), direct switch visitation (`visit`, `visit_with_index`, member `.visit()`/`.visit_with_index()`, zero jump tables), `unsafe_get`, `T&`/`void`/`Never` alternatives, single-live/pointer/all-empty niches, `noexcept` comparisons, `Monostate`, `Overloaded`, `IsTriviallyRelocatable` propagation. |
 | `loia/error_set.h` | `ErrorSet<Es...>` unique-type discriminated error union (1-byte storage for empty error sets) with implicit subset/reordered widening, `ErrorSetUnion<...>`, `noexcept` comparisons, and seamless `Expected<T, ErrorSet<...>>` integration. |
 | `loia/fn.h` | 16-byte non-null trivially copyable `FnRef<R(Args...)>` (`const`/`noexcept` qualifiers, `nontype<V>` targets & member pointers, `.get()` reference-wrapper unwrapping, `[[clang::lifetimebound]]`, `swap`) plus niche-optimized 16-byte `Optional<FnRef<Sig>>`. |
-| `loia/unique_fn.h` | 32-byte move-only owning `UniqueFn<R(Args...)>` (`const`/`noexcept` qualifiers, 24-byte SBO for any small nothrow-movable target including move-only captures like `Box`/`String`/`Vec` with typed inline relocation/destruction, allocator-backed heap fallback, `swap`). |
+| `loia/unique_fn.h` | Move-only owning `UniqueFn<R(Args...) [const | &&] [noexcept], InlineBytes = 24>` (configurable inline SBO, default 32 B total, call-once `&&` support, typed inline relocation/destruction, allocator-backed heap fallback, `is_inline`, `swap`). |
+| `loia/dyn.h` | Macro-free C++23 fat-pointer trait objects (`Dyn<Trait>`, `DynTrait`, `DynImpl`, `DynMutable`, 16-byte `DynRef<[const] Trait>` with supertrait upcast and 16-byte niche `Optional`, 16-byte non-null deep-`const` `TriviallyRelocatable` `Box<Dyn<Trait>>` adopting `Box<T>` with zero reallocation, `make_box`/`try_make_box`, and 16-byte niche `Optional<Box<Dyn<Trait>>>`). |
 | `loia/algo.h` | `Less` (strict total order on pointers), `[[clang::lifetimebound]]` `min`/`max`/`clamp`, `gcd`, `lcm`, `find`, `find_if`, `find_index`/`find_index_if -> Optional<usize>`, `contains`, `any_of`, `all_of`, `none_of`, `count_if`, `lower_bound`, `upper_bound`, 4-iterator & `Span` `equal`, `copy`, `fill`, `reverse`, `unique`, `lexicographical_compare`, `insertion_sort`, `sort` (introsort), `stable_sort` (with `Span` overloads and `noexcept` comparator/equality enforcement). |
 | `loia/box.h` | 8-byte non-null deep-`const` single-owner `Box<T>` (`make_box`, `Box::from_raw`, rvalue `into_raw() &&`, `Box<const T>`, `noexcept` value equality `==`/`!=`, unconditionally `TriviallyRelocatable`) plus niche-optimized 8-byte incomplete-type-safe `Optional<Box<T>>` (`try_make_box -> Optional<Box<T>>`). |
 | `loia/arc.h` | Atomic reference-counted `Arc<T>` and `Weak<T>` (`make_arc`, `make_arc_cyclic`), incomplete-type support, niche-optimized 8-byte `Optional<Arc<T>>`, unconditionally `TriviallyRelocatable`. |
@@ -63,6 +64,11 @@ See [docs/contracts.md](docs/contracts.md) for the full value, comparison, hashi
 | `loia/env.h` | Synchronized process environment access (`env::get`, `has`, `set`, `unset`, `exe_path`, `current_pid`). |
 | `loia/io.h` | Unbuffered `write_stdout` / `write_stderr` and formatted `print` / `println` / `eprint` / `eprintln`. |
 | `loia/loia.h` | Umbrella header including the core `loia` headers. |
+
+## v0.11.0
+
+- **Macro-free fat-pointer traits (`<loia/dyn.h>`)**: added `Dyn<Trait>`, `DynTrait`, `DynImpl`, `DynMutable`, 16-byte trivially copyable `DynRef<[const] Trait>` (with supertrait upcasting and 16-byte niche `Optional`), and 16-byte non-null deep-`const` `TriviallyRelocatable` `Box<Dyn<Trait>>` (zero-reallocation adoption from `Box<T>`, `<loia/alloc.h>` allocation, `make_box`/`try_make_box`, and 16-byte niche `Optional<Box<Dyn<Trait>>>`).
+- **Call-once & configurable SBO `UniqueFn`**: extended `UniqueFn<Sig, InlineBytes = 24>` with `R(Args...) &&` / `R(Args...) && noexcept`, configurable SBO buffer size, `is_inline()`, and `TriviallyRelocatable` fast-path inline relocation.
 
 ## v0.10.1
 

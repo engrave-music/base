@@ -9,6 +9,7 @@
 #include "loia/box.h"
 #include "loia/btree.h"
 #include "loia/charconv.h"
+#include "loia/dyn.h"
 #include "loia/env.h"
 #include "loia/error_set.h"
 #include "loia/expected.h"

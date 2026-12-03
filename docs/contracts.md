@@ -87,7 +87,7 @@ Forbidding throwing destructors and throwing move operations eliminates `valuele
 | `Optional<T &>` | Pointer-sized reference | — | Yes |
 | `Ok<T>`, `Unexpected<E>`, `Expected<T, E>`, `Expected<void, E>` | `NothrowMoveOrImmovable` | Class scope | No (`Expected<T &, E>` allows incomplete `T`) |
 | `Variant<Ts...>`, `ErrorSet<Es...>` | `NothrowMoveOrImmovable` per non-ref, non-`void`, non-`Never` alternative | Class scope | No (reference alternatives may name incomplete `T`) |
-| `Box<T>`, `Optional<Box<T>>` | `is_nothrow_destructible_v<T>` | `destroy_owned()`, `operator=(Box &&)`, `make_box`/`try_make_box` | Yes (`Box<Incomplete>`) |
+| `Box<T>`, `Optional<Box<T>>`, `Box<Dyn<Trait>>`, `Optional<Box<Dyn<Trait>>>` | `is_nothrow_destructible_v<T>` | `destroy_owned()`, `operator=(Box &&)`, `make_box`/`try_make_box`, `Box<Dyn<Trait>>` adoption | Yes (`Box<Incomplete>`) |
 | `Arc<T>`, `Weak<T>` | `is_nothrow_destructible_v<T>` | Destroy/release & factory paths | Yes (`Arc<Incomplete>`, `Weak<Incomplete>`) |
 | `Vec<T>`, `Ring<T>` | `NothrowRelocatable<T>` | `~Vec()` / `~Ring()` | Declarations (`Vec<I> *`, `Vec<I> f();`) only; by-value `Vec<I>` fails copyability constraint evaluation |
 | `SmallVec<T, N>` | `NothrowRelocatable<T>` | Class scope | No (inline buffer requires complete `T`) |

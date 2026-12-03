@@ -18,9 +18,10 @@ concept SelfRefWrapper = requires(const T &w) {
     requires is_same_v<decltype(w.get()), typename T::type &>;
 };
 
-template <class R, bool IsConst, bool IsNoexcept, class... Args>
+template <class R, bool IsConst, bool IsOnce, bool IsNoexcept, usize InlineBytes, class... Args>
 struct UniqueFnBase {
     using is_nullable_callable = void;
+    static constexpr usize k_inline_bytes = InlineBytes;
 
     UniqueFnBase() noexcept = default;
 
@@ -67,12 +68,13 @@ struct UniqueFnBase {
         if constexpr (is_fn_ref_v<Decayed> || !is_constructible_v<Decayed, F> || !is_nothrow_destructible_v<Decayed>) {
             return false;
         } else {
-            using Target = conditional_t<IsConst, const Decayed, Decayed>;
-            constexpr bool invocable = IsNoexcept ? is_nothrow_invocable_r_v<R, Target &, Args...> : is_invocable_r_v<R, Target &, Args...>;
+            using TargetRef = conditional_t<IsOnce, Decayed &&, conditional_t<IsConst, const Decayed &, Decayed &>>;
+            constexpr bool invocable =
+                IsNoexcept ? is_nothrow_invocable_r_v<R, TargetRef, Args...> : is_invocable_r_v<R, TargetRef, Args...>;
             if constexpr (!invocable) {
                 return false;
             } else {
-                return valid_callable_return<R, Target &, Args...>();
+                return valid_callable_return<R, TargetRef, Args...>();
             }
         }
     }
@@ -112,6 +114,8 @@ struct UniqueFnBase {
 
     [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
 
+    [[nodiscard]] bool is_inline() const noexcept { return ops_ != nullptr && ops_->relocate != &relocate_heap; }
+
     friend bool operator==(const UniqueFnBase &fn, nullptr_t) noexcept { return fn.ops_ == nullptr; }
 
     friend bool operator==(nullptr_t, const UniqueFnBase &fn) noexcept { return fn.ops_ == nullptr; }
@@ -121,7 +125,7 @@ struct UniqueFnBase {
     friend bool operator!=(nullptr_t, const UniqueFnBase &fn) noexcept { return fn.ops_ != nullptr; }
 
 private:
-    static constexpr usize k_sbo_size = 3 * sizeof(void *);
+    static constexpr usize k_sbo_size = InlineBytes;
     static constexpr usize k_sbo_align = alignof(void *);
     using InvokeByte = conditional_t<IsConst, const u8, u8>;
 
@@ -131,9 +135,9 @@ private:
         void (*destroy)(u8 *) noexcept;
     };
 
-    // Any nothrow-move-constructible target fitting within the 24-byte inline buffer lives in SBO
+    // Any nothrow-move-constructible target fitting within the inline buffer lives in SBO
     // (including move-only lambdas capturing Box, String, or Vec), relocated via typed move+destroy
-    // (or memcpy for trivially copyable types) and destroyed via the vtable when non-trivial.
+    // (or memcpy for trivially relocatable types) and destroyed via the vtable when non-trivial.
     template <class T>
     static constexpr bool fits_inline = sizeof(T) <= k_sbo_size && alignof(T) <= k_sbo_align && is_nothrow_move_constructible_v<T>;
 
@@ -151,7 +155,7 @@ private:
 
     template <class T>
     static void relocate_inline(void *dst, void *src) noexcept {
-        if constexpr (is_trivially_copyable_v<T>) {
+        if constexpr (is_trivially_relocatable_v<T>) {
             loia::mem_copy(dst, src, sizeof(T));
         } else {
             T *src_obj = __builtin_launder(static_cast<T *>(src));
@@ -179,7 +183,11 @@ private:
     template <class T>
     static constexpr Ops target_ops{
         [](InvokeByte *buf, Args &&...args) noexcept(IsNoexcept) -> R {
-            return detail::invoke_r_or_void<R>(*target<T>(buf), loia::forward<Args>(args)...);
+            if constexpr (IsOnce) {
+                return detail::invoke_r_or_void<R>(loia::move(*target<T>(buf)), loia::forward<Args>(args)...);
+            } else {
+                return detail::invoke_r_or_void<R>(*target<T>(buf), loia::forward<Args>(args)...);
+            }
         },
         fits_inline<T> ? &relocate_inline<T> : &relocate_heap,
         fits_inline<T> ? (is_trivially_destructible_v<T> ? nullptr : &destroy_inline<T>) : &destroy_heap<T>,
@@ -221,15 +229,19 @@ protected:
 
 } // namespace detail
 
-// Owning move-only callable with 32-byte total footprint (24-byte inline SBO + ops pointer).
+// Owning move-only callable with configurable inline SBO (default 24 B inline + 8 B ops = 32 B).
+// Supports mutable, const, call-once (&&), and noexcept signatures.
 // Empty function pointers, member pointers, and nullable wrappers yield an empty UniqueFn.
-template <class Sig>
+template <class Sig, usize InlineBytes = 3 * sizeof(void *)>
+    requires(InlineBytes >= sizeof(void *))
 struct UniqueFn;
 
-template <class R, class... Args>
-struct UniqueFn<R(Args...)> : detail::UniqueFnBase<R, false, false, Args...> {
-    using Base = detail::UniqueFnBase<R, false, false, Args...>;
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...), InlineBytes> : detail::UniqueFnBase<R, false, false, false, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, false, false, false, InlineBytes, Args...>;
     using Base::Base;
+    using Base::is_inline;
     using Base::operator bool;
     using Base::reset;
     using Base::swap;
@@ -264,10 +276,12 @@ struct UniqueFn<R(Args...)> : detail::UniqueFnBase<R, false, false, Args...> {
     }
 };
 
-template <class R, class... Args>
-struct UniqueFn<R(Args...) const> : detail::UniqueFnBase<R, true, false, Args...> {
-    using Base = detail::UniqueFnBase<R, true, false, Args...>;
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...) const, InlineBytes> : detail::UniqueFnBase<R, true, false, false, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, true, false, false, InlineBytes, Args...>;
     using Base::Base;
+    using Base::is_inline;
     using Base::operator bool;
     using Base::reset;
     using Base::swap;
@@ -302,10 +316,12 @@ struct UniqueFn<R(Args...) const> : detail::UniqueFnBase<R, true, false, Args...
     }
 };
 
-template <class R, class... Args>
-struct UniqueFn<R(Args...) noexcept> : detail::UniqueFnBase<R, false, true, Args...> {
-    using Base = detail::UniqueFnBase<R, false, true, Args...>;
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...) noexcept, InlineBytes> : detail::UniqueFnBase<R, false, false, true, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, false, false, true, InlineBytes, Args...>;
     using Base::Base;
+    using Base::is_inline;
     using Base::operator bool;
     using Base::reset;
     using Base::swap;
@@ -340,10 +356,12 @@ struct UniqueFn<R(Args...) noexcept> : detail::UniqueFnBase<R, false, true, Args
     }
 };
 
-template <class R, class... Args>
-struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true, Args...> {
-    using Base = detail::UniqueFnBase<R, true, true, Args...>;
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...) const noexcept, InlineBytes> : detail::UniqueFnBase<R, true, false, true, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, true, false, true, InlineBytes, Args...>;
     using Base::Base;
+    using Base::is_inline;
     using Base::operator bool;
     using Base::reset;
     using Base::swap;
@@ -378,12 +396,96 @@ struct UniqueFn<R(Args...) const noexcept> : detail::UniqueFnBase<R, true, true,
     }
 };
 
-template <class Sig>
-inline void swap(UniqueFn<Sig> &lhs, UniqueFn<Sig> &rhs) noexcept {
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...) &&, InlineBytes> : detail::UniqueFnBase<R, false, true, false, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, false, true, false, InlineBytes, Args...>;
+    using Base::Base;
+    using Base::is_inline;
+    using Base::operator bool;
+    using Base::reset;
+    using Base::swap;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(loia::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(loia::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) && {
+        detail::debug_assert(this->ops_ != nullptr);
+        UniqueFn self(loia::move(*this));
+        return self.ops_->invoke(self.buf_, loia::forward<Args>(args)...);
+    }
+};
+
+template <class R, class... Args, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct UniqueFn<R(Args...) && noexcept, InlineBytes> : detail::UniqueFnBase<R, false, true, true, InlineBytes, Args...> {
+    using Base = detail::UniqueFnBase<R, false, true, true, InlineBytes, Args...>;
+    using Base::Base;
+    using Base::is_inline;
+    using Base::operator bool;
+    using Base::reset;
+    using Base::swap;
+
+    UniqueFn() noexcept = default;
+    UniqueFn(UniqueFn &&) noexcept = default;
+    UniqueFn &operator=(UniqueFn &&) noexcept = default;
+
+    UniqueFn &operator=(nullptr_t) noexcept {
+        this->reset();
+        return *this;
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn(F &&fn) {
+        this->emplace(loia::forward<F>(fn));
+    }
+
+    template <class F>
+        requires(!SameAs<remove_cvref_t<F>, UniqueFn> && !SameAs<remove_cvref_t<F>, nullptr_t> &&
+                 !detail::SelfRefWrapper<remove_cvref_t<F>, UniqueFn> && Base::template valid_target<F>())
+    UniqueFn &operator=(F &&fn) {
+        this->assign(loia::forward<F>(fn));
+        return *this;
+    }
+
+    R operator()(Args... args) && noexcept {
+        detail::debug_assert(this->ops_ != nullptr);
+        UniqueFn self(loia::move(*this));
+        return self.ops_->invoke(self.buf_, loia::forward<Args>(args)...);
+    }
+};
+
+template <class Sig, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+inline void swap(UniqueFn<Sig, InlineBytes> &lhs, UniqueFn<Sig, InlineBytes> &rhs) noexcept {
     lhs.swap(rhs);
 }
 
-template <class Sig>
-struct IsTriviallyRelocatable<UniqueFn<Sig>> : false_type {};
+template <class Sig, usize InlineBytes>
+    requires(InlineBytes >= sizeof(void *))
+struct IsTriviallyRelocatable<UniqueFn<Sig, InlineBytes>> : false_type {};
 
 } // namespace loia
